@@ -19,14 +19,69 @@ function escapeHtml(str) {
 function acceptanceTone(result) {
   if (result === 'PASS') return 'ok';
   if (result === 'FAIL' || result === 'BLOCKED') return 'danger';
-  if (result === '待驗收') return 'warn';
+  if (result === '待驗收' || result === '有條件通過') return 'warn';
   return '';
 }
 
 /**
- * Render Floor Detail Bottom Sheet content with all V0.1 + V0.2 fields cleanly organized.
+ * P3: Enhanced 7F Executive Boss Overview listing all 6 AI offices (6F-1F) cleanly inside 7F sheet.
  */
-export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
+function renderBossTeamOverview(allFloors, nowMs) {
+  const aiFloors = allFloors.filter((f) => f.floor < 7);
+  if (aiFloors.length === 0) return '';
+
+  return `
+    <div style="margin-top:14px;">
+      <div class="section-head" style="margin-bottom:8px;">
+        <h3 class="section-title" style="font-size:14.5px;">老闆全團隊總覽（6F–1F）</h3>
+        <span class="section-meta">點擊切換樓層</span>
+      </div>
+      <div class="task-list">
+        ${aiFloors
+          .map((f) => {
+            const meta = STATUS_META[f.status] || STATUS_META.no_data;
+            const ack = ACK_META[f.ackStatus] || ACK_META.NONE;
+            const taskLabel = f.currentTask
+              ? `[${f.currentTask.id}] ${f.currentTask.title}`
+              : f.status === 'idle'
+                ? '目前無指派任務（正常待命）'
+                : '未知（尚無回報任務）';
+            const lastReport = f.aiHeartbeatAt || f.githubLastActivityAt;
+            return `
+              <button type="button" class="task-item" data-floor="${f.floor}" id="boss-overview-row-${f.floor}f">
+                <div class="task-top">
+                  <span class="task-id tabular">${f.floor}F ${escapeHtml(f.name)}</span>
+                  <div style="display:flex;gap:4px;align-items:center;">
+                    ${f.ackStatus && f.ackStatus !== 'NONE' ? `<span class="status-pill" data-tone="${ack.tone}">${ack.label}</span>` : ''}
+                    <span class="status-pill" data-tone="${meta.tone}"><span class="dot"></span>${meta.shortLabel}</span>
+                  </div>
+                </div>
+                <p class="task-title" style="font-size:13px;">${escapeHtml(taskLabel)}</p>
+                <div class="source-meta">成果：${escapeHtml(f.latestOutcome || '無紀錄')}</div>
+                ${
+                  f.blockerReason
+                    ? `<div class="task-blocker-note ${f.status === 'error' ? 'is-error' : ''}" style="font-size:11.5px;">
+                        阻塞：${escapeHtml(f.blockerReason)}
+                      </div>`
+                    : ''
+                }
+                <div class="source-meta tabular" style="display:flex;justify-content:space-between;gap:6px;">
+                  <span>最後回報：${lastReport ? formatRelativeTime(lastReport, nowMs) : '未知'}</span>
+                  <span>驗收：${escapeHtml(f.acceptanceResult || '未知')}</span>
+                </div>
+              </button>
+            `;
+          })
+          .join('')}
+      </div>
+    </div>
+  `;
+}
+
+/**
+ * Render Floor Detail Bottom Sheet content with all P2/P3 fields strictly separated.
+ */
+export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()) {
   const meta = STATUS_META[floor.status] || STATUS_META.no_data;
   const ack = ACK_META[floor.ackStatus] || ACK_META.NONE;
   const stall = evaluateStallStatus(floor, nowMs);
@@ -34,7 +89,8 @@ export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
   const progress = typeof task?.progress === 'number' ? task.progress : null;
   const isMock = floor.dataMode === 'mock';
   const sha = task?.sha || floor.commitSha || null;
-  const lastActivity = floor.lastActivityAt || floor.lastHeartbeat || null;
+  const ghActivity = floor.githubLastActivityAt || null;
+  const aiHeartbeat = floor.aiHeartbeatAt || null;
 
   return `
     <div class="sheet-handle"></div>
@@ -77,15 +133,21 @@ export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
                 <span class="floor-progress-pct tabular">${progress}%</span>
               </div>`
             : task
-              ? `<p class="source-meta" style="margin:5px 0 0;">進度百分比：未知（未回報百分比，不推估）</p>`
+              ? `<p class="source-meta" style="margin:5px 0 0;">進度：未知（未回報百分比，不推測顯示）</p>`
               : ''
         }
       </div>
 
       <div class="detail-cell">
-        <p class="detail-key">最後活動／心跳</p>
-        <p class="detail-val tabular">${formatRelativeTime(lastActivity, nowMs)}</p>
-        <p class="source-meta tabular" style="margin:2px 0 0;">${formatTimestampTpe(lastActivity)}</p>
+        <p class="detail-key">GitHub 最後活動</p>
+        <p class="detail-val tabular">${ghActivity ? formatRelativeTime(ghActivity, nowMs) : '未知'}</p>
+        <p class="source-meta tabular" style="margin:2px 0 0;">${ghActivity ? formatTimestampTpe(ghActivity) : '無 GitHub 事件'}</p>
+      </div>
+
+      <div class="detail-cell">
+        <p class="detail-key">AI 真實工作心跳</p>
+        <p class="detail-val tabular">${aiHeartbeat ? formatRelativeTime(aiHeartbeat, nowMs) : '未回報心跳'}</p>
+        <p class="source-meta tabular" style="margin:2px 0 0;">${aiHeartbeat ? formatTimestampTpe(aiHeartbeat) : '與 GitHub 活動分開統計'}</p>
       </div>
 
       <div class="detail-cell">
@@ -97,11 +159,6 @@ export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
       <div class="detail-cell">
         <p class="detail-key">驗收結果</p>
         <p class="detail-val ${acceptanceTone(floor.acceptanceResult)}">${escapeHtml(floor.acceptanceResult || '未知')}</p>
-      </div>
-
-      <div class="detail-cell">
-        <p class="detail-key">今日工作時間</p>
-        <p class="detail-val tabular">${formatDurationMinutes(floor.workMinutesToday)}</p>
       </div>
 
       <div class="detail-cell full">
@@ -130,16 +187,18 @@ export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
       <div class="detail-cell full">
         <p class="detail-key">資料來源與最後更新時間</p>
         <p class="detail-val" style="font-size:12px;">${escapeHtml(floor.dataSource?.label || '未標示來源')}</p>
-        <p class="source-meta tabular" style="margin:2px 0 0;">更新時間：${formatTimestampTpe(floor.dataSource?.updatedAt)} (+08:00)</p>
+        <p class="source-meta tabular" style="margin:2px 0 0;">更新時間：${formatTimestampTpe(floor.dataSource?.updatedAt)} (+08:00) · 工時：${formatDurationMinutes(floor.workMinutesToday)}</p>
       </div>
     </div>
+
+    ${floor.floor === 7 ? renderBossTeamOverview(allFloors, nowMs) : ''}
   `;
 }
 
 /**
- * Render PWA Install & Version Update Guide Bottom Sheet (Android & iOS).
+ * Render PWA Install & Version Update Guide Bottom Sheet (Android & iOS + P0 preserved tags).
  */
-export function renderPwaInfoSheet({ appVersion, swStatus, canNativeInstall, isStandalone, preservedRelease }) {
+export function renderPwaInfoSheet({ appVersion, swStatus, canNativeInstall, isStandalone, preservedReleases = [], hasWaitingUpdate = false }) {
   return `
     <div class="sheet-handle"></div>
     <div class="sheet-header">
@@ -152,8 +211,14 @@ export function renderPwaInfoSheet({ appVersion, swStatus, canNativeInstall, isS
     </div>
 
     ${
+      hasWaitingUpdate
+        ? `<button type="button" class="btn-primary" style="width:100%;margin-bottom:10px;padding:11px;" data-action="apply-sw-update" id="pwa-sheet-apply-update-btn">發現新版本 — 一鍵立即更新（免重裝）</button>`
+        : ''
+    }
+
+    ${
       isStandalone
-        ? `<div class="honesty-note" style="margin-bottom:10px;"><strong>✓ 目前正以獨立 PWA 模式開啟。</strong></div>`
+        ? `<div class="honesty-note" style="margin-bottom:10px;"><strong>✓ 目前正以獨立 PWA 模式開啟。</strong>新版本偵測到後可直接一鍵更新，不必重新安裝。</div>`
         : ''
     }
 
@@ -165,10 +230,15 @@ export function renderPwaInfoSheet({ appVersion, swStatus, canNativeInstall, isS
 
     <div class="detail-list">
       ${
-        preservedRelease
+        preservedReleases.length > 0
           ? `<div class="detail-cell full">
-              <p class="detail-key">已保留可回復版本（P0）</p>
-              <p class="detail-val">Tag <code>${escapeHtml(preservedRelease.tag)}</code> · <span class="sha-chip">${escapeHtml(formatShortSha(preservedRelease.sha))}</span></p>
+              <p class="detail-key">P0 已保留可回復版本</p>
+              ${preservedReleases
+                .map(
+                  (r) =>
+                    `<p class="detail-val" style="font-size:12.5px;margin-top:2px;">Tag <code>${escapeHtml(r.tag)}</code> · <span class="sha-chip">${escapeHtml(formatShortSha(r.sha))}</span>${r.branch ? `（${escapeHtml(r.branch)}）` : ''}</p>`
+                )
+                .join('')}
             </div>`
           : ''
       }
@@ -177,7 +247,7 @@ export function renderPwaInfoSheet({ appVersion, swStatus, canNativeInstall, isS
         <ol class="install-steps">
           <li>以 Chrome 開啟本網址，點擊右上角選單（⋮）。</li>
           <li>選擇「安裝應用程式」或「加到主畫面」。</li>
-          <li>點擊主畫面「AI Tower」圖示即可以獨立視窗開啟。</li>
+          <li>後續發版會自動提示更新，點擊「立即更新」即可無痛升級。</li>
         </ol>
       </div>
       <div class="detail-cell full">

@@ -1,4 +1,4 @@
-const APP_VERSION = '0.2.0';
+const APP_VERSION = '0.3.0';
 const CACHE_NAME = `ai-team-tower-v${APP_VERSION}`;
 
 const CORE_ASSETS = [
@@ -12,8 +12,12 @@ const CORE_ASSETS = [
   './src/data/statusRules.js',
   './src/data/quotaRegistry.js',
   './src/data/sanitizer.js',
+  './src/data/whitelist.js',
+  './src/data/pollingController.js',
+  './src/data/relayLifecycle.js',
   './src/data/mockData.js',
   './src/data/provider.js',
+  './src/renderers/sceneAdapter.js',
   './src/components/towerRenderer.js',
   './src/components/floorModal.js',
   './src/components/views.js',

@@ -68,7 +68,7 @@ test('P1 & P3: Real snapshot hydrates live GitHub commits/issues without mixing 
   const f3 = merged.floors.find((f) => f.floor === 3);
   assert.equal(f3.status, 'blocked');
   assert.equal(f3.ackStatus, 'PENDING_ACK');
-  assert.ok(f3.blockerReason.includes('無 ACK 回覆') && f3.blockerReason.includes('絕不假設已自動接收'));
+  assert.ok(f3.blockerReason.includes('尚未收到 ChatGPT 留言 ACK') && f3.blockerReason.includes('絕不假設已接收'));
 
   // Unconnected floors remain strictly no_data with unknown quota (zero mock mixing)
   for (const floorNum of [6, 4, 2, 1]) {

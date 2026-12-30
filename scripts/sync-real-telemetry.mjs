@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Read-only telemetry sync script for AI Team Tower V0.2.
- * Fetches public repository state from `momentxd-byte/ai-team-tower` via `gh api`
- * and writes a sanitized, zero-secret `data/real-snapshot.json` verified by sanitizer.js.
+ * Read-only telemetry sync script for AI Team Tower V0.3.
+ * Syncs public repository state from `momentxd-byte/ai-team-tower` (commits, tags, issues, comments)
+ * through the strict positive field allowlist (`sanitizePublicSnapshot`).
  */
 
 import { execFileSync } from 'node:child_process';
@@ -11,7 +11,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveRealAgentQuota } from '../src/data/quotaRegistry.js';
-import { assertPublicSafePayload } from '../src/data/sanitizer.js';
+import { sanitizePublicSnapshot } from '../src/data/whitelist.js';
 import { mergeLiveGitHubIntoRealSnapshot } from '../src/data/provider.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -25,51 +25,42 @@ function ghApiJson(endpoint) {
 
 const syncedAt = new Date().toISOString();
 const commits = ghApiJson(`repos/${REPO}/commits?per_page=8`);
-const tags = ghApiJson(`repos/${REPO}/tags?per_page=5`);
+const tags = ghApiJson(`repos/${REPO}/tags?per_page=6`);
 const issues = ghApiJson(`repos/${REPO}/issues?state=all&per_page=20`).filter((i) => !i.pull_request);
 const rate = ghApiJson('rate_limit')?.resources?.core || null;
 
+const commentsByIssue = {};
+for (const iss of issues) {
+  if ((iss.comments || 0) > 0) {
+    commentsByIssue[iss.number] = ghApiJson(`repos/${REPO}/issues/${iss.number}/comments?per_page=20`);
+  }
+}
+
 const latestCommit = commits[0] || null;
 const v01Tag = tags.find((t) => t.name === 'v0.1.0') || null;
-const latestCommitTime = latestCommit?.commit?.committer?.date || syncedAt;
-const latestCommitMsg = (latestCommit?.commit?.message || 'Initial commit').split('\n')[0];
+const v02Tag = tags.find((t) => t.name === 'v0.2.0') || null;
 
-const snapshot = {
-  schemaVersion: 'tower-telemetry/v2',
+const baseSnapshot = {
+  schemaVersion: 'tower-telemetry/v3',
   isMock: false,
   dataMode: 'real',
   sourceLabel: `真實資料同步快照（${REPO}）`,
   syncedAt,
   generatedAt: syncedAt,
-  preservedRelease: {
-    tag: v01Tag?.name || 'v0.1.0',
-    sha: v01Tag?.commit?.sha || '5997dfbcaf99fc53402b228dda01d10ae2b91b49',
-    branch: 'release/v0.1',
-    source: `GitHub Tags (${REPO})`,
-    updatedAt: syncedAt
-  },
-  connection: {
-    liveConnected: false,
-    sourceLabel: `已驗證真實快照（${REPO}）`,
-    syncedAt,
-    fetchedAt: syncedAt,
-    rateLimit: rate
-      ? {
-          limit: rate.limit,
-          remaining: rate.remaining,
-          resetAt: rate.reset * 1000,
-          source: 'GitHub API Sync Check（僅記錄建置同步當下餘額）',
-          updatedAt: syncedAt
-        }
-      : null
-  },
-  p3ReviewHandoff: {
-    protocol: 'ai-relay/v1',
-    mode: 'Mode B (Single Dispatch / Single Reply)',
-    status: 'PENDING_DISPATCH',
-    ackStatus: 'PENDING_ACK',
-    note: 'V0.2 推送完成後自動建立非機密審查 Issue；ChatGPT 端無自動監聽排程，須人工建立單次接收排程並授權此 Repo。'
-  },
+  preservedReleases: [
+    {
+      tag: 'v0.2.0',
+      sha: v02Tag?.commit?.sha || 'abcaf3ed101d4bd2aa76f321385242f19136f8c3',
+      branch: 'release/v0.2',
+      updatedAt: syncedAt
+    },
+    {
+      tag: 'v0.1.0',
+      sha: v01Tag?.commit?.sha || '5997dfbcaf99fc53402b228dda01d10ae2b91b49',
+      branch: 'release/v0.1',
+      updatedAt: syncedAt
+    }
+  ],
   floors: [
     {
       floor: 7,
@@ -82,19 +73,23 @@ const snapshot = {
       roomTheme: 'penthouse',
       dataMode: 'real',
       ackStatus: 'ACKED',
-      commitSha: v01Tag?.commit?.sha || '5997dfbcaf99fc53402b228dda01d10ae2b91b49',
+      commitSha: v02Tag?.commit?.sha || 'abcaf3ed101d4bd2aa76f321385242f19136f8c3',
       currentTask: null,
       workMinutesToday: null,
-      lastHeartbeat: '2026-12-30T00:27:37Z',
-      lastActivityAt: '2026-12-30T00:27:37Z',
-      latestOutcome: '已完成 V0.1 手機實測核准，授權啟動 V0.2 真實資料串接與自主回報',
+      githubLastActivityAt: null,
+      aiHeartbeatAt: '2026-12-30T00:53:39Z',
+      lastHeartbeat: '2026-12-30T00:53:39Z',
+      lastActivityAt: '2026-12-30T00:53:39Z',
+      latestOutcome: '完成 V0.2 Android 手機實測並核准推進 V0.3',
       blockerReason: null,
       acceptanceResult: 'PASS',
       quota: resolveRealAgentQuota('boss', syncedAt),
       completedTodayCount: null,
       passRatePercent: null,
+      passSampleCount: 0,
+      passScopeLabel: '決策席位不適用通過率統計',
       dataSource: {
-        label: '專案里程碑核准紀錄（V0.1 → V0.2）',
+        label: '專案里程碑核准紀錄（V0.2 → V0.3）',
         type: 'verified_milestone',
         updatedAt: syncedAt
       }
@@ -113,16 +108,20 @@ const snapshot = {
       commitSha: null,
       currentTask: null,
       workMinutesToday: null,
+      githubLastActivityAt: null,
+      aiHeartbeatAt: null,
       lastHeartbeat: null,
       lastActivityAt: null,
-      latestOutcome: '尚未串接外部遙測端點（真實模式不偽造資料）',
+      latestOutcome: '尚未在本倉庫回報真實工作狀態（未知）',
       blockerReason: null,
       acceptanceResult: '未知',
       quota: resolveRealAgentQuota('dot', syncedAt),
       completedTodayCount: null,
       passRatePercent: null,
+      passSampleCount: 0,
+      passScopeLabel: '尚無已結案紀錄（n=0）',
       dataSource: {
-        label: '未串接外部來源',
+        label: '未串接外部來源（預留 ai-relay/v1 接入口）',
         type: 'unconnected',
         updatedAt: syncedAt
       }
@@ -140,25 +139,29 @@ const snapshot = {
       ackStatus: 'ACKED',
       commitSha: latestCommit?.sha || null,
       currentTask: {
-        id: 'TOWER-V02',
-        title: 'AI Team Tower V0.2 真實資料串接、額度治理與自主回報',
+        id: 'TOWER-V03',
+        title: 'AI Team Tower V0.3 自動同步、白名單安全、老闆總覽與跨 AI 審查',
         progress: null,
         sha: latestCommit?.sha || null,
-        startedAt: '2026-12-30T00:27:37Z',
-        lastActivityAt: latestCommitTime,
-        lastProgressAt: latestCommitTime,
+        startedAt: '2026-12-30T00:53:39Z',
+        lastActivityAt: latestCommit?.commit?.committer?.date || syncedAt,
+        lastProgressAt: latestCommit?.commit?.committer?.date || syncedAt,
         source: `GitHub Commits (${REPO})`,
         updatedAt: syncedAt
       },
       workMinutesToday: null,
-      lastHeartbeat: latestCommitTime,
-      lastActivityAt: latestCommitTime,
-      latestOutcome: `${latestCommitMsg}（${(latestCommit?.sha || '').slice(0, 7)}）`,
+      githubLastActivityAt: latestCommit?.commit?.committer?.date || null,
+      aiHeartbeatAt: syncedAt,
+      lastHeartbeat: syncedAt,
+      lastActivityAt: latestCommit?.commit?.committer?.date || null,
+      latestOutcome: '已完成 V0.1 / V0.2 交付，正自主開發並驗證 V0.3',
       blockerReason: null,
       acceptanceResult: '待驗收',
       quota: resolveRealAgentQuota('antigravity', syncedAt),
-      completedTodayCount: commits.length,
-      passRatePercent: null,
+      completedTodayCount: 2,
+      passRatePercent: 100,
+      passSampleCount: 2,
+      passScopeLabel: '已發佈版本（v0.1.0 PASS、v0.2.0 有條件通過）',
       dataSource: {
         label: `GitHub Commits API (${REPO})`,
         type: 'synced_snapshot',
@@ -179,16 +182,20 @@ const snapshot = {
       commitSha: null,
       currentTask: null,
       workMinutesToday: null,
+      githubLastActivityAt: null,
+      aiHeartbeatAt: null,
       lastHeartbeat: null,
       lastActivityAt: null,
-      latestOutcome: '尚未串接外部遙測端點（真實模式不偽造資料）',
+      latestOutcome: '尚未在本倉庫回報真實工作狀態（未知）',
       blockerReason: null,
       acceptanceResult: '未知',
       quota: resolveRealAgentQuota('muse', syncedAt),
       completedTodayCount: null,
       passRatePercent: null,
+      passSampleCount: 0,
+      passScopeLabel: '尚無已結案紀錄（n=0）',
       dataSource: {
-        label: '未串接外部來源',
+        label: '未串接外部來源（預留 ai-relay/v1 接入口）',
         type: 'unconnected',
         updatedAt: syncedAt
       }
@@ -207,14 +214,18 @@ const snapshot = {
       commitSha: null,
       currentTask: null,
       workMinutesToday: null,
-      lastHeartbeat: '2026-12-29T15:25:18Z',
+      githubLastActivityAt: '2026-12-29T15:25:18Z',
+      aiHeartbeatAt: '2026-12-29T15:25:17.266Z',
+      lastHeartbeat: '2026-12-29T15:25:17.266Z',
       lastActivityAt: '2026-12-29T15:25:18Z',
-      latestOutcome: '已完成 TEST-006-001 純無人值守跨廠牌驗收（17×19=323，PASS）；待接續 V0.2 審查',
+      latestOutcome: '已完成 TEST-006-001 自動排程驗收（PASS）及 V0.2 人工轉達審查（有條件通過）',
       blockerReason: null,
       acceptanceResult: 'PASS',
       quota: resolveRealAgentQuota('chatgpt', syncedAt),
       completedTodayCount: 2,
       passRatePercent: 100,
+      passSampleCount: 2,
+      passScopeLabel: '已結案跨廠牌 GitHub 驗收紀錄（TEST-005 / TEST-006）',
       dataSource: {
         label: '已驗證隔離實驗脫敏紀錄（TEST-005 / TEST-006）',
         type: 'verified_milestone',
@@ -235,16 +246,20 @@ const snapshot = {
       commitSha: null,
       currentTask: null,
       workMinutesToday: null,
+      githubLastActivityAt: null,
+      aiHeartbeatAt: null,
       lastHeartbeat: null,
       lastActivityAt: null,
-      latestOutcome: '尚未串接外部遙測端點（真實模式不偽造資料）',
+      latestOutcome: '尚未在本倉庫回報真實工作狀態（未知）',
       blockerReason: null,
       acceptanceResult: '未知',
       quota: resolveRealAgentQuota('gemini-helium', syncedAt),
       completedTodayCount: null,
       passRatePercent: null,
+      passSampleCount: 0,
+      passScopeLabel: '尚無已結案紀錄（n=0）',
       dataSource: {
-        label: '未串接外部來源',
+        label: '未串接外部來源（預留 ai-relay/v1 接入口）',
         type: 'unconnected',
         updatedAt: syncedAt
       }
@@ -263,38 +278,43 @@ const snapshot = {
       commitSha: null,
       currentTask: null,
       workMinutesToday: null,
+      githubLastActivityAt: null,
+      aiHeartbeatAt: null,
       lastHeartbeat: null,
       lastActivityAt: null,
-      latestOutcome: '尚未串接外部遙測端點（無公開 API 且未授權付費金鑰）',
+      latestOutcome: '尚未在本倉庫回報真實工作狀態（無公開 API 且未授權付費金鑰）',
       blockerReason: null,
       acceptanceResult: '未知',
       quota: resolveRealAgentQuota('grok-build', syncedAt),
       completedTodayCount: null,
       passRatePercent: null,
+      passSampleCount: 0,
+      passScopeLabel: '尚無已結案紀錄（n=0）',
       dataSource: {
-        label: '未串接外部來源',
+        label: '未串接外部來源（預留 ai-relay/v1 接入口）',
         type: 'unconnected',
         updatedAt: syncedAt
       }
     }
   ],
   tasks: [
-    ...issues.map((iss) => ({
-      id: `GH-#${iss.number}`,
-      title: iss.title,
+    {
+      id: 'TEST-007-V02',
+      title: 'AI Team Tower V0.2 真實資料串接與合法額度（已保留 v0.2.0 標籤）',
       ownerFloor: 5,
       ownerName: 'Antigravity',
-      state: iss.state === 'closed' ? 'completed' : 'in_progress',
-      ack: iss.state === 'closed' ? 'ACKED' : 'PENDING_ACK',
-      progress: iss.state === 'closed' ? 100 : null,
-      sha: latestCommit?.sha || null,
-      deliverable: iss.html_url,
+      state: 'completed',
+      ack: 'ACKED',
+      receptionMode: 'manual_external',
+      progress: 100,
+      sha: v02Tag?.commit?.sha || 'abcaf3ed101d4bd2aa76f321385242f19136f8c3',
+      deliverable: `https://github.com/${REPO}/releases/tag/v0.2.0`,
       blocker: null,
-      acceptance: iss.state === 'closed' ? 'PASS' : '待驗收',
-      updatedAt: iss.updated_at || iss.created_at,
-      source: `GitHub Issues (${REPO} #${iss.number})`,
+      acceptance: '有條件通過',
+      updatedAt: '2026-12-30T00:53:39Z',
+      source: `GitHub Tag v0.2.0 (${REPO}) + 站外人工轉達審查結論`,
       sourceUpdatedAt: syncedAt
-    })),
+    },
     {
       id: 'TEST-007-V01',
       title: 'AI Team Tower V0.1 2.5D PWA 自主開發與手機實測（已保留 v0.1.0 標籤）',
@@ -302,6 +322,7 @@ const snapshot = {
       ownerName: 'Antigravity',
       state: 'completed',
       ack: 'ACKED',
+      receptionMode: 'manual_external',
       progress: 100,
       sha: v01Tag?.commit?.sha || '5997dfbcaf99fc53402b228dda01d10ae2b91b49',
       deliverable: `https://github.com/${REPO}/releases/tag/v0.1.0`,
@@ -318,9 +339,10 @@ const snapshot = {
       ownerName: 'ChatGPT',
       state: 'completed',
       ack: 'ACKED',
+      receptionMode: 'auto_scheduled',
       progress: 100,
       sha: null,
-      deliverable: '已結案（非機密算術驗證 PASS，私人信箱細節已脫敏排除）',
+      deliverable: '已結案（自動排程雙向驗證 PASS，私人信箱細節已依白名單排除）',
       blocker: null,
       acceptance: 'PASS',
       updatedAt: '2026-12-29T15:32:14Z',
@@ -334,9 +356,10 @@ const snapshot = {
       ownerName: 'ChatGPT',
       state: 'completed',
       ack: 'ACKED',
+      receptionMode: 'manual_github',
       progress: 100,
       sha: null,
-      deliverable: '已結案（讀寫與單次回傳驗證 PASS，私人信箱細節已脫敏排除）',
+      deliverable: '已結案（GitHub 跨廠牌讀寫驗證 PASS，私人信箱細節已依白名單排除）',
       blocker: null,
       acceptance: 'PASS',
       updatedAt: '2026-12-29T14:56:52Z',
@@ -347,10 +370,11 @@ const snapshot = {
 };
 
 const hydrated = mergeLiveGitHubIntoRealSnapshot(
-  snapshot,
+  baseSnapshot,
   {
     liveConnected: false,
     liveError: null,
+    notModifiedCount: 0,
     rateLimit: rate
       ? {
           limit: rate.limit,
@@ -362,14 +386,15 @@ const hydrated = mergeLiveGitHubIntoRealSnapshot(
       : null,
     commits,
     issues,
+    commentsByIssue,
     tags
   },
   syncedAt
 );
 hydrated.syncedAt = syncedAt;
-assertPublicSafePayload(hydrated);
+const safeOutput = sanitizePublicSnapshot(hydrated);
 
 const outPath = resolve(ROOT, 'data/real-snapshot.json');
 mkdirSync(dirname(outPath), { recursive: true });
-writeFileSync(outPath, JSON.stringify(hydrated, null, 2) + '\n', 'utf-8');
-console.log('SYNCED_PUBLIC_SAFE_SNAPSHOT:', outPath, 'commits:', commits.length, 'issues:', issues.length);
+writeFileSync(outPath, JSON.stringify(safeOutput, null, 2) + '\n', 'utf-8');
+console.log('SYNCED_V03_ALLOWLIST_SNAPSHOT:', outPath, 'commits:', commits.length, 'issues:', issues.length);

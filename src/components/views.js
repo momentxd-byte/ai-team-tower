@@ -8,6 +8,7 @@ import {
   formatShortSha
 } from '../data/statusRules.js';
 import { QUOTA_POLICY_MATRIX } from '../data/quotaRegistry.js';
+import { RECEPTION_MODE_META } from '../data/relayLifecycle.js';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -25,7 +26,7 @@ const TASK_STATE_BADGE = {
 };
 
 /**
- * Tab 2: 任務 (Tasks View — Real GitHub tasks + sanitized milestones in Real Mode; strictly isolated in Mock Mode)
+ * Tab 2: 任務 (Tasks View — Deduplicated, explicit receptionMode, never guesses unknown progress)
  */
 export function renderTasksView({ snapshot, taskFilter, nowMs }) {
   const isMock = Boolean(snapshot.isMock);
@@ -73,6 +74,7 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                 .map((t) => {
                   const badge = TASK_STATE_BADGE[t.state] || TASK_STATE_BADGE.in_progress;
                   const ack = ACK_META[t.ack] || ACK_META.NONE;
+                  const rec = RECEPTION_MODE_META[t.receptionMode] || null;
                   const ownerFloor = floorByNum.get(t.ownerFloor);
                   const stall = ownerFloor ? evaluateStallStatus(ownerFloor, nowMs) : { isStalled: false };
                   const isMatchingActive = ownerFloor?.currentTask?.id === t.id;
@@ -97,6 +99,11 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                       </div>
                       <p class="task-title">${escapeHtml(t.title)}</p>
                       ${
+                        rec && t.receptionMode !== 'not_applicable'
+                          ? `<div class="source-meta">接收方式：<strong>${escapeHtml(rec.label)}</strong></div>`
+                          : ''
+                      }
+                      ${
                         t.blocker
                           ? `<div class="task-blocker-note ${t.state === 'error' ? 'is-error' : ''}">
                               ${escapeHtml(t.blocker)}
@@ -111,7 +118,7 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                               </div>
                               <span class="floor-progress-pct tabular">${t.progress}%</span>
                             </div>`
-                          : ''
+                          : `<div class="source-meta">進度：未知（未回報百分比，不推測顯示）</div>`
                       }
                       <div class="task-foot tabular">
                         <span style="display:flex;align-items:center;gap:6px;">
@@ -134,14 +141,24 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
 }
 
 /**
- * Tab 3: 監控 (Monitor View — Real Source Health, P2 Legal Quota Governance, P3 Review Handoff, Mock Simulator)
+ * Tab 3: 監控 (Monitor View — P1 Polling Plan, P2 Legal Quota, P3 Renderer Adapter, P4 Review Handoff)
  */
-export function renderMonitorView({ snapshot, summary, nowMs, simFloor, simStatus, swStatus }) {
+export function renderMonitorView({
+  snapshot,
+  summary,
+  nowMs,
+  simFloor,
+  simStatus,
+  swStatus,
+  pollPlan,
+  sceneAdapter
+}) {
   const { alerts, counts } = summary;
   const isMock = Boolean(snapshot.isMock);
   const conn = snapshot.connection || {};
   const ghRate = conn.rateLimit || { remainingLabel: '未知', display: '未取得' };
-  const handoff = snapshot.p3ReviewHandoff || null;
+  const handoff = snapshot.reviewHandoff || null;
+  const recMeta = handoff ? RECEPTION_MODE_META[handoff.receptionMode] || RECEPTION_MODE_META.unreceived : null;
 
   return `
     <section class="view-section" aria-label="監控與異常警示">
@@ -159,14 +176,14 @@ export function renderMonitorView({ snapshot, summary, nowMs, simFloor, simStatu
         <div class="kpi-tile">
           <p class="kpi-label">GitHub API 額度</p>
           <p class="kpi-value" style="font-size:17px;">${escapeHtml(ghRate.remainingLabel || '未知')}</p>
-          <p class="kpi-sub">${conn.liveConnected ? '瀏覽器即時公開 API' : '快照／離線模式'}</p>
+          <p class="kpi-sub">${conn.liveConnected ? `即時 API${conn.notModifiedCount ? ` · 304 省額度×${conn.notModifiedCount}` : ''}` : '已驗證靜態快照'}</p>
         </div>
       </div>
 
-      <!-- Real Data Source & Connection Health -->
-      <div class="card">
+      <!-- P1 Adaptive Polling & Connection Status -->
+      <div class="card" id="p1-polling-card">
         <div class="section-head" style="margin-bottom:6px;">
-          <h3 class="section-title" style="font-size:14.5px;">資料來源與同步狀態</h3>
+          <h3 class="section-title" style="font-size:14.5px;">自動同步與資料來源狀態</h3>
           <span class="status-pill" data-tone="${isMock ? 'warn' : conn.liveConnected ? 'ok' : 'idle'}">
             <span class="dot"></span>${isMock ? '隔離模擬' : conn.liveConnected ? '即時連線' : '驗證快照'}
           </span>
@@ -175,24 +192,29 @@ export function renderMonitorView({ snapshot, summary, nowMs, simFloor, simStatu
           ${escapeHtml(conn.sourceLabel || snapshot.sourceLabel)}
         </p>
         <p class="source-meta tabular" style="margin:4px 0 0;">
-          最後更新：${formatTimestampTpe(conn.fetchedAt || snapshot.generatedAt)} (+08:00)
-          ${conn.liveError ? ` · 備註：${escapeHtml(conn.liveError)}` : ''}
+          輪詢排程：<strong>${escapeHtml(pollPlan?.label || '前景自動同步（每 60 秒）')}</strong> · 背景切離自動停止
+        </p>
+        <p class="source-meta tabular" style="margin:3px 0 0;">
+          最後同步：${formatTimestampTpe(conn.fetchedAt || snapshot.generatedAt)} (+08:00)
+          ${conn.liveError ? ` · ${escapeHtml(conn.liveError)}` : ''}
         </p>
         ${
-          snapshot.preservedRelease
+          Array.isArray(snapshot.preservedReleases) && snapshot.preservedReleases.length > 0
             ? `<p class="source-meta tabular" style="margin:4px 0 0;">
-                P0 保留版本：Tag <code>${escapeHtml(snapshot.preservedRelease.tag)}</code> · <span class="sha-chip">${escapeHtml(formatShortSha(snapshot.preservedRelease.sha))}</span>
+                P0 保留版本：${snapshot.preservedReleases
+                  .map((r) => `<code>${escapeHtml(r.tag)}</code> (${escapeHtml(formatShortSha(r.sha))})`)
+                  .join(' · ')}
               </p>`
             : ''
         }
       </div>
 
-      <!-- P3 Cross-AI Autonomous Review Handoff Status (Real Mode) -->
+      <!-- P4 Cross-AI Review Handoff Status (Real Mode) -->
       ${
         !isMock && handoff
-          ? `<div class="card">
+          ? `<div class="card" id="p4-handoff-card">
               <div class="section-head" style="margin-bottom:6px;">
-                <h3 class="section-title" style="font-size:14.5px;">P3 跨 AI 審查自動回報狀態</h3>
+                <h3 class="section-title" style="font-size:14.5px;">P4 跨 AI 審查自動交接狀態</h3>
                 <span class="status-pill" data-tone="${handoff.ackStatus === 'ACKED' ? 'ok' : 'warn'}">
                   <span class="dot"></span>${handoff.ackStatus === 'ACKED' ? '已獲 ACK' : '等待 ACK'}
                 </span>
@@ -201,7 +223,10 @@ export function renderMonitorView({ snapshot, summary, nowMs, simFloor, simStatu
                 ${handoff.issueNumber ? `Issue #${handoff.issueNumber}（${escapeHtml(handoff.taskId || 'ai-relay/v1')}）` : '依 ai-relay/v1 模式 B 協議待機'}
               </p>
               <p class="source-meta" style="margin:4px 0 0;">
-                ${escapeHtml(handoff.blockerReason || handoff.note || '未收到 ChatGPT ACK 前，絕不假設對方已自動接收。')}
+                接收模式：<strong>${escapeHtml(recMeta?.label || '尚未接收')}</strong> · 驗收判定：<strong>${escapeHtml(handoff.verifiedVerdict || '待回覆')}</strong>
+              </p>
+              <p class="source-meta" style="margin:3px 0 0;">
+                ${escapeHtml(handoff.blockerReason || '收到 ChatGPT 真實回覆留言後才會更新驗收狀態。')}
               </p>
               ${
                 handoff.updatedAt
@@ -304,21 +329,21 @@ export function renderMonitorView({ snapshot, summary, nowMs, simFloor, simStatu
                 </div>
               </div>`
             : `<p style="margin:0 0 10px;font-size:12px;color:var(--ink-secondary);">
-                為嚴格遵守「真實與模擬不混用」原則，真實資料模式下停用狀態覆寫。若要體驗 5 種人物動畫，請切換至「模擬」模式。
+                真實資料模式下停用狀態覆寫，以防混淆真實與模擬。切換至「模擬」模式即可測試 5 種人物動畫。
               </p>
               <button type="button" class="btn-secondary" style="width:100%;" data-mode="mock" id="switch-to-mock-btn">切換至模擬展示模式</button>`
         }
       </div>
 
       <div class="honesty-note">
-        <strong>PWA 狀態：</strong>${escapeHtml(swStatus)} · 嚴格隔離：不含 API Key、不含私人 Repo 內容、零永久排程。
+        <strong>系統與安全：</strong>${escapeHtml(swStatus)} · 渲染架構：${escapeHtml(sceneAdapter?.activeLabel || '2.5D')}（預留 3D 介面）· 公開資料採正面白名單過濾，不含憑證與私人內容。
       </div>
     </section>
   `;
 }
 
 /**
- * Tab 4: 績效 (Performance View — Honest Metrics, Standby != Slacking, Never Fabricate Unconnected Agents)
+ * Tab 4: 績效 (Performance View — Explicit sample size `n` + statistical scope + separated activity/heartbeat)
  */
 export function renderPerformanceView({ snapshot, summary, nowMs }) {
   const isMock = Boolean(snapshot.isMock);
@@ -329,7 +354,7 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
   return `
     <section class="view-section" aria-label="團隊績效與工時">
       <div class="section-head">
-        <h2 class="section-title">團隊績效與誠實工時</h2>
+        <h2 class="section-title">團隊績效與樣本統計</h2>
         ${isMock ? `<span class="mock-tag">模擬展示</span>` : `<span class="real-tag">真實資料</span>`}
       </div>
 
@@ -340,32 +365,29 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
           <p class="kpi-sub">${totalMinutes !== null ? '僅計算已回報席位' : 'GitHub API 不提供工時（不偽造）'}</p>
         </div>
         <div class="kpi-tile">
-          <p class="kpi-label">已驗收完成任務</p>
+          <p class="kpi-label">去重完成任務</p>
           <p class="kpi-value">${totalDone} 項</p>
           <p class="kpi-sub">正常待命 ${summary.counts.idle} · 疑似停滯 ${summary.counts.stalled}</p>
         </div>
       </div>
 
       <div class="honesty-note">
-        <strong>誠實判定原則：</strong>「正常待命」不等於偷懶；僅在「有指派任務且逾 30 分鐘無進展」才標記「疑似停滯」；未串接外部來源或無合法工時 API 的席位一律顯示「未知／—」，絕不補假值。
+        <strong>P2 統計正確性原則：</strong>所有通過率皆明確標示<strong>樣本數（n）與統計範圍</strong>；同任務 ID 嚴格去重不重複計數；「正常待命」不等於偷懶；未回報工時與進度一律顯示「未知／—」。
       </div>
 
       <div class="card">
         <div class="section-head" style="margin-bottom:8px;">
-          <h3 class="section-title" style="font-size:14.5px;">各樓層交付、活動與資料來源</h3>
+          <h3 class="section-title" style="font-size:14.5px;">各樓層通過率、樣本與活動</h3>
           <span class="section-meta">${isMock ? '模擬展示' : '真實核實'}</span>
         </div>
         ${snapshot.floors
           .map((f) => {
             const stall = evaluateStallStatus(f, nowMs);
             const meta = STATUS_META[f.status] || STATUS_META.no_data;
-            const hasWork = typeof f.workMinutesToday === 'number';
-            const barPct = hasWork
-              ? Math.min(100, Math.round((f.workMinutesToday / 200) * 100))
-              : typeof f.completedTodayCount === 'number' && f.completedTodayCount > 0
-                ? Math.min(100, f.completedTodayCount * 20)
-                : 0;
-            const tone = stall.isStalled ? 'danger' : meta.tone;
+            const n = typeof f.passSampleCount === 'number' ? f.passSampleCount : 0;
+            const hasRate = typeof f.passRatePercent === 'number' && n > 0;
+            const rateLabel = hasRate ? `通過率 ${f.passRatePercent}%（n=${n}）` : `未知（n=${n}）`;
+            const scopeLabel = f.passScopeLabel || (n > 0 ? '已結案任務紀錄' : '尚無已結案紀錄');
 
             return `
               <div class="perf-row">
@@ -379,20 +401,23 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
                           ? `<span class="stall-chip">疑似停滯</span>`
                           : `<span class="status-pill" data-tone="${meta.tone}">${meta.shortLabel}</span>`
                     }
-                    <span class="section-meta tabular">
-                      ${typeof f.passRatePercent === 'number' ? `通過率 ${f.passRatePercent}%` : escapeHtml(f.acceptanceResult || '未知')}
-                    </span>
+                    <span class="section-meta tabular">${rateLabel}</span>
                   </div>
                 </div>
-                <div class="progress-track">
-                  <div class="progress-fill" data-tone="${tone}" style="width:${barPct}%"></div>
-                </div>
+                ${
+                  hasRate
+                    ? `<div class="progress-track">
+                        <div class="progress-fill" data-tone="${stall.isStalled ? 'danger' : meta.tone}" style="width:${f.passRatePercent}%"></div>
+                      </div>`
+                    : ''
+                }
+                <div class="source-meta">統計範圍：${escapeHtml(scopeLabel)}</div>
                 <div class="perf-stats tabular">
-                  <span>工時：${formatDurationMinutes(f.workMinutesToday)}</span>
-                  <span>最後活動：${formatRelativeTime(f.lastActivityAt || f.lastHeartbeat, nowMs)}</span>
+                  <span>GitHub 活動：${f.githubLastActivityAt ? formatRelativeTime(f.githubLastActivityAt, nowMs) : '未知'}</span>
+                  <span>AI 心跳：${f.aiHeartbeatAt ? formatRelativeTime(f.aiHeartbeatAt, nowMs) : '未回報'}</span>
                 </div>
                 <div class="source-meta">
-                  來源：${escapeHtml(f.dataSource?.label || '未串接')} · 更新：${formatTimestampTpe(f.dataSource?.updatedAt)}
+                  來源：${escapeHtml(f.dataSource?.label || '未串接')} · 工時：${formatDurationMinutes(f.workMinutesToday)}
                 </div>
               </div>
             `;

@@ -1,54 +1,85 @@
 import { createMockSnapshot } from './mockData.js';
-import { VALID_STATUSES, parseRelayV1Block } from './statusRules.js';
+import { VALID_STATUSES } from './statusRules.js';
 import { resolveRealAgentQuota, formatGitHubRateQuota } from './quotaRegistry.js';
-import { assertPublicSafePayload } from './sanitizer.js';
+import { sanitizePublicSnapshot } from './whitelist.js';
+import {
+  evaluateRelayIssue,
+  deduplicateTasks,
+  latestIsoTimestamp
+} from './relayLifecycle.js';
 
 export const GITHUB_REPO = 'momentxd-byte/ai-team-tower';
 export const GITHUB_API_BASE = `https://api.github.com/repos/${GITHUB_REPO}`;
 
 /**
- * Normalize a real telemetry snapshot by optionally hydrating live public GitHub API data
- * (commits, issues, tags, and response rate-limit headers) without any secrets or mock mixing.
+ * Hydrate a real telemetry snapshot with live public GitHub data (commits, issues, issue comments, tags).
+ * Guarantees:
+ * - Positive public field allowlist (`sanitizePublicSnapshot`).
+ * - Strict separation of `githubLastActivityAt` vs `aiHeartbeatAt`.
+ * - Consistent ChatGPT activity timestamps derived strictly from verified `chatgpt-external` replies.
+ * - Zero duplicate task counting (`deduplicateTasks`).
+ * - Zero mock data mixing.
  */
 export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetchedAtIso) {
   const snapshot = structuredClone(baseSnapshot);
+  snapshot.schemaVersion = 'tower-telemetry/v3';
   snapshot.isMock = false;
   snapshot.dataMode = 'real';
   snapshot.generatedAt = fetchedAtIso;
 
-  const { commits = [], issues = [], tags = [], rateLimit = null, liveConnected = false, liveError = null } = liveBundle;
+  const {
+    commits = [],
+    issues = [],
+    commentsByIssue = {},
+    tags = [],
+    rateLimit = null,
+    liveConnected = false,
+    liveError = null,
+    notModifiedCount = 0
+  } = liveBundle;
 
   snapshot.connection = {
     liveConnected,
     liveError,
+    notModifiedCount,
     sourceLabel: liveConnected
       ? `GitHub 公開 API 即時連線（${GITHUB_REPO}）`
-      : `已驗證靜態真實快照（${baseSnapshot.syncedAt ? '已離線／降級回退' : '基準快照'}）`,
+      : `已驗證靜態真實快照（${baseSnapshot.syncedAt ? '離線／降級回退' : '基準快照'}）`,
     fetchedAt: fetchedAtIso,
     syncedAt: baseSnapshot.syncedAt || fetchedAtIso,
     rateLimit: formatGitHubRateQuota(rateLimit)
   };
 
-  // Preserve V0.1 tag evidence
-  const v01Tag = tags.find((t) => t.name === 'v0.1.0');
-  if (v01Tag) {
-    snapshot.preservedRelease = {
-      tag: v01Tag.name,
-      sha: v01Tag.commit?.sha || baseSnapshot.preservedRelease?.sha || null,
-      source: `GitHub Tags API (${GITHUB_REPO})`,
-      updatedAt: fetchedAtIso
-    };
+  // Preserve V0.1 & V0.2 release tags
+  const preservedList = [];
+  for (const tagName of ['v0.2.0', 'v0.1.0']) {
+    const liveTag = tags.find((t) => t.name === tagName);
+    const baseTag = (baseSnapshot.preservedReleases || []).find((r) => r.tag === tagName);
+    if (liveTag || baseTag) {
+      preservedList.push({
+        tag: tagName,
+        sha: liveTag?.commit?.sha || baseTag?.sha || null,
+        branch: tagName === 'v0.2.0' ? 'release/v0.2' : 'release/v0.1',
+        updatedAt: fetchedAtIso
+      });
+    }
   }
+  snapshot.preservedReleases = preservedList;
+  snapshot.preservedRelease = preservedList[0] || baseSnapshot.preservedRelease || null;
 
-  // Hydrate 5F Antigravity from real latest commit on ai-team-tower
+  // Hydrate 5F Antigravity strictly from real GitHub commits (githubLastActivityAt != aiHeartbeatAt)
   const latestCommit = commits[0] || null;
   const f5 = snapshot.floors.find((f) => f.floor === 5);
   if (f5 && latestCommit) {
-    const commitTime = latestCommit.commit?.committer?.date || latestCommit.commit?.author?.date || fetchedAtIso;
+    const commitTime =
+      latestCommit.commit?.committer?.date || latestCommit.commit?.author?.date || null;
     const commitMsg = (latestCommit.commit?.message || '').split('\n')[0];
     f5.commitSha = latestCommit.sha;
-    f5.lastHeartbeat = commitTime;
+    f5.githubLastActivityAt = commitTime;
     f5.lastActivityAt = commitTime;
+    // P2: GitHub commit date is GitHub activity, NOT an AI runtime heartbeat unless explicitly reported
+    f5.aiHeartbeatAt = f5.aiHeartbeatAt || null;
+    f5.lastHeartbeat = f5.aiHeartbeatAt;
     f5.latestOutcome = `${commitMsg}（${latestCommit.sha.slice(0, 7)}）`;
     f5.dataSource = {
       label: `GitHub Commits API (${GITHUB_REPO})`,
@@ -57,111 +88,145 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     };
     if (f5.currentTask) {
       f5.currentTask.sha = latestCommit.sha;
+      f5.currentTask.progress = null; // P2: never guess unknown progress
       f5.currentTask.lastActivityAt = commitTime;
       f5.currentTask.source = f5.dataSource.label;
       f5.currentTask.updatedAt = fetchedAtIso;
     }
   }
 
-  // Hydrate real GitHub Issues from ai-team-tower (exclude PRs)
+  // Evaluate real GitHub Issues + Comments via unified ai-relay/v1 lifecycle engine
   const realIssues = issues.filter((item) => !item.pull_request);
   const dynamicTasks = [];
-  let latestRelayReview = null;
+  const latestIssueByFloor = new Map();
+  let latestReviewHandoff = null;
+  const verifiedReplyGithubTimesByFloor = new Map();
+  const verifiedReplyAiTimesByFloor = new Map();
 
   for (const iss of realIssues) {
-    const relay = parseRelayV1Block(iss.body || '');
-    const isClosed = iss.state === 'closed';
-    const taskState = isClosed
-      ? 'completed'
-      : relay && relay.receiver === 'chatgpt-external'
-        ? 'blocked'
-        : 'in_progress';
+    const issueComments = commentsByIssue[iss.number] || [];
+    const evalInfo = evaluateRelayIssue(iss, issueComments);
 
-    const ackStatus = isClosed
-      ? 'ACKED'
-      : relay && relay.status === 'DISPATCHED'
-        ? 'PENDING_ACK'
-        : 'ACKED';
-
-    const ownerFloor = relay && relay.receiver === 'chatgpt-external' ? 3 : 5;
-    const ownerName = ownerFloor === 3 ? 'ChatGPT' : 'Antigravity';
-
-    const taskRecord = {
-      id: relay?.task_id || `GH-#${iss.number}`,
+    dynamicTasks.push({
+      id: evalInfo.taskId,
       title: iss.title,
-      ownerFloor,
-      ownerName,
-      state: taskState,
-      ack: ackStatus,
-      progress: isClosed ? 100 : null,
+      ownerFloor: evalInfo.ownerFloor,
+      ownerName: evalInfo.ownerName,
+      state: evalInfo.taskState,
+      ack: evalInfo.ackStatus,
+      receptionMode: evalInfo.receptionMode,
+      progress: evalInfo.taskState === 'completed' ? 100 : null, // P2: unknown progress remains null
       sha: latestCommit?.sha || snapshot.preservedRelease?.sha || null,
-      deliverable: iss.html_url,
-      blocker:
-        !isClosed && relay && relay.receiver === 'chatgpt-external'
-          ? '已依 ai-relay/v1 建立審查 Issue，等待 ChatGPT 授權與排程接收（未收到 ACK，不假設已接收）'
-          : null,
-      acceptance: isClosed ? 'PASS' : '待驗收',
-      updatedAt: iss.updated_at || iss.created_at,
-      source: `GitHub Issues API (${GITHUB_REPO} #${iss.number})`,
+      deliverable: evalInfo.issueUrl,
+      blocker: evalInfo.blockerReason,
+      acceptance: evalInfo.acceptance,
+      updatedAt: evalInfo.updatedAt,
+      source: `GitHub Issues API (${GITHUB_REPO} #${evalInfo.issueNumber})`,
       sourceUpdatedAt: fetchedAtIso
-    };
-    dynamicTasks.push(taskRecord);
+    });
 
-    if (relay && relay.receiver === 'chatgpt-external' && !latestRelayReview) {
-      latestRelayReview = {
-        issueNumber: iss.number,
-        issueUrl: iss.html_url,
-        issueState: iss.state,
-        taskId: relay.task_id,
-        nonce: relay.nonce,
-        dispatchedAt: relay.created_at || iss.created_at,
-        expiresAt: relay.expires_at,
-        commentsCount: iss.comments || 0,
-        ackStatus: isClosed ? 'ACKED' : 'PENDING_ACK'
-      };
+    if (evalInfo.replyGithubActivityAt) {
+      const prev = verifiedReplyGithubTimesByFloor.get(evalInfo.ownerFloor);
+      verifiedReplyGithubTimesByFloor.set(
+        evalInfo.ownerFloor,
+        latestIsoTimestamp(prev, evalInfo.replyGithubActivityAt)
+      );
+    }
+    if (evalInfo.replyAiHeartbeatAt) {
+      const prev = verifiedReplyAiTimesByFloor.get(evalInfo.ownerFloor);
+      verifiedReplyAiTimesByFloor.set(
+        evalInfo.ownerFloor,
+        latestIsoTimestamp(prev, evalInfo.replyAiHeartbeatAt)
+      );
+    }
+
+    if (!latestIssueByFloor.has(evalInfo.ownerFloor)) {
+      latestIssueByFloor.set(evalInfo.ownerFloor, evalInfo);
+    }
+    if (evalInfo.isRelay && evalInfo.ownerFloor === 3 && !latestReviewHandoff) {
+      latestReviewHandoff = evalInfo;
     }
   }
 
-  // Hydrate 3F ChatGPT review office strictly from real relay review issue state
-  const f3 = snapshot.floors.find((f) => f.floor === 3);
-  if (f3 && latestRelayReview) {
-    snapshot.p3ReviewHandoff = {
-      ...latestRelayReview,
-      source: `GitHub Issues API (${GITHUB_REPO} #${latestRelayReview.issueNumber})`,
-      updatedAt: fetchedAtIso,
-      blockerReason:
-        latestRelayReview.issueState === 'open' && latestRelayReview.commentsCount === 0
-          ? '已自動建立 ai-relay/v1 審查 Issue，但 ChatGPT 端尚未配置此 Repo 接收排程與授權，目前無 ACK 回覆（絕不假設已自動接收）'
-          : null
-    };
+  // Hydrate floors (3F ChatGPT + any of Dot/Muse/Gemini Helium/Grok Build if a real issue exists)
+  for (const floor of snapshot.floors) {
+    if (floor.floor === 5 || floor.floor === 7) continue;
 
-    if (latestRelayReview.issueState === 'open' && latestRelayReview.commentsCount === 0) {
-      f3.status = 'blocked';
-      f3.ackStatus = 'PENDING_ACK';
-      f3.currentTask = {
-        id: latestRelayReview.taskId,
-        title: `V0.2 技術審查交接（Issue #${latestRelayReview.issueNumber}）`,
-        progress: null,
-        sha: latestCommit?.sha || null,
-        startedAt: latestRelayReview.dispatchedAt,
-        lastProgressAt: null
-      };
-      f3.blockerReason = snapshot.p3ReviewHandoff.blockerReason;
-      f3.acceptanceResult = '待驗收';
-      f3.dataSource = {
-        label: `GitHub Issues API (${GITHUB_REPO} #${latestRelayReview.issueNumber})`,
+    const latestRelay = latestIssueByFloor.get(floor.floor);
+    const verifiedReplyGh = verifiedReplyGithubTimesByFloor.get(floor.floor) || null;
+    const verifiedReplyAi = verifiedReplyAiTimesByFloor.get(floor.floor) || null;
+
+    // P2 Consistency Fix: ChatGPT & other receivers' activity timestamps ONLY advance on THEIR OWN verified replies
+    floor.githubLastActivityAt = latestIsoTimestamp(floor.githubLastActivityAt, verifiedReplyGh);
+    floor.aiHeartbeatAt = latestIsoTimestamp(floor.aiHeartbeatAt, verifiedReplyAi);
+    floor.lastActivityAt = floor.githubLastActivityAt;
+    floor.lastHeartbeat = floor.aiHeartbeatAt;
+
+    if (latestRelay) {
+      floor.ackStatus = latestRelay.ackStatus;
+      floor.acceptanceResult = latestRelay.acceptance;
+      floor.dataSource = {
+        label: `GitHub Issues API (${GITHUB_REPO} #${latestRelay.issueNumber})`,
         type: liveConnected ? 'live_github_api' : 'synced_snapshot',
         updatedAt: fetchedAtIso
       };
+
+      if (latestRelay.taskState === 'completed') {
+        floor.status = 'idle';
+        floor.currentTask = null;
+        floor.blockerReason = null;
+      } else if (latestRelay.taskState === 'error') {
+        floor.status = 'error';
+        floor.blockerReason = latestRelay.blockerReason || '審查未通過或回報失敗';
+        floor.currentTask = {
+          id: latestRelay.taskId,
+          title: `Issue #${latestRelay.issueNumber}（${latestRelay.taskId}）`,
+          progress: null,
+          sha: latestCommit?.sha || null,
+          startedAt: latestRelay.dispatchedAt,
+          lastActivityAt: latestRelay.updatedAt,
+          lastProgressAt: null
+        };
+      } else {
+        floor.status = 'blocked';
+        floor.blockerReason = latestRelay.blockerReason;
+        floor.currentTask = {
+          id: latestRelay.taskId,
+          title: `技術審查交接（Issue #${latestRelay.issueNumber}）`,
+          progress: null, // P2: unknown progress never guessed
+          sha: latestCommit?.sha || null,
+          startedAt: latestRelay.dispatchedAt,
+          lastActivityAt: latestRelay.updatedAt,
+          lastProgressAt: null
+        };
+      }
     }
   }
 
-  // Combine live GitHub issues with sanitized historical milestone records (deduplicated by ID)
-  const seenIds = new Set(dynamicTasks.map((t) => t.id));
-  const historicalTasks = (baseSnapshot.tasks || []).filter((t) => !seenIds.has(t.id));
-  snapshot.tasks = [...dynamicTasks, ...historicalTasks];
+  if (latestReviewHandoff) {
+    snapshot.reviewHandoff = {
+      protocol: 'ai-relay/v1',
+      issueNumber: latestReviewHandoff.issueNumber,
+      issueUrl: latestReviewHandoff.issueUrl,
+      issueState: latestReviewHandoff.issueState,
+      taskId: latestReviewHandoff.taskId,
+      dispatchedAt: latestReviewHandoff.dispatchedAt,
+      expiresAt: latestReviewHandoff.expiresAt,
+      commentsCount: latestReviewHandoff.commentsCount,
+      ackStatus: latestReviewHandoff.ackStatus,
+      receptionMode: latestReviewHandoff.receptionMode,
+      verifiedVerdict: latestReviewHandoff.verifiedVerdict,
+      blockerReason: latestReviewHandoff.blockerReason,
+      source: `GitHub Issues API (${GITHUB_REPO} #${latestReviewHandoff.issueNumber})`,
+      updatedAt: fetchedAtIso
+    };
+  }
 
-  // Refresh legal quotas on all floors so NO real-mode floor ever shows fabricated quota
+  // P2 Deduplication: strict canonical task_id dedupe so NO review task is ever double-counted
+  const historicalTasks = baseSnapshot.tasks || [];
+  snapshot.tasks = deduplicateTasks([...dynamicTasks, ...historicalTasks]);
+
+  // Enforce strict P2 legal quota & honest sample counts across all floors
   for (const floor of snapshot.floors) {
     floor.dataMode = 'real';
     floor.quota = resolveRealAgentQuota(floor.id, fetchedAtIso);
@@ -174,19 +239,20 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     }
   }
 
-  assertPublicSafePayload(snapshot);
-  return snapshot;
+  // P2 Positive Allowlist + Defense-in-depth Secret Scan
+  return sanitizePublicSnapshot(snapshot);
 }
 
 /**
- * RealTowerProvider (V0.2 Default):
- * Strictly real data ONLY — zero mock mixing, zero secrets in browser, graceful fallback.
+ * RealTowerProvider (V0.3 Default):
+ * Supports HTTP ETag (`If-None-Match`) caching to conserve GitHub API quota during 60s foreground sync.
  */
 export class RealTowerProvider {
   constructor(snapshotUrl = './data/real-snapshot.json') {
     this.mode = 'real';
-    this.name = '真實資料提供者（GitHub Public API + 脫敏基準快照）';
+    this.name = '真實資料提供者（GitHub Public API + ETag + 白名單脫敏快照）';
     this.snapshotUrl = snapshotUrl;
+    this.etagCache = new Map(); // url -> { etag, data }
   }
 
   async fetchBaseSnapshot() {
@@ -195,21 +261,20 @@ export class RealTowerProvider {
       throw new Error(`無法載入真實基準快照：HTTP ${res.status}`);
     }
     const json = await res.json();
-    assertPublicSafePayload(json);
-    return json;
+    return sanitizePublicSnapshot(json);
   }
 
-  async fetchLiveGitHub() {
+  async fetchJsonWithEtag(url) {
+    const cached = this.etagCache.get(url);
     const headers = { Accept: 'application/vnd.github+json' };
-    const [commitsRes, issuesRes, tagsRes] = await Promise.all([
-      fetch(`${GITHUB_API_BASE}/commits?per_page=8`, { headers }),
-      fetch(`${GITHUB_API_BASE}/issues?state=all&per_page=20`, { headers }),
-      fetch(`${GITHUB_API_BASE}/tags?per_page=5`, { headers })
-    ]);
+    if (cached?.etag) {
+      headers['If-None-Match'] = cached.etag;
+    }
 
-    const limit = Number(commitsRes.headers.get('x-ratelimit-limit'));
-    const remaining = Number(commitsRes.headers.get('x-ratelimit-remaining'));
-    const resetEpoch = Number(commitsRes.headers.get('x-ratelimit-reset'));
+    const res = await fetch(url, { headers });
+    const limit = Number(res.headers.get('x-ratelimit-limit'));
+    const remaining = Number(res.headers.get('x-ratelimit-remaining'));
+    const resetEpoch = Number(res.headers.get('x-ratelimit-reset'));
     const rateLimit =
       Number.isFinite(limit) && limit > 0
         ? {
@@ -221,30 +286,79 @@ export class RealTowerProvider {
           }
         : null;
 
+    if (res.status === 304 && cached) {
+      return { ok: true, notModified: true, data: cached.data, status: 304, rateLimit };
+    }
+
+    if (!res.ok) {
+      return { ok: false, notModified: false, data: cached?.data || [], status: res.status, rateLimit };
+    }
+
+    const data = await res.json();
+    const etag = res.headers.get('etag');
+    if (etag) {
+      this.etagCache.set(url, { etag, data });
+    }
+    return { ok: true, notModified: false, data, status: res.status, rateLimit };
+  }
+
+  async fetchLiveGitHub() {
+    const [commitsRes, issuesRes, tagsRes] = await Promise.all([
+      this.fetchJsonWithEtag(`${GITHUB_API_BASE}/commits?per_page=8`),
+      this.fetchJsonWithEtag(`${GITHUB_API_BASE}/issues?state=all&per_page=20`),
+      this.fetchJsonWithEtag(`${GITHUB_API_BASE}/tags?per_page=6`)
+    ]);
+
+    const rateLimit = commitsRes.rateLimit || issuesRes.rateLimit || tagsRes.rateLimit || null;
+    let notModifiedCount =
+      (commitsRes.notModified ? 1 : 0) +
+      (issuesRes.notModified ? 1 : 0) +
+      (tagsRes.notModified ? 1 : 0);
+
     if (!commitsRes.ok || !issuesRes.ok) {
       return {
         liveConnected: false,
-        liveError: `GitHub 公開 API 回應 HTTP ${commitsRes.status}/${issuesRes.status}（改用已驗證真實快照）`,
+        liveError: `GitHub 公開 API 回應 HTTP ${commitsRes.status}/${issuesRes.status}（使用已驗證真實快照）`,
         rateLimit,
+        notModifiedCount,
         commits: [],
         issues: [],
+        commentsByIssue: {},
         tags: []
       };
     }
 
-    const [commits, issues, tags] = await Promise.all([
-      commitsRes.json(),
-      issuesRes.json(),
-      tagsRes.ok ? tagsRes.json() : Promise.resolve([])
-    ]);
+    const issues = Array.isArray(issuesRes.data) ? issuesRes.data : [];
+    const commentsByIssue = {};
+
+    // Fetch comments ONLY for relay issues that actually have comments > 0 (saves API quota!)
+    const issuesWithComments = issues.filter((i) => !i.pull_request && (i.comments || 0) > 0).slice(0, 5);
+    if (issuesWithComments.length > 0) {
+      const commentResults = await Promise.all(
+        issuesWithComments.map((i) =>
+          this.fetchJsonWithEtag(`${GITHUB_API_BASE}/issues/${i.number}/comments?per_page=20`).then((r) => ({
+            num: i.number,
+            res: r
+          }))
+        )
+      );
+      for (const item of commentResults) {
+        if (item.res.ok && Array.isArray(item.res.data)) {
+          commentsByIssue[item.num] = item.res.data;
+          if (item.res.notModified) notModifiedCount += 1;
+        }
+      }
+    }
 
     return {
       liveConnected: true,
       liveError: null,
       rateLimit,
-      commits: Array.isArray(commits) ? commits : [],
-      issues: Array.isArray(issues) ? issues : [],
-      tags: Array.isArray(tags) ? tags : []
+      notModifiedCount,
+      commits: Array.isArray(commitsRes.data) ? commitsRes.data : [],
+      issues,
+      commentsByIssue,
+      tags: tagsRes.ok && Array.isArray(tagsRes.data) ? tagsRes.data : []
     };
   }
 
@@ -255,8 +369,10 @@ export class RealTowerProvider {
       liveConnected: false,
       liveError: '離線或未執行即時連線',
       rateLimit: base.connection?.rateLimit || null,
+      notModifiedCount: 0,
       commits: [],
       issues: [],
+      commentsByIssue: {},
       tags: []
     };
 
@@ -289,6 +405,7 @@ export class MockTowerProvider {
     snapshot.connection = {
       liveConnected: false,
       liveError: null,
+      notModifiedCount: 0,
       sourceLabel: '模擬展示模式（與真實資料完全隔離）',
       fetchedAt: nowIso,
       syncedAt: nowIso,
@@ -305,7 +422,11 @@ export class MockTowerProvider {
       floor.dataMode = 'mock';
       floor.ackStatus = floor.currentTask ? 'ACKED' : 'NONE';
       floor.commitSha = floor.floor === 5 ? 'mock-demo' : null;
+      floor.githubLastActivityAt = floor.lastHeartbeat;
+      floor.aiHeartbeatAt = floor.lastHeartbeat;
       floor.lastActivityAt = floor.lastHeartbeat;
+      floor.passSampleCount = typeof floor.completedTodayCount === 'number' ? floor.completedTodayCount : 0;
+      floor.passScopeLabel = '模擬展示樣本（非真實統計）';
       floor.dataSource = {
         label: '模擬展示資料（Mock v1）',
         type: 'mock',
@@ -317,28 +438,27 @@ export class MockTowerProvider {
         floor.status = overrideStatus;
         if (overrideStatus === 'no_data') {
           floor.currentTask = null;
+          floor.githubLastActivityAt = null;
+          floor.aiHeartbeatAt = null;
           floor.lastHeartbeat = null;
           floor.lastActivityAt = null;
           floor.workMinutesToday = null;
           floor.blockerReason = null;
-          floor.acceptanceResult = '無資料';
+          floor.acceptanceResult = '未知';
         } else if (overrideStatus === 'idle') {
           floor.currentTask = null;
           floor.blockerReason = null;
-          floor.lastHeartbeat = new Date(nowMs - 120000).toISOString();
-          floor.lastActivityAt = floor.lastHeartbeat;
+          const t = new Date(nowMs - 120000).toISOString();
+          floor.githubLastActivityAt = t;
+          floor.aiHeartbeatAt = t;
+          floor.lastHeartbeat = t;
+          floor.lastActivityAt = t;
         } else if (overrideStatus === 'blocked') {
           floor.blockerReason = floor.blockerReason || '模擬展示：等待前置審查或資源解鎖';
-          floor.lastHeartbeat = new Date(nowMs - 180000).toISOString();
-          floor.lastActivityAt = floor.lastHeartbeat;
         } else if (overrideStatus === 'error') {
           floor.blockerReason = floor.blockerReason || '模擬展示：回報異常警示，需人工檢修';
-          floor.lastHeartbeat = new Date(nowMs - 240000).toISOString();
-          floor.lastActivityAt = floor.lastHeartbeat;
         } else if (overrideStatus === 'working') {
           floor.blockerReason = null;
-          floor.lastHeartbeat = new Date(nowMs - 60000).toISOString();
-          floor.lastActivityAt = floor.lastHeartbeat;
           if (!floor.currentTask) {
             floor.currentTask = {
               id: `DEMO-${floor.floor}F`,
@@ -354,6 +474,7 @@ export class MockTowerProvider {
 
     for (const t of snapshot.tasks) {
       t.ack = t.state === 'blocked' ? 'PENDING_ACK' : 'ACKED';
+      t.receptionMode = 'not_applicable';
       t.source = '模擬展示資料（Mock v1）';
       t.sourceUpdatedAt = nowIso;
     }
@@ -380,13 +501,12 @@ export class RemoteJsonProvider {
 
   async fetchSnapshot() {
     if (!this.endpointUrl) {
-      throw new Error('尚未設定真實資料端點（v1/v2 Fail-Closed，不偽造即時資料）');
+      throw new Error('尚未設定真實資料端點（Fail-Closed，不偽造即時資料）');
     }
     const res = await fetch(this.endpointUrl, { headers: { Accept: 'application/json' }, cache: 'no-store' });
     if (!res.ok) throw new Error(`遠端端點回應異常：HTTP ${res.status}`);
     const data = await res.json();
-    assertPublicSafePayload(data);
-    return { ...data, isMock: false, dataMode: 'real' };
+    return sanitizePublicSnapshot({ ...data, isMock: false, dataMode: 'real' });
   }
 }
 
@@ -397,7 +517,6 @@ export function createProviders() {
   };
 }
 
-// Keep V0.1 export for full backward compatibility
 export function createDefaultProvider() {
   return new MockTowerProvider();
 }

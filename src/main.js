@@ -1,14 +1,17 @@
 import { createProviders } from './data/provider.js';
 import { computeTowerSummary, formatTimestampTpe } from './data/statusRules.js';
-import { renderTowerView } from './components/towerRenderer.js';
+import { ForegroundPollingController } from './data/pollingController.js';
+import { createTowerSceneAdapter } from './renderers/sceneAdapter.js';
 import { renderFloorDetailSheet, renderPwaInfoSheet } from './components/floorModal.js';
 import { renderTasksView, renderMonitorView, renderPerformanceView } from './components/views.js';
 
-const APP_VERSION = '0.2.0';
+const APP_VERSION = '0.3.0';
 const THEME_KEY = 'ai-team-tower-theme';
 const MODE_KEY = 'ai-team-tower-data-mode';
+const SW_UPDATE_MIN_INTERVAL_MS = 5 * 60_000;
 
 const providers = createProviders();
+const sceneAdapter = createTowerSceneAdapter('2.5d');
 
 const state = {
   tab: 'tower',
@@ -27,8 +30,27 @@ const state = {
   deferredInstallPrompt: null,
   swRegistration: null,
   swWaiting: null,
-  swStatus: '離線快取初始化中'
+  swStatus: '離線快取初始化中',
+  lastSwCheckMs: 0,
+  pollPlan: {
+    intervalMs: 60_000,
+    paused: false,
+    reason: 'normal_60s',
+    label: '前景自動同步（每 60 秒）'
+  }
 };
+
+const poller = new ForegroundPollingController({
+  onTick: async () => {
+    if (!document.hidden && state.dataMode === 'real') {
+      await refreshData({ silent: true });
+    }
+  },
+  onPlanChange: (plan) => {
+    state.pollPlan = plan;
+    syncModeChrome();
+  }
+});
 
 function getInitialTheme() {
   try {
@@ -71,7 +93,7 @@ function applyTheme(theme) {
   try {
     localStorage.setItem(THEME_KEY, theme);
   } catch {
-    // ignore storage restriction
+    // ignore
   }
 }
 
@@ -91,14 +113,35 @@ function syncModeChrome() {
   if (banner && bannerText) {
     banner.className = `mode-banner ${isMock ? 'is-mock' : 'is-real'}`;
     if (state.loading) {
-      bannerText.textContent = isMock ? '載入隔離模擬展示資料…' : '正在連線 GitHub 公開 API 同步真實資料…';
+      bannerText.textContent = isMock ? '載入隔離模擬展示資料…' : '正在自動同步 GitHub 真實資料…';
     } else if (state.snapshot) {
       const updatedStr = formatTimestampTpe(state.snapshot.connection?.fetchedAt || state.snapshot.generatedAt);
-      bannerText.textContent = isMock
-        ? `模擬展示模式（與真實資料完全隔離）· ${updatedStr}`
-        : `${state.snapshot.connection?.liveConnected ? '真實即時連線' : '真實驗證快照'} · 更新 ${updatedStr}`;
+      if (isMock) {
+        bannerText.textContent = `模擬展示模式（完全隔離）· ${updatedStr}`;
+      } else {
+        const syncKind = state.snapshot.connection?.liveConnected ? '即時同步' : '驗證快照';
+        const cadence =
+          state.pollPlan?.reason === 'normal_60s'
+            ? '60s 自動'
+            : state.pollPlan?.reason === 'throttled_medium'
+              ? '180s 節流'
+              : state.pollPlan?.reason === 'throttled_low'
+                ? '300s 節流'
+                : state.pollPlan?.reason === 'rate_limit_guard'
+                  ? '額度暫停'
+                  : '背景暫停';
+        bannerText.textContent = `${syncKind} · ${cadence} · ${updatedStr}`;
+      }
     }
   }
+}
+
+function reschedulePolling() {
+  poller.schedule({
+    rateLimit: state.snapshot?.connection?.rateLimit || null,
+    isVisible: !document.hidden,
+    dataMode: state.dataMode
+  });
 }
 
 async function setDataMode(mode) {
@@ -115,18 +158,22 @@ async function setDataMode(mode) {
   await refreshData();
 }
 
-async function refreshData() {
+async function refreshData({ silent = false } = {}) {
+  if (state.loading) return;
   state.loading = true;
-  syncModeChrome();
+  if (!silent) syncModeChrome();
+
   const activeProvider = state.dataMode === 'mock' ? providers.mock : providers.real;
   const nowMs = Date.now();
   try {
     state.snapshot = await activeProvider.fetchSnapshot(nowMs);
     state.summary = computeTowerSummary(state.snapshot.floors, state.snapshot.tasks, nowMs);
+    poller.markSynced(nowMs);
   } catch (err) {
     console.error('Data fetch failed:', err);
   } finally {
     state.loading = false;
+    reschedulePolling();
     syncModeChrome();
     render();
   }
@@ -138,7 +185,7 @@ function render() {
   const mainEl = document.getElementById('app-view-root');
 
   if (state.tab === 'tower') {
-    mainEl.innerHTML = renderTowerView({
+    mainEl.innerHTML = sceneAdapter.render({
       snapshot: state.snapshot,
       summary: state.summary,
       theme: state.theme,
@@ -159,7 +206,9 @@ function render() {
       nowMs,
       simFloor: state.simFloor,
       simStatus: state.simStatus,
-      swStatus: state.swStatus
+      swStatus: state.swStatus,
+      pollPlan: state.pollPlan,
+      sceneAdapter
     });
   } else if (state.tab === 'performance') {
     mainEl.innerHTML = renderPerformanceView({
@@ -199,7 +248,7 @@ function renderSheet() {
   if (state.sheetMode === 'floor' && state.snapshot) {
     const floor = state.snapshot.floors.find((f) => f.floor === state.sheetFloor);
     if (floor) {
-      panel.innerHTML = renderFloorDetailSheet(floor, Date.now());
+      panel.innerHTML = renderFloorDetailSheet(floor, state.snapshot.floors, Date.now());
     }
   } else if (state.sheetMode === 'pwa') {
     const isStandalone =
@@ -209,7 +258,8 @@ function renderSheet() {
       swStatus: state.swStatus,
       canNativeInstall: Boolean(state.deferredInstallPrompt),
       isStandalone,
-      preservedRelease: state.snapshot?.preservedRelease || null
+      preservedReleases: state.snapshot?.preservedReleases || [],
+      hasWaitingUpdate: Boolean(state.swWaiting)
     });
   }
 
@@ -236,7 +286,7 @@ function closeSheet() {
   renderSheet();
 }
 
-function showUpdateBanner(message = '發現 AI Team Tower 新版本') {
+function showUpdateBanner(message = '發現 AI Team Tower 新版本，免重裝即可升級') {
   const banner = document.getElementById('pwa-update-banner');
   const text = document.getElementById('pwa-update-text');
   if (banner && text) {
@@ -244,6 +294,32 @@ function showUpdateBanner(message = '發現 AI Team Tower 新版本') {
     banner.hidden = false;
   }
 }
+
+async function checkSwUpdate(force = false) {
+  if (!state.swRegistration) return;
+  const now = Date.now();
+  if (!force && now - state.lastSwCheckMs < SW_UPDATE_MIN_INTERVAL_MS) return;
+  state.lastSwCheckMs = now;
+  try {
+    await state.swRegistration.update();
+  } catch {
+    // offline or transient failure
+  }
+}
+
+/* Visibility Lifecycle: Stop polling in background; auto-resume & check updates in foreground */
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    reschedulePolling();
+  } else {
+    checkSwUpdate(false);
+    if (state.dataMode === 'real' && poller.shouldRefreshOnResume()) {
+      refreshData({ silent: true });
+    } else {
+      reschedulePolling();
+    }
+  }
+});
 
 /* Event Delegation */
 document.addEventListener('click', async (e) => {
@@ -296,7 +372,7 @@ document.addEventListener('click', async (e) => {
       applyTheme(state.theme === 'dark' ? 'light' : 'dark');
       render();
     } else if (action === 'refresh-data') {
-      await refreshData();
+      await refreshData({ silent: false });
     } else if (action === 'open-pwa-sheet') {
       openPwaSheet();
     } else if (action === 'apply-sim' && state.dataMode === 'mock') {
@@ -324,12 +400,8 @@ document.addEventListener('click', async (e) => {
       if (state.swRegistration) {
         state.swStatus = '正在檢查更新…';
         renderSheet();
-        try {
-          await state.swRegistration.update();
-          state.swStatus = state.swWaiting ? '有可用更新待套用' : `已是最新版本 (v${APP_VERSION})`;
-        } catch {
-          state.swStatus = '離線或無法連線檢查更新';
-        }
+        await checkSwUpdate(true);
+        state.swStatus = state.swWaiting ? '有可用新版本，請點擊一鍵更新' : `已是最新版本 (v${APP_VERSION})`;
         renderSheet();
       } else {
         state.swStatus = '目前環境未啟用 Service Worker';
@@ -356,7 +428,7 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-/* PWA Install Prompt & Service Worker Update Lifecycle */
+/* PWA Install Prompt & Automatic New-Version Detection */
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
   state.deferredInstallPrompt = e;
@@ -399,6 +471,9 @@ async function registerServiceWorker() {
         window.location.reload();
       }
     });
+
+    // Proactive automatic update check shortly after boot
+    checkSwUpdate(true);
   } catch (err) {
     state.swStatus = `SW 註冊略過 (${err.message})`;
   }

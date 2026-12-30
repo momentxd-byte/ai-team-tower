@@ -1,9 +1,9 @@
 {
   "name": "ai-team-tower",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "AI Team Tower V0.2 — 2.5D architectural cutaway PWA with real GitHub telemetry, strict Real/Mock isolation, and legal quota governance",
+  "description": "AI Team Tower V0.3 — 2.5D mobile-first PWA with adaptive 60s foreground sync, positive field allowlist, Boss overview, and GitHub ai-relay/v1 review lifecycle",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "sync:telemetry": "node scripts/sync-real-telemetry.mjs",
