@@ -19,8 +19,10 @@ function escapeHtml(str) {
 }
 
 const TASK_STATE_BADGE = {
-  pending_ack: { label: '等待接收', tone: 'warn' },
+  pending_ack: { label: '等待 ACK', tone: 'warn' },
+  acked: { label: '已接收（待 START）', tone: 'idle' },
   in_progress: { label: '執行中', tone: 'ok' },
+  awaiting_approval: { label: '等待批准', tone: 'warn' },
   awaiting_review: { label: '待審查', tone: 'warn' },
   blocked: { label: '阻塞中', tone: 'warn' },
   error: { label: '異常', tone: 'danger' },
@@ -31,14 +33,23 @@ const TASK_STATE_BADGE = {
   completed: { label: '已完成', tone: 'idle' }
 };
 
-const ACTIVE_TASK_STATES = new Set(['pending_ack', 'in_progress', 'awaiting_review', 'blocked', 'error']);
+const ACTIVE_TASK_STATES = new Set([
+  'pending_ack',
+  'acked',
+  'in_progress',
+  'awaiting_approval',
+  'awaiting_review',
+  'blocked',
+  'error'
+]);
 const HISTORICAL_TASK_STATES = new Set(['superseded', 'expired', 'incompatible_legacy', 'closed_unverified']);
 
 /**
- * Tab 2: 任務 (Tasks View — Deduplicated, multi-round delivery history, awaiting_review, superseding & legacy tags)
+ * Tab 2: 任務 (Tasks View — P0 Real Relay Workbench, multi-round delivery history, awaiting_review, superseding & legacy tags)
  */
 export function renderTasksView({ snapshot, taskFilter, nowMs }) {
   const isMock = Boolean(snapshot.isMock);
+  const wb = !isMock && snapshot.workbench ? snapshot.workbench : null;
   const filters = [
     { key: 'all', label: `全部 (${snapshot.tasks.length})` },
     { key: 'active', label: '進行／待審' },
@@ -55,12 +66,38 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
 
   const floorByNum = new Map(snapshot.floors.map((f) => [f.floor, f]));
 
+  const workbenchHtml = wb
+    ? `
+      <div class="card card-compact" id="relay-workbench-panel" style="margin-bottom:10px;">
+        <div class="section-head" style="margin-bottom:6px;">
+          <h3 class="section-title" style="font-size:13.5px;">P0 真實接力工作台（${escapeHtml(wb.schemaVersion || 'tower-workbench/v1')}）</h3>
+          <span class="status-pill" data-tone="warn">兩次自動接力：${escapeHtml(wb.twoRoundAutoRelayStatus || 'NOT RUN')}</span>
+        </div>
+        <div class="source-meta" style="margin-bottom:6px;">
+          <strong>鐵律：</strong>運輸成功 ≠ 業務成功 · GitHub 讀取 ≠ 自動喚醒 · Codex 備援禁止派工 · 唯一成員數 ${wb.uniqueMemberCount || 0}（Muse／Karina 不重複計數）
+        </div>
+        <div class="source-meta tabular" style="display:flex;gap:6px;flex-wrap:wrap;">
+          <span class="sha-chip">待 ACK ${wb.stageCounts?.pending_ack ?? 0}</span>
+          <span class="sha-chip">已接收 ${wb.stageCounts?.acked ?? 0}</span>
+          <span class="sha-chip">執行中(START) ${wb.stageCounts?.in_progress ?? 0}</span>
+          <span class="sha-chip">待批准 ${wb.stageCounts?.awaiting_approval ?? 0}</span>
+          <span class="sha-chip">已交付待驗 ${wb.stageCounts?.awaiting_review ?? 0}</span>
+          <span class="sha-chip">PASS ${wb.stageCounts?.pass ?? 0}</span>
+          <span class="sha-chip">FAIL ${wb.stageCounts?.fail ?? 0}</span>
+          <span class="sha-chip">NOT RUN ${wb.stageCounts?.not_run ?? 0}</span>
+        </div>
+      </div>
+    `
+    : '';
+
   return `
     <section class="view-section" aria-label="團隊任務清單">
       <div class="section-head">
         <h2 class="section-title">團隊任務看板</h2>
         ${isMock ? `<span class="mock-tag">模擬展示</span>` : `<span class="real-tag">真實資料</span>`}
       </div>
+
+      ${workbenchHtml}
 
       <div class="chip-row">
         ${filters

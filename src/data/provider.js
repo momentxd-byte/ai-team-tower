@@ -19,6 +19,7 @@ import {
   MANUAL_REFRESH_COOLDOWN_MS,
   MIN_LIVE_FETCH_GAP_MS
 } from './pollingController.js';
+import { AUXILIARY_OFFICE_SEATS, buildWorkbenchSummary } from './relayWorkbench.js';
 
 export const GITHUB_REPO = 'momentxd-byte/ai-team-tower';
 export const GITHUB_API_BASE = `https://api.github.com/repos/${GITHUB_REPO}`;
@@ -498,10 +499,12 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
         source: floor.dataSource.label,
         updatedAt: fetchedAtIso
       };
-    } else if (latestRelay.taskState === 'in_progress') {
-      // Strictly ACKed task: stall timer anchors ONLY to credible post-ACK activity explicitly linked to THIS task!
+    } else if (latestRelay.taskState === 'in_progress' || latestRelay.taskState === 'acked') {
+      // Strictly ACKed task: only mark `working`/`in_progress` when verifiable business START evidence
+      // OR an explicitly task-linked post-ACK commit exists; ACK alone stays `acked`!
       const ackMs = latestRelay.ackedAt ? Date.parse(latestRelay.ackedAt) : NaN;
       let postAckActivity = latestRelay.ackedAt || null;
+      let hasLinkedPostAckCommit = false;
 
       // Include THIS issue's own verified post-ACK comment activity if newer than ackedAt
       const replyGhMs = latestRelay.replyGithubActivityAt ? Date.parse(latestRelay.replyGithubActivityAt) : NaN;
@@ -536,17 +539,21 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
             deliveredSha && cSha && (cSha === deliveredSha || cSha.startsWith(deliveredSha) || deliveredSha.startsWith(cSha))
           );
           if (linkedByMsg || linkedBySha) {
+            hasLinkedPostAckCommit = true;
             postAckActivity = latestIsoTimestamp(postAckActivity, cTime);
           }
         }
       }
 
-      floor.status = 'working';
-      floor.blockerReason = null;
+      const businessStarted = Boolean(latestRelay.taskState === 'in_progress' || hasLinkedPostAckCommit);
+      floor.status = businessStarted ? 'working' : 'acked';
+      floor.blockerReason = businessStarted ? null : latestRelay.blockerReason;
       floor.currentTask = {
         id: latestRelay.taskId,
-        title: `Issue #${latestRelay.issueNumber}（${latestRelay.taskId}）`,
-        state: 'in_progress',
+        title: businessStarted
+          ? `Issue #${latestRelay.issueNumber}（${latestRelay.taskId}）`
+          : `已接收・待業務 START（Issue #${latestRelay.issueNumber} · ${latestRelay.taskId}）`,
+        state: businessStarted ? 'in_progress' : 'acked',
         ack: 'ACKED',
         ackedAt: latestRelay.ackedAt,
         verifiedActivityAt: postAckActivity,
@@ -555,9 +562,30 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
         deliveryCount: latestRelay.deliveryCount || 0,
         latestDeliveredAt: latestRelay.latestDeliveredAt || null,
         deliveryHistory: Array.isArray(latestRelay.deliveryHistory) ? latestRelay.deliveryHistory : [],
-        startedAt: latestRelay.ackedAt || latestRelay.dispatchedAt,
+        startedAt: latestRelay.startedAt || latestRelay.ackedAt || latestRelay.dispatchedAt,
         lastActivityAt: postAckActivity,
         lastProgressAt: postAckActivity,
+        source: floor.dataSource.label,
+        updatedAt: fetchedAtIso
+      };
+    } else if (latestRelay.taskState === 'awaiting_approval') {
+      floor.status = 'awaiting_approval';
+      floor.blockerReason = latestRelay.blockerReason || '等待老闆或協調窗口正式批准';
+      floor.currentTask = {
+        id: latestRelay.taskId,
+        title: `等待批准（Issue #${latestRelay.issueNumber} · ${latestRelay.taskId}）`,
+        state: 'awaiting_approval',
+        ack: 'ACKED',
+        ackedAt: latestRelay.ackedAt,
+        verifiedActivityAt: latestRelay.replyGithubActivityAt,
+        progress: null,
+        sha: latestRelay.commitSha || null,
+        deliveryCount: latestRelay.deliveryCount || 0,
+        latestDeliveredAt: latestRelay.latestDeliveredAt || null,
+        deliveryHistory: Array.isArray(latestRelay.deliveryHistory) ? latestRelay.deliveryHistory : [],
+        startedAt: latestRelay.ackedAt || latestRelay.dispatchedAt,
+        lastActivityAt: latestRelay.updatedAt,
+        lastProgressAt: latestRelay.updatedAt,
         source: floor.dataSource.label,
         updatedAt: fetchedAtIso
       };
@@ -695,6 +723,10 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       floor.passScopeLabel = `已結案驗證紀錄（${floorDecided.map((t) => t.id).join(' / ')}）`;
     }
   }
+
+  // P0 Real Relay Workbench & Reserve/Unconnected Office Seats (zero impact on 7F–1F history)
+  snapshot.auxiliarySeats = AUXILIARY_OFFICE_SEATS.map((s) => ({ ...s }));
+  snapshot.workbench = buildWorkbenchSummary(snapshot.tasks, snapshot.floors, fetchedAtIso);
 
   // Positive Allowlist + Defense-in-depth Secret Scan
   return sanitizePublicSnapshot(snapshot);
@@ -895,6 +927,12 @@ export class RealTowerProvider {
       throw new Error(`無法載入真實基準快照：HTTP ${res.status}`);
     }
     const json = await res.json();
+    if (!Array.isArray(json.auxiliarySeats) || json.auxiliarySeats.length === 0) {
+      json.auxiliarySeats = AUXILIARY_OFFICE_SEATS.map((s) => ({ ...s }));
+    }
+    if (!json.workbench) {
+      json.workbench = buildWorkbenchSummary(json.tasks || [], json.floors || [], json.generatedAt || json.syncedAt || null);
+    }
     return sanitizePublicSnapshot(json);
   }
 

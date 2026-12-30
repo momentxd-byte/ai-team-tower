@@ -221,7 +221,13 @@ function renderCharacter(avatarKey, status) {
     `;
   }
 
-  if (status === 'idle' || status === 'awaiting_review' || status === 'pending_ack') {
+  if (
+    status === 'idle' ||
+    status === 'acked' ||
+    status === 'awaiting_approval' ||
+    status === 'awaiting_review' ||
+    status === 'pending_ack'
+  ) {
     // Calm standing pose (never displays fault/blocked warning beacon for awaiting_review or pending_ack)
     return `
       <g transform="translate(190, 86) scale(1.14)">
@@ -454,7 +460,11 @@ export function renderTowerView({
         });
 
   const isMock = Boolean(snapshot.isMock);
-  const waitingTotal = (counts.awaiting_review || 0) + (counts.pending_ack || 0);
+  const waitingTotal =
+    (counts.awaiting_review || 0) +
+    (counts.pending_ack || 0) +
+    (counts.acked || 0) +
+    (counts.awaiting_approval || 0);
   const filters = [
     { key: 'all', label: `全部 (${snapshot.floors.length})` },
     { key: 'working', label: `執行中 (${counts.working})` },
@@ -564,6 +574,38 @@ export function renderTowerView({
           })
           .join('');
 
+  const auxSeats =
+    Array.isArray(snapshot.auxiliarySeats) && snapshot.auxiliarySeats.length > 0
+      ? snapshot.auxiliarySeats
+      : [];
+
+  const auxSeatsHtml =
+    !isMock && auxSeats.length > 0
+      ? `
+        <div class="card card-compact" id="auxiliary-seats-card" style="margin-top:10px;">
+          <div class="section-head" style="margin-bottom:6px;">
+            <h3 class="section-title" style="font-size:13.5px;">備援與待接入席位（不影響 7F–1F 歷史）</h3>
+            <span class="status-pill" data-tone="idle">4F Muse／Karina 同一成員</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${auxSeats
+              .map(
+                (seat) => `
+              <div id="aux-seat-${escapeHtml(seat.id)}" style="padding:7px 9px;border-radius:8px;background:var(--surface-page);border:1px solid var(--border-subtle);">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong style="font-size:12.5px;color:var(--ink-primary);">${escapeHtml(seat.name)}</strong>
+                  <span class="status-pill" data-tone="${seat.status === 'standby' ? 'idle' : 'muted'}">${escapeHtml(seat.statusLabel)}</span>
+                </div>
+                <div class="source-meta" style="margin-top:3px;">${escapeHtml(seat.dispatchPolicy)} · 額度：${escapeHtml(seat.quotaLabel)}</div>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+      : '';
+
   return `
     <section class="view-section" aria-label="AI Team Tower 總部大樓">
       <!-- Rooftop Command Terrace -->
@@ -631,6 +673,8 @@ export function renderTowerView({
           ${floorsHtml}
         </div>
       </div>
+
+      ${auxSeatsHtml}
 
       <div class="tower-plinth">
         <span>點擊樓層查看 SHA、ACK 與額度</span>

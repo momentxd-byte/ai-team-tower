@@ -15,6 +15,7 @@ const CORE_ASSETS = [
   './src/data/whitelist.js',
   './src/data/pollingController.js',
   './src/data/relayLifecycle.js',
+  './src/data/relayWorkbench.js',
   './src/data/dotMonitor.js',
   './src/data/mockData.js',
   './src/data/provider.js',

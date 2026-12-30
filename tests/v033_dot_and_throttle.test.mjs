@@ -928,6 +928,25 @@ test('V0.3.3 Dot Fix 2: Unknown owner stays unknown/null (never defaults to 5F),
       result: null
     })
   };
+  const issue9Start = {
+    id: 8210100100,
+    created_at: '2026-12-30T04:40:00Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    performed_via_github_app: { slug: 'antigravity-for-github' },
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-V033',
+      sender: 'antigravity-remote',
+      receiver: 'chatgpt-external',
+      status: 'START',
+      nonce: null,
+      started_at: '2026-12-30T04:39:50Z',
+      execution_mode: 'manual_github',
+      evidence: { branch: 'dev/v0.3.3', scope: 'V0.3.3 implementation' }
+    })
+  };
   const base = JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf-8'));
   const merged = mergeLiveGitHubIntoRealSnapshot(
     base,
@@ -936,7 +955,7 @@ test('V0.3.3 Dot Fix 2: Unknown owner stays unknown/null (never defaults to 5F),
       commits: [],
       tags: [],
       issues: [arbitraryPublicIssue, unknownRelayIssue, unacked3F, ISSUE_10_MUSE, issue9],
-      commentsByIssue: { 10: [VALID_MUSE_COMMENT], 9: [issue9Ack] }
+      commentsByIssue: { 10: [VALID_MUSE_COMMENT], 9: [issue9Ack, issue9Start] }
     },
     nowIso
   );

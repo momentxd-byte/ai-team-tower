@@ -65,6 +65,25 @@ export const QUOTA_POLICY_MATRIX = Object.freeze([
   }
 ]);
 
+export const AUXILIARY_QUOTA_POLICY_MATRIX = Object.freeze([
+  {
+    id: 'codex',
+    name: 'Codex（高階備援席位）',
+    floor: null,
+    officialApiAvailable: false,
+    method: '待命／未啟用（未確認可用額度或接單權限）',
+    legalNote: '保留為高階備援席位，嚴禁派工觸發消耗，真實模式一律顯示「未知」。'
+  },
+  {
+    id: 'cursor',
+    name: 'Cursor（尚未接入）',
+    floor: null,
+    officialApiAvailable: false,
+    method: '尚未建立連線證據',
+    legalNote: '無連線與額度來源證據，真實模式顯示「未接入／未知」。'
+  }
+]);
+
 export function resolveRealAgentQuota(agentId, updatedAt) {
   if (agentId === 'boss') {
     return {
@@ -78,7 +97,9 @@ export function resolveRealAgentQuota(agentId, updatedAt) {
     };
   }
 
-  const entry = QUOTA_POLICY_MATRIX.find((q) => q.id === agentId);
+  const entry =
+    QUOTA_POLICY_MATRIX.find((q) => q.id === agentId) ||
+    AUXILIARY_QUOTA_POLICY_MATRIX.find((q) => q.id === agentId);
   return {
     status: 'unknown',
     isAvailable: false,

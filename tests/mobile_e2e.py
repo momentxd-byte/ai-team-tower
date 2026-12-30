@@ -357,7 +357,7 @@ def run_e2e():
             ctx_low.close()
             results.append(("10. 429 backoff + low-quota guard + cache/snapshot fallback & non-bypassable manual refresh (0 extra calls)", "PASS"))
 
-            # Check 11: Service Worker cache v0.3.3-r1 (25 assets including dotMonitor.js) & 0 runtime errors
+            # Check 11: Service Worker cache v0.3.3-r1 (26 assets including relayWorkbench.js & dotMonitor.js) & 0 runtime errors
             sw_info = page.evaluate(
                 """async () => {
                     if (!('serviceWorker' in navigator)) return { supported: false };
@@ -370,10 +370,27 @@ def run_e2e():
             )
             assert sw_info.get("active") is True, f"SW not active: {sw_info}"
             assert sw_info.get("cacheKey") == "ai-team-tower-v0.3.3-r1", f"Bad cache key: {sw_info}"
-            assert sw_info.get("cachedCount") == 25, f"Expected 25 cached assets, got {sw_info}"
+            assert sw_info.get("cachedCount") == 26, f"Expected 26 cached assets, got {sw_info}"
+            results.append((f"11. SW {sw_info['cacheKey']} cached {sw_info['cachedCount']} assets", "PASS"))
+
+            # Check 12: P0 Real Relay Workbench panel & Codex standby / Cursor unconnected / Muse-Karina single-member UI
+            page.locator("#nav-tab-tower").click()
+            page.wait_for_selector("#auxiliary-seats-card", timeout=5000)
+            aux_text = page.locator("#auxiliary-seats-card").inner_text()
+            assert "Codex（高階備援）" in aux_text and "待命／未啟用" in aux_text and "禁止派工" in aux_text, f"Codex standby missing: {aux_text}"
+            assert "Cursor" in aux_text and "未接入／未知" in aux_text, f"Cursor unconnected missing: {aux_text}"
+            assert "Muse／Karina 同一成員" in aux_text, f"Muse/Karina dedupe note missing: {aux_text}"
+            assert page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth") <= 0
+
+            page.locator("#nav-tab-tasks").click()
+            page.wait_for_selector("#relay-workbench-panel", timeout=5000)
+            wb_text = page.locator("#relay-workbench-panel").inner_text()
+            assert "P0 真實接力工作台" in wb_text and "運輸成功 ≠ 業務成功" in wb_text and "兩次自動接力：NOT RUN" in wb_text, f"Workbench panel mismatch: {wb_text}"
+            assert page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth") <= 0
+
             assert len(console_errors) == 0, f"Console errors: {console_errors}"
             assert len(page_errors) == 0, f"Page errors: {page_errors}"
-            results.append((f"11. SW {sw_info['cacheKey']} cached {sw_info['cachedCount']} assets, 0 console/page errors", "PASS"))
+            results.append(("12. P0 Workbench panel & Codex standby / Cursor unconnected / Muse-Karina single-member UI (0px overflow, 0 errors)", "PASS"))
 
             browser.close()
     finally:
