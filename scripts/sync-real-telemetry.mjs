@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 import { resolveRealAgentQuota } from '../src/data/quotaRegistry.js';
 import { assertPublicSafePayload } from '../src/data/sanitizer.js';
+import { mergeLiveGitHubIntoRealSnapshot } from '../src/data/provider.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -345,9 +346,30 @@ const snapshot = {
   ]
 };
 
-assertPublicSafePayload(snapshot);
+const hydrated = mergeLiveGitHubIntoRealSnapshot(
+  snapshot,
+  {
+    liveConnected: false,
+    liveError: null,
+    rateLimit: rate
+      ? {
+          limit: rate.limit,
+          remaining: rate.remaining,
+          resetAt: rate.reset * 1000,
+          source: 'GitHub API Sync Check（建置同步當下餘額）',
+          updatedAt: syncedAt
+        }
+      : null,
+    commits,
+    issues,
+    tags
+  },
+  syncedAt
+);
+hydrated.syncedAt = syncedAt;
+assertPublicSafePayload(hydrated);
 
 const outPath = resolve(ROOT, 'data/real-snapshot.json');
 mkdirSync(dirname(outPath), { recursive: true });
-writeFileSync(outPath, JSON.stringify(snapshot, null, 2) + '\n', 'utf-8');
+writeFileSync(outPath, JSON.stringify(hydrated, null, 2) + '\n', 'utf-8');
 console.log('SYNCED_PUBLIC_SAFE_SNAPSHOT:', outPath, 'commits:', commits.length, 'issues:', issues.length);
