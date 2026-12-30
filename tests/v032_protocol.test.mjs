@@ -458,3 +458,256 @@ test('V0.3.2 Security: Exact URL path boundaries block prefix-confusion, path-tr
   assert.equal(sanitized.reviewHandoff.issueUrl, null);
   assert.ok(sanitized.reviewHandoff.blockerReason.includes('[redacted-url]'));
 });
+
+test('V0.3.2 Review Fix 1: Non-relay issue validates direction & executed_at bounds, distinguishes author delivery vs independent review, never counts no-nonce reply as strict relay PASS', () => {
+  const nonRelayIssue = {
+    number: 6,
+    title: '[TOWER-V032] 交接協議一致性與真實工作狀態修復',
+    state: 'open',
+    comments: 4,
+    html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/6',
+    created_at: '2026-12-30T02:14:07Z',
+    updated_at: '2026-12-30T03:05:00Z',
+    body: '## 派工：ChatGPT → Antigravity\n\n目標：V0.3.2 修復。'
+  };
+
+  // Wrong direction (muse -> dot) & reversed ACK direction must be rejected
+  const wrongDirComment = {
+    created_at: '2026-12-30T02:20:00Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-V032',
+      sender: 'muse',
+      receiver: 'dot',
+      status: 'COMPLETED',
+      result: { verdict: 'PASS', executed_at: '2026-12-30T02:19:50Z', execution_mode: 'manual_github' }
+    })
+  };
+  const badFutureExec = {
+    created_at: '2026-12-30T02:25:00Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-V032',
+      sender: 'antigravity-remote',
+      receiver: 'chatgpt-external',
+      status: 'COMPLETED',
+      result: { verdict: 'PASS', executed_at: '2026-12-30T02:40:00Z', execution_mode: 'manual_github' }
+    })
+  };
+  const badPreDispatchExec = {
+    created_at: '2026-12-30T02:26:00Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-V032',
+      sender: 'antigravity-remote',
+      receiver: 'chatgpt-external',
+      status: 'COMPLETED',
+      result: { verdict: 'PASS', executed_at: '2026-12-30T01:50:00Z', execution_mode: 'manual_github' }
+    })
+  };
+  const rejectedOnly = evaluateRelayIssue(
+    nonRelayIssue,
+    [wrongDirComment, badFutureExec, badPreDispatchExec],
+    Date.parse('2026-12-30T02:30:00Z')
+  );
+  assert.equal(rejectedOnly.invalidRepliesRejected, 3);
+  assert.equal(rejectedOnly.ackStatus, 'PENDING_ACK');
+  assert.equal(rejectedOnly.taskState, 'pending_ack');
+  assert.equal(rejectedOnly.verifiedVerdict, null);
+
+  // Author self-delivery (`antigravity-remote -> chatgpt-external`) MUST NOT become strict relay PASS
+  const authorDelivery = {
+    created_at: '2026-12-30T03:04:39Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-V032',
+      nonce: null,
+      sender: 'antigravity-remote',
+      receiver: 'chatgpt-external',
+      status: 'COMPLETED',
+      result: {
+        verdict: 'PASS',
+        executed_at: '2026-12-30T03:04:35Z',
+        execution_mode: 'manual_github',
+        candidate_sha: '89b45c47ea5b9fb858862f523fc71b6424fe9457'
+      }
+    })
+  };
+  const afterAuthor = evaluateRelayIssue(nonRelayIssue, [authorDelivery], Date.parse('2026-12-30T03:10:00Z'));
+  assert.equal(afterAuthor.authorDeliveryReceived, true);
+  assert.equal(afterAuthor.nonRelayReviewReceived, false);
+  assert.equal(afterAuthor.verifiedVerdict, null);
+  assert.equal(afterAuthor.taskState, 'in_progress');
+  assert.equal(afterAuthor.acceptance, '作者已交付（待獨立審查）');
+
+  // Independent reviewer reply without nonce (`chatgpt-external -> antigravity-remote`) is separated & NEVER strict relay PASS
+  const independentNoNonceReview = {
+    created_at: '2026-12-30T03:25:48Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-V032',
+      nonce: null,
+      sender: 'chatgpt-external',
+      receiver: 'antigravity-remote',
+      status: 'COMPLETED',
+      result: { verdict: 'PASS', executed_at: '2026-12-30T03:25:40Z', execution_mode: 'manual_github' }
+    })
+  };
+  const afterIndep = evaluateRelayIssue(
+    nonRelayIssue,
+    [authorDelivery, independentNoNonceReview],
+    Date.parse('2026-12-30T03:26:00Z')
+  );
+  assert.equal(afterIndep.nonRelayReviewReceived, true);
+  assert.equal(afterIndep.verifiedVerdict, null);
+  assert.notEqual(afterIndep.acceptance, 'PASS');
+  assert.ok(afterIndep.acceptance.includes('無 nonce'));
+});
+
+test('V0.3.2 Review Fix 2: Untrusted ACK self-reported timestamp (after comment or before dispatch) falls back strictly to GitHub comment.created_at', () => {
+  // 2A. ACK self-reported time AFTER GitHub comment created_at -> must fall back to comment.created_at
+  const futureAck = {
+    created_at: '2026-12-30T02:05:00Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-COOP-099',
+      nonce: 'nonce-v032-canonical',
+      sender: 'antigravity-remote',
+      receiver: 'chatgpt-external',
+      status: 'ACK',
+      acked_at: '2026-12-30T02:30:00Z' // 25 min AFTER GitHub comment!
+    })
+  };
+  const rFuture = evaluateRelayIssue(DISPATCH_ISSUE, [futureAck], Date.parse('2026-12-30T02:10:00Z'));
+  assert.equal(rFuture.ackStatus, 'ACKED');
+  assert.equal(rFuture.ackedAt, '2026-12-30T02:05:00Z');
+  assert.equal(rFuture.replyAiHeartbeatAt, null);
+
+  // 2B. ACK self-reported time BEFORE dispatch created_at -> must fall back to comment.created_at
+  const preDispatchAck = {
+    created_at: '2026-12-30T02:06:00Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-COOP-099',
+      nonce: 'nonce-v032-canonical',
+      sender: 'antigravity-remote',
+      receiver: 'chatgpt-external',
+      status: 'ACK',
+      acked_at: '2026-12-30T01:30:00Z' // 30 min BEFORE dispatch!
+    })
+  };
+  const rPre = evaluateRelayIssue(DISPATCH_ISSUE, [preDispatchAck], Date.parse('2026-12-30T02:10:00Z'));
+  assert.equal(rPre.ackedAt, '2026-12-30T02:06:00Z');
+  assert.equal(rPre.replyAiHeartbeatAt, null);
+
+  // 2C. Valid ACK self-reported time within [dispatch, comment] -> accepted
+  const validAck = {
+    created_at: '2026-12-30T02:06:00Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-COOP-099',
+      nonce: 'nonce-v032-canonical',
+      sender: 'antigravity-remote',
+      receiver: 'chatgpt-external',
+      status: 'ACK',
+      acked_at: '2026-12-30T02:05:55Z'
+    })
+  };
+  const rValid = evaluateRelayIssue(DISPATCH_ISSUE, [validAck], Date.parse('2026-12-30T02:10:00Z'));
+  assert.equal(rValid.ackedAt, '2026-12-30T02:05:55Z');
+  assert.equal(rValid.replyAiHeartbeatAt, '2026-12-30T02:05:55Z');
+});
+
+test('V0.3.2 Review Fix 3: Unrelated post-ACK repo commits never count as task progress; explicitly linked commits do', () => {
+  const base = JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf-8'));
+  const iss6 = {
+    number: 6,
+    title: '[TOWER-V032] 交接協議一致性與真實工作狀態修復',
+    state: 'open',
+    comments: 1,
+    html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/6',
+    created_at: '2026-12-30T02:14:07Z',
+    updated_at: '2026-12-30T02:52:25Z',
+    body: '## 派工：ChatGPT → Antigravity\n\n目標：V0.3.2。'
+  };
+  const ack6 = {
+    created_at: '2026-12-30T02:52:25Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-V032',
+      sender: 'antigravity-remote',
+      receiver: 'chatgpt-external',
+      status: 'ACK',
+      acked_at: '2026-12-30T02:52:20Z',
+      execution_mode: 'manual_github'
+    })
+  };
+
+  // Unrelated commit AFTER ACK -> MUST NOT advance task's verifiedActivityAt or lastProgressAt!
+  const withUnrelated = mergeLiveGitHubIntoRealSnapshot(
+    base,
+    {
+      liveConnected: true,
+      commits: [
+        {
+          sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          commit: { message: 'chore: unrelated typo fix', committer: { date: '2026-12-30T03:15:00Z' } }
+        }
+      ],
+      tags: [],
+      issues: [iss6],
+      commentsByIssue: { 6: [ack6] }
+    },
+    '2026-12-30T03:20:00Z'
+  );
+  const f5Unrelated = withUnrelated.floors.find((f) => f.floor === 5);
+  assert.equal(f5Unrelated.currentTask.ackedAt, '2026-12-30T02:52:20Z');
+  assert.equal(f5Unrelated.currentTask.verifiedActivityAt, '2026-12-30T02:52:25Z'); // comment time, NOT 03:15:00Z unrelated commit!
+
+  // Explicitly linked commit (references #6 or TOWER-V032) AFTER ACK -> DOES advance verifiedActivityAt!
+  const withLinked = mergeLiveGitHubIntoRealSnapshot(
+    base,
+    {
+      liveConnected: true,
+      commits: [
+        {
+          sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          commit: { message: 'fix(v0.3.2): harden non-relay rules for #6 (TOWER-V032)', committer: { date: '2026-12-30T03:18:00Z' } }
+        }
+      ],
+      tags: [],
+      issues: [iss6],
+      commentsByIssue: { 6: [ack6] }
+    },
+    '2026-12-30T03:20:00Z'
+  );
+  const f5Linked = withLinked.floors.find((f) => f.floor === 5);
+  assert.equal(f5Linked.currentTask.verifiedActivityAt, '2026-12-30T03:18:00Z');
+});

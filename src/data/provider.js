@@ -212,18 +212,48 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
         floor.latestOutcome = latestRelay.replySummary;
       }
     } else if (latestRelay.taskState === 'in_progress') {
-      // Strictly ACKed task: stall timer anchors ONLY to credible post-ACK activity for THIS task!
+      // Strictly ACKed task: stall timer anchors ONLY to credible post-ACK activity explicitly linked to THIS task!
       const ackMs = latestRelay.ackedAt ? Date.parse(latestRelay.ackedAt) : NaN;
-      const commitMs = latestCommitTime ? Date.parse(latestCommitTime) : NaN;
       let postAckActivity = latestRelay.ackedAt || null;
-      if (
-        floor.floor === 5 &&
-        Number.isFinite(ackMs) &&
-        Number.isFinite(commitMs) &&
-        commitMs >= ackMs
-      ) {
-        postAckActivity = latestIsoTimestamp(postAckActivity, latestCommitTime);
+
+      // Include THIS issue's own verified post-ACK comment activity if newer than ackedAt
+      const replyGhMs = latestRelay.replyGithubActivityAt ? Date.parse(latestRelay.replyGithubActivityAt) : NaN;
+      if (Number.isFinite(ackMs) && Number.isFinite(replyGhMs) && replyGhMs >= ackMs) {
+        postAckActivity = latestIsoTimestamp(postAckActivity, latestRelay.replyGithubActivityAt);
       }
+
+      // Only count a repo commit as task activity when it has an EXPLICIT link to THIS task
+      // (commit message references taskId or #issueNumber, or SHA matches deliveredCommitSha)
+      if (floor.floor === 5 && Number.isFinite(ackMs)) {
+        const escapedTaskId =
+          latestRelay.taskId && !String(latestRelay.taskId).startsWith('GH-#')
+            ? String(latestRelay.taskId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            : null;
+        const taskIdRe = escapedTaskId ? new RegExp(`(^|[^A-Za-z0-9])${escapedTaskId}([^A-Za-z0-9]|$)`, 'i') : null;
+        const issueNumRe = Number.isInteger(latestRelay.issueNumber)
+          ? new RegExp(`(^|[^0-9])#${latestRelay.issueNumber}([^0-9]|$)`)
+          : null;
+        const deliveredSha =
+          typeof latestRelay.deliveredCommitSha === 'string'
+            ? latestRelay.deliveredCommitSha.toLowerCase()
+            : null;
+
+        for (const c of commits) {
+          const cTime = c?.commit?.committer?.date || c?.commit?.author?.date || null;
+          const cMs = cTime ? Date.parse(cTime) : NaN;
+          if (!Number.isFinite(cMs) || cMs < ackMs) continue;
+          const msg = String(c?.commit?.message || '');
+          const cSha = typeof c?.sha === 'string' ? c.sha.toLowerCase() : '';
+          const linkedByMsg = Boolean((taskIdRe && taskIdRe.test(msg)) || (issueNumRe && issueNumRe.test(msg)));
+          const linkedBySha = Boolean(
+            deliveredSha && cSha && (cSha === deliveredSha || cSha.startsWith(deliveredSha) || deliveredSha.startsWith(cSha))
+          );
+          if (linkedByMsg || linkedBySha) {
+            postAckActivity = latestIsoTimestamp(postAckActivity, cTime);
+          }
+        }
+      }
+
       floor.status = 'working';
       floor.blockerReason = null;
       floor.currentTask = {

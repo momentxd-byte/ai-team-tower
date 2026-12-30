@@ -3,36 +3,36 @@
   "isMock": false,
   "dataMode": "real",
   "sourceLabel": "真實資料同步快照（momentxd-byte/ai-team-tower）",
-  "syncedAt": "2026-12-30T02:59:17.530Z",
-  "generatedAt": "2026-12-30T02:59:17.530Z",
+  "syncedAt": "2026-12-30T03:31:59.799Z",
+  "generatedAt": "2026-12-30T03:31:59.799Z",
   "preservedReleases": [
     {
       "tag": "v0.3.1",
       "sha": "d4bdd8ab6c916f1500fe04ec0922f99b4289328d",
       "branch": "main",
       "source": null,
-      "updatedAt": "2026-12-30T02:59:17.530Z"
+      "updatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "tag": "v0.3.0",
       "sha": "710da5700496a2de13428eee443aa6454f6e8f81",
       "branch": "release/v0.3",
       "source": null,
-      "updatedAt": "2026-12-30T02:59:17.530Z"
+      "updatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "tag": "v0.2.0",
       "sha": "abcaf3ed101d4bd2aa76f321385242f19136f8c3",
       "branch": "release/v0.2",
       "source": null,
-      "updatedAt": "2026-12-30T02:59:17.530Z"
+      "updatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "tag": "v0.1.0",
       "sha": "5997dfbcaf99fc53402b228dda01d10ae2b91b49",
       "branch": "release/v0.1",
       "source": null,
-      "updatedAt": "2026-12-30T02:59:17.530Z"
+      "updatedAt": "2026-12-30T03:31:59.799Z"
     }
   ],
   "preservedRelease": {
@@ -40,25 +40,25 @@
     "sha": "d4bdd8ab6c916f1500fe04ec0922f99b4289328d",
     "branch": "main",
     "source": null,
-    "updatedAt": "2026-12-30T02:59:17.530Z"
+    "updatedAt": "2026-12-30T03:31:59.799Z"
   },
   "connection": {
     "liveConnected": false,
     "liveError": null,
     "sourceLabel": "已驗證靜態真實快照（離線／降級回退）",
-    "fetchedAt": "2026-12-30T02:59:17.530Z",
-    "syncedAt": "2026-12-30T02:59:17.530Z",
+    "fetchedAt": "2026-12-30T03:31:59.799Z",
+    "syncedAt": "2026-12-30T03:31:59.799Z",
     "notModifiedCount": 0,
     "rateLimit": {
       "status": "known",
-      "remainingLabel": "4987/5000",
+      "remainingLabel": "4988/5000",
       "usedPercent": 0,
       "limit": null,
       "remaining": null,
       "resetAt": null,
-      "display": "剩餘 4987 / 5000（100%，重置 03:03:30）",
+      "display": "剩餘 4988 / 5000（100%，重置 04:04:40）",
       "source": "GitHub API Sync Check（建置同步當下餘額）",
-      "updatedAt": "2026-12-30T02:59:17.530Z"
+      "updatedAt": "2026-12-30T03:31:59.799Z"
     }
   },
   "reviewHandoff": {
@@ -85,7 +85,7 @@
     "verifiedVerdict": "有條件通過",
     "blockerReason": null,
     "source": "GitHub Issues API (momentxd-byte/ai-team-tower #3)",
-    "updatedAt": "2026-12-30T02:59:17.530Z"
+    "updatedAt": "2026-12-30T03:31:59.799Z"
   },
   "floors": [
     {
@@ -119,7 +119,7 @@
         "display": "決策席位（無模型額度限制）",
         "legalNote": null,
         "source": "系統角色定義",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       },
       "completedTodayCount": null,
       "passRatePercent": null,
@@ -128,7 +128,7 @@
       "dataSource": {
         "label": "專案里程碑核准紀錄（V0.2 → V0.3）",
         "type": "verified_milestone",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       }
     },
     {
@@ -162,7 +162,7 @@
         "display": "未知（尚未串接合法配額來源）",
         "legalNote": "目前未配置可授權存取之總控端點，不偽造額度。",
         "source": "官方文件與權限盤點",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       },
       "completedTodayCount": null,
       "passRatePercent": null,
@@ -171,7 +171,7 @@
       "dataSource": {
         "label": "未串接外部來源（預留 ai-relay/v1 接入口）",
         "type": "unconnected",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       }
     },
     {
@@ -193,20 +193,20 @@
         "title": "Issue #6（TOWER-V032）",
         "ack": "ACKED",
         "ackedAt": "2026-12-30T02:52:25Z",
-        "verifiedActivityAt": "2026-12-30T02:52:25Z",
+        "verifiedActivityAt": "2026-12-30T03:04:39Z",
         "progress": null,
-        "sha": "d4bdd8ab6c916f1500fe04ec0922f99b4289328d",
+        "sha": "89b45c47ea5b9fb858862f523fc71b6424fe9457",
         "startedAt": "2026-12-30T02:52:25Z",
-        "lastActivityAt": "2026-12-30T02:52:25Z",
-        "lastProgressAt": "2026-12-30T02:52:25Z",
+        "lastActivityAt": "2026-12-30T03:04:39Z",
+        "lastProgressAt": "2026-12-30T03:04:39Z",
         "source": "GitHub Issues API (momentxd-byte/ai-team-tower #6)",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       },
       "workMinutesToday": null,
-      "githubLastActivityAt": "2026-12-30T02:52:25Z",
-      "aiHeartbeatAt": "2026-12-30T02:52:25Z",
-      "lastHeartbeat": "2026-12-30T02:52:25Z",
-      "lastActivityAt": "2026-12-30T02:52:25Z",
+      "githubLastActivityAt": "2026-12-30T03:04:39Z",
+      "aiHeartbeatAt": "2026-12-30T03:04:38Z",
+      "lastHeartbeat": "2026-12-30T03:04:38Z",
+      "lastActivityAt": "2026-12-30T03:04:39Z",
       "latestOutcome": "feat(v0.3.1): enforce trusted author, forbid auto-PASS, require verifiable schedule proof & recursive typed allowlist（d4bdd8a）",
       "blockerReason": null,
       "acceptanceResult": "有條件通過",
@@ -218,7 +218,7 @@
         "display": "未知（僅支援互動式 App 面板或 CLI `/usage`、`/credits`）",
         "legalNote": "無公開 REST API 供外部 PWA 自動查詢剩餘額度，真實模式一律顯示「未知」。",
         "source": "官方文件與權限盤點",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       },
       "completedTodayCount": 2,
       "passRatePercent": 100,
@@ -227,7 +227,7 @@
       "dataSource": {
         "label": "GitHub Issues API (momentxd-byte/ai-team-tower #6)",
         "type": "synced_snapshot",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       }
     },
     {
@@ -261,7 +261,7 @@
         "display": "未知（尚未串接合法配額來源）",
         "legalNote": "目前未配置可授權存取之代理端點，不偽造額度。",
         "source": "官方文件與權限盤點",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       },
       "completedTodayCount": null,
       "passRatePercent": null,
@@ -270,7 +270,7 @@
       "dataSource": {
         "label": "未串接外部來源（預留 ai-relay/v1 接入口）",
         "type": "unconnected",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       }
     },
     {
@@ -304,7 +304,7 @@
         "display": "未知（僅於網頁 Settings → Usage 顯示）",
         "legalNote": "消費訂閱額度無公開查詢 API；OpenAI Platform API 計費獨立且本專案零新增付費。",
         "source": "官方文件與權限盤點",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       },
       "completedTodayCount": 3,
       "passRatePercent": 100,
@@ -313,7 +313,7 @@
       "dataSource": {
         "label": "GitHub Issues API (momentxd-byte/ai-team-tower #3)",
         "type": "synced_snapshot",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       }
     },
     {
@@ -347,7 +347,7 @@
         "display": "未知（共用 Google Antigravity 5 小時／每週配額）",
         "legalNote": "無獨立公開額度查詢 API，真實模式顯示「未知」。",
         "source": "官方文件與權限盤點",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       },
       "completedTodayCount": null,
       "passRatePercent": null,
@@ -356,7 +356,7 @@
       "dataSource": {
         "label": "未串接外部來源（預留 ai-relay/v1 接入口）",
         "type": "unconnected",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       }
     },
     {
@@ -390,7 +390,7 @@
         "display": "未知（僅於 xAI Console Dashboard 顯示週用量）",
         "legalNote": "無公開第三方查詢 API，且 xAI 開發者 API 屬付費制，未授權金鑰。",
         "source": "官方文件與權限盤點",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       },
       "completedTodayCount": null,
       "passRatePercent": null,
@@ -399,7 +399,7 @@
       "dataSource": {
         "label": "未串接外部來源（預留 ai-relay/v1 接入口）",
         "type": "unconnected",
-        "updatedAt": "2026-12-30T02:59:17.530Z"
+        "updatedAt": "2026-12-30T03:31:59.799Z"
       }
     }
   ],
@@ -413,18 +413,18 @@
       "ack": "ACKED",
       "receptionMode": "manual_github",
       "progress": null,
-      "sha": "d4bdd8ab6c916f1500fe04ec0922f99b4289328d",
+      "sha": "89b45c47ea5b9fb858862f523fc71b6424fe9457",
       "deliverable": "https://github.com/momentxd-byte/ai-team-tower/issues/6",
       "blocker": null,
-      "acceptance": "已接收（執行中）",
+      "acceptance": "作者已交付（待獨立審查）",
       "supersededBy": null,
       "compatibilityNote": null,
-      "scheduleEvidenceNote": "已於 GitHub 收到人工觸發 ACK（與自動排程分開標示）",
+      "scheduleEvidenceNote": "人工觸發 GitHub 回覆（與自動排程分開標示，不宣稱無人值守）",
       "identityNote": "帳號 momentxd-byte 透過對應 GitHub App（antigravity-for-github）寫入；共用帳號仍不等於獨立使用者身分",
       "ackedAt": "2026-12-30T02:52:25Z",
-      "updatedAt": "2026-12-30T02:52:25Z",
+      "updatedAt": "2026-12-30T03:04:39Z",
       "source": "GitHub Issues API (momentxd-byte/ai-team-tower #6)",
-      "sourceUpdatedAt": "2026-12-30T02:59:17.530Z"
+      "sourceUpdatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "id": "TOWER-COOP-002",
@@ -446,7 +446,7 @@
       "ackedAt": null,
       "updatedAt": "2026-12-30T02:10:42Z",
       "source": "GitHub Issues API (momentxd-byte/ai-team-tower #5)",
-      "sourceUpdatedAt": "2026-12-30T02:59:17.530Z"
+      "sourceUpdatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "id": "TOWER-COOP-001",
@@ -454,13 +454,13 @@
       "ownerFloor": 5,
       "ownerName": "Antigravity",
       "state": "superseded",
-      "ack": "PENDING_ACK",
-      "receptionMode": "superseded",
+      "ack": "EXPIRED",
+      "receptionMode": "expired_unreceived",
       "progress": null,
       "sha": null,
       "deliverable": "https://github.com/momentxd-byte/ai-team-tower/issues/4",
       "blocker": "已由較新任務 TOWER-COOP-002（Issue #5）可驗證取代；保留原始歷史紀錄，禁止虛構完成或重複計數",
-      "acceptance": "已取代（歷史紀錄）",
+      "acceptance": "已取代（原任務已逾期）",
       "supersededBy": "TOWER-COOP-002 (#5)",
       "compatibilityNote": null,
       "scheduleEvidenceNote": null,
@@ -468,7 +468,7 @@
       "ackedAt": null,
       "updatedAt": "2026-12-30T01:50:48Z",
       "source": "GitHub Issues API (momentxd-byte/ai-team-tower #4)",
-      "sourceUpdatedAt": "2026-12-30T02:59:17.530Z"
+      "sourceUpdatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "id": "TOWER-V031-REV",
@@ -490,7 +490,7 @@
       "ackedAt": "2026-12-30T01:31:04Z",
       "updatedAt": "2026-12-30T01:31:04Z",
       "source": "GitHub Issues API (momentxd-byte/ai-team-tower #3)",
-      "sourceUpdatedAt": "2026-12-30T02:59:17.530Z"
+      "sourceUpdatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "id": "TOWER-V03-REV",
@@ -512,7 +512,7 @@
       "ackedAt": null,
       "updatedAt": "2026-12-30T01:29:40Z",
       "source": "GitHub Issues API (momentxd-byte/ai-team-tower #2)",
-      "sourceUpdatedAt": "2026-12-30T02:59:17.530Z"
+      "sourceUpdatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "id": "TOWER-V02-REV",
@@ -534,7 +534,7 @@
       "ackedAt": null,
       "updatedAt": "2026-12-30T00:39:46Z",
       "source": "GitHub Issues API (momentxd-byte/ai-team-tower #1)",
-      "sourceUpdatedAt": "2026-12-30T02:59:17.530Z"
+      "sourceUpdatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "id": "TEST-007-V02",
@@ -556,7 +556,7 @@
       "ackedAt": null,
       "updatedAt": "2026-12-30T00:53:39Z",
       "source": "GitHub Tag v0.2.0 (momentxd-byte/ai-team-tower) + 站外人工轉達審查結論",
-      "sourceUpdatedAt": "2026-12-30T02:59:17.530Z"
+      "sourceUpdatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "id": "TEST-007-V01",
@@ -578,7 +578,7 @@
       "ackedAt": null,
       "updatedAt": "2026-12-30T00:19:19Z",
       "source": "GitHub Tag v0.1.0 (momentxd-byte/ai-team-tower)",
-      "sourceUpdatedAt": "2026-12-30T02:59:17.530Z"
+      "sourceUpdatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "id": "TEST-006-001",
@@ -600,7 +600,7 @@
       "ackedAt": null,
       "updatedAt": "2026-12-29T15:32:14Z",
       "source": "隔離實驗已驗收脫敏摘要（無私人憑證）",
-      "sourceUpdatedAt": "2026-12-30T02:59:17.530Z"
+      "sourceUpdatedAt": "2026-12-30T03:31:59.799Z"
     },
     {
       "id": "TEST-005-001",
@@ -622,7 +622,7 @@
       "ackedAt": null,
       "updatedAt": "2026-12-29T14:56:52Z",
       "source": "隔離實驗已驗收脫敏摘要（無私人憑證）",
-      "sourceUpdatedAt": "2026-12-30T02:59:17.530Z"
+      "sourceUpdatedAt": "2026-12-30T03:31:59.799Z"
     }
   ]
 }
