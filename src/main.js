@@ -1,17 +1,19 @@
-import { createDefaultProvider } from './data/provider.js';
-import { computeTowerSummary } from './data/statusRules.js';
+import { createProviders } from './data/provider.js';
+import { computeTowerSummary, formatTimestampTpe } from './data/statusRules.js';
 import { renderTowerView } from './components/towerRenderer.js';
 import { renderFloorDetailSheet, renderPwaInfoSheet } from './components/floorModal.js';
 import { renderTasksView, renderMonitorView, renderPerformanceView } from './components/views.js';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '0.2.0';
 const THEME_KEY = 'ai-team-tower-theme';
+const MODE_KEY = 'ai-team-tower-data-mode';
 
-const provider = createDefaultProvider();
+const providers = createProviders();
 
 const state = {
   tab: 'tower',
   theme: getInitialTheme(),
+  dataMode: getInitialDataMode(), // 'real' | 'mock' (strictly isolated, never mixed)
   selectedFloor: 5,
   statusFilter: 'all',
   taskFilter: 'all',
@@ -19,6 +21,7 @@ const state = {
   simStatus: 'working',
   snapshot: null,
   summary: null,
+  loading: false,
   sheetMode: null, // 'floor' | 'pwa' | null
   sheetFloor: null,
   deferredInstallPrompt: null,
@@ -40,6 +43,16 @@ function getInitialTheme() {
   return 'light';
 }
 
+function getInitialDataMode() {
+  try {
+    const saved = localStorage.getItem(MODE_KEY);
+    if (saved === 'real' || saved === 'mock') return saved;
+  } catch {
+    // ignore storage restriction
+  }
+  return 'real';
+}
+
 function applyTheme(theme) {
   state.theme = theme;
   document.documentElement.setAttribute('data-theme', theme);
@@ -52,8 +65,8 @@ function applyTheme(theme) {
     themeBtn.setAttribute('aria-label', theme === 'dark' ? '切換淺色模式' : '切換深色模式');
     themeBtn.innerHTML =
       theme === 'dark'
-        ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>`
-        : `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+        ? `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>`
+        : `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
   }
   try {
     localStorage.setItem(THEME_KEY, theme);
@@ -62,11 +75,61 @@ function applyTheme(theme) {
   }
 }
 
+function syncModeChrome() {
+  const isMock = state.dataMode === 'mock';
+  const badge = document.getElementById('header-mode-badge');
+  if (badge) {
+    badge.className = isMock ? 'mock-tag' : 'real-tag';
+    badge.textContent = isMock ? '模擬展示' : '真實資料';
+  }
+  document.querySelectorAll('.mode-switch-btn').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.mode === state.dataMode);
+  });
+
+  const banner = document.getElementById('data-mode-banner');
+  const bannerText = document.getElementById('data-mode-banner-text');
+  if (banner && bannerText) {
+    banner.className = `mode-banner ${isMock ? 'is-mock' : 'is-real'}`;
+    if (state.loading) {
+      bannerText.textContent = isMock ? '載入隔離模擬展示資料…' : '正在連線 GitHub 公開 API 同步真實資料…';
+    } else if (state.snapshot) {
+      const updatedStr = formatTimestampTpe(state.snapshot.connection?.fetchedAt || state.snapshot.generatedAt);
+      bannerText.textContent = isMock
+        ? `模擬展示模式（與真實資料完全隔離）· ${updatedStr}`
+        : `${state.snapshot.connection?.liveConnected ? '真實即時連線' : '真實驗證快照'} · 更新 ${updatedStr}`;
+    }
+  }
+}
+
+async function setDataMode(mode) {
+  if (mode !== 'real' && mode !== 'mock') return;
+  if (state.dataMode === mode && state.snapshot) return;
+  state.dataMode = mode;
+  state.statusFilter = 'all';
+  state.taskFilter = 'all';
+  try {
+    localStorage.setItem(MODE_KEY, mode);
+  } catch {
+    // ignore
+  }
+  await refreshData();
+}
+
 async function refreshData() {
+  state.loading = true;
+  syncModeChrome();
+  const activeProvider = state.dataMode === 'mock' ? providers.mock : providers.real;
   const nowMs = Date.now();
-  state.snapshot = await provider.fetchSnapshot(nowMs);
-  state.summary = computeTowerSummary(state.snapshot.floors, state.snapshot.tasks, nowMs);
-  render();
+  try {
+    state.snapshot = await activeProvider.fetchSnapshot(nowMs);
+    state.summary = computeTowerSummary(state.snapshot.floors, state.snapshot.tasks, nowMs);
+  } catch (err) {
+    console.error('Data fetch failed:', err);
+  } finally {
+    state.loading = false;
+    syncModeChrome();
+    render();
+  }
 }
 
 function render() {
@@ -106,7 +169,6 @@ function render() {
     });
   }
 
-  // Update bottom navigation active state and alert badge
   document.querySelectorAll('.nav-item').forEach((btn) => {
     const isActive = btn.dataset.tab === state.tab;
     btn.classList.toggle('is-active', isActive);
@@ -146,7 +208,8 @@ function renderSheet() {
       appVersion: APP_VERSION,
       swStatus: state.swStatus,
       canNativeInstall: Boolean(state.deferredInstallPrompt),
-      isStandalone
+      isStandalone,
+      preservedRelease: state.snapshot?.preservedRelease || null
     });
   }
 
@@ -184,6 +247,12 @@ function showUpdateBanner(message = '發現 AI Team Tower 新版本') {
 
 /* Event Delegation */
 document.addEventListener('click', async (e) => {
+  const modeBtn = e.target.closest('[data-mode]');
+  if (modeBtn) {
+    await setDataMode(modeBtn.dataset.mode);
+    return;
+  }
+
   const navBtn = e.target.closest('.nav-item');
   if (navBtn) {
     state.tab = navBtn.dataset.tab;
@@ -226,23 +295,25 @@ document.addEventListener('click', async (e) => {
     } else if (action === 'toggle-theme') {
       applyTheme(state.theme === 'dark' ? 'light' : 'dark');
       render();
+    } else if (action === 'refresh-data') {
+      await refreshData();
     } else if (action === 'open-pwa-sheet') {
       openPwaSheet();
-    } else if (action === 'apply-sim') {
+    } else if (action === 'apply-sim' && state.dataMode === 'mock') {
       const fSel = document.getElementById('sim-floor-select');
       const sSel = document.getElementById('sim-status-select');
       if (fSel && sSel) {
         state.simFloor = Number(fSel.value);
         state.simStatus = sSel.value;
-        provider.setFloorStatusPreview(state.simFloor, state.simStatus);
+        providers.mock.setFloorStatusPreview(state.simFloor, state.simStatus);
         state.selectedFloor = state.simFloor;
         state.statusFilter = 'all';
         state.tab = 'tower';
         await refreshData();
         window.scrollTo({ top: 0, behavior: 'smooth' });
       }
-    } else if (action === 'reset-sim') {
-      provider.resetPreviews();
+    } else if (action === 'reset-sim' && state.dataMode === 'mock') {
+      providers.mock.resetPreviews();
       await refreshData();
     } else if (action === 'trigger-install' && state.deferredInstallPrompt) {
       state.deferredInstallPrompt.prompt();
@@ -274,7 +345,6 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  // Click on backdrop outside panel closes sheet
   if (e.target.id === 'sheet-backdrop') {
     closeSheet();
   }
@@ -336,5 +406,6 @@ async function registerServiceWorker() {
 
 /* Boot */
 applyTheme(state.theme);
+syncModeChrome();
 refreshData();
 registerServiceWorker();

@@ -1,8 +1,11 @@
 import {
   STATUS_META,
+  ACK_META,
   evaluateStallStatus,
   formatDurationMinutes,
-  formatRelativeTime
+  formatRelativeTime,
+  formatTimestampTpe,
+  formatShortSha
 } from '../data/statusRules.js';
 
 function escapeHtml(str) {
@@ -21,13 +24,17 @@ function acceptanceTone(result) {
 }
 
 /**
- * Render Floor Detail Bottom Sheet content with every required field cleanly organized.
+ * Render Floor Detail Bottom Sheet content with all V0.1 + V0.2 fields cleanly organized.
  */
 export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
   const meta = STATUS_META[floor.status] || STATUS_META.no_data;
+  const ack = ACK_META[floor.ackStatus] || ACK_META.NONE;
   const stall = evaluateStallStatus(floor, nowMs);
   const task = floor.currentTask;
   const progress = typeof task?.progress === 'number' ? task.progress : null;
+  const isMock = floor.dataMode === 'mock';
+  const sha = task?.sha || floor.commitSha || null;
+  const lastActivity = floor.lastActivityAt || floor.lastHeartbeat || null;
 
   return `
     <div class="sheet-handle"></div>
@@ -44,8 +51,9 @@ export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
       <span class="status-pill" data-tone="${meta.tone}">
         <span class="dot"></span>${meta.label} · ${meta.activityDesc}
       </span>
+      <span class="status-pill" data-tone="${ack.tone}">${ack.label}</span>
       ${stall.isStalled ? `<span class="stall-chip">⚠ 疑似停滯</span>` : ''}
-      <span class="mock-tag">模擬資料 v1</span>
+      ${isMock ? `<span class="mock-tag">模擬展示</span>` : `<span class="real-tag">真實資料</span>`}
     </div>
 
     <div class="detail-list">
@@ -57,7 +65,7 @@ export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
               ? `[${escapeHtml(task.id)}] ${escapeHtml(task.title)}`
               : floor.status === 'idle'
                 ? '目前無指派任務（正常待命）'
-                : '尚無任務回報資料'
+                : '未知／尚無任務回報資料'
           }
         </p>
         ${
@@ -68,8 +76,27 @@ export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
                 </div>
                 <span class="floor-progress-pct tabular">${progress}%</span>
               </div>`
-            : ''
+            : task
+              ? `<p class="source-meta" style="margin:5px 0 0;">進度百分比：未知（未回報百分比，不推估）</p>`
+              : ''
         }
+      </div>
+
+      <div class="detail-cell">
+        <p class="detail-key">最後活動／心跳</p>
+        <p class="detail-val tabular">${formatRelativeTime(lastActivity, nowMs)}</p>
+        <p class="source-meta tabular" style="margin:2px 0 0;">${formatTimestampTpe(lastActivity)}</p>
+      </div>
+
+      <div class="detail-cell">
+        <p class="detail-key">最新 Commit SHA</p>
+        <p class="detail-val">${sha ? `<span class="sha-chip">${escapeHtml(formatShortSha(sha))}</span>` : '無'}</p>
+        ${sha && sha.length > 10 ? `<p class="source-meta tabular" style="margin:2px 0 0;word-break:break-all;">${escapeHtml(sha.slice(0, 16))}…</p>` : ''}
+      </div>
+
+      <div class="detail-cell">
+        <p class="detail-key">驗收結果</p>
+        <p class="detail-val ${acceptanceTone(floor.acceptanceResult)}">${escapeHtml(floor.acceptanceResult || '未知')}</p>
       </div>
 
       <div class="detail-cell">
@@ -77,23 +104,8 @@ export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
         <p class="detail-val tabular">${formatDurationMinutes(floor.workMinutesToday)}</p>
       </div>
 
-      <div class="detail-cell">
-        <p class="detail-key">最後心跳</p>
-        <p class="detail-val tabular">${formatRelativeTime(floor.lastHeartbeat, nowMs)}</p>
-      </div>
-
-      <div class="detail-cell">
-        <p class="detail-key">驗收結果</p>
-        <p class="detail-val ${acceptanceTone(floor.acceptanceResult)}">${escapeHtml(floor.acceptanceResult)}</p>
-      </div>
-
-      <div class="detail-cell">
-        <p class="detail-key">額度資訊</p>
-        <p class="detail-val tabular">${escapeHtml(floor.quota?.remainingLabel || '無資料')}</p>
-      </div>
-
       <div class="detail-cell full">
-        <p class="detail-key">最新成果</p>
+        <p class="detail-key">最新交付成果</p>
         <p class="detail-val">${escapeHtml(floor.latestOutcome || '尚無成果紀錄')}</p>
       </div>
 
@@ -110,8 +122,15 @@ export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
       </div>
 
       <div class="detail-cell full">
-        <p class="detail-key">額度來源備註</p>
-        <p class="detail-val" style="font-weight:500;color:var(--ink-secondary);">${escapeHtml(floor.quota?.display || '未串接')}</p>
+        <p class="detail-key">額度資訊（合法來源查核）</p>
+        <p class="detail-val">${escapeHtml(floor.quota?.remainingLabel || '未知')}</p>
+        <p class="source-meta" style="margin:3px 0 0;">${escapeHtml(floor.quota?.display || '未知（無官方公開查詢 API）')}</p>
+      </div>
+
+      <div class="detail-cell full">
+        <p class="detail-key">資料來源與最後更新時間</p>
+        <p class="detail-val" style="font-size:12px;">${escapeHtml(floor.dataSource?.label || '未標示來源')}</p>
+        <p class="source-meta tabular" style="margin:2px 0 0;">更新時間：${formatTimestampTpe(floor.dataSource?.updatedAt)} (+08:00)</p>
       </div>
     </div>
   `;
@@ -120,7 +139,7 @@ export function renderFloorDetailSheet(floor, nowMs = Date.now()) {
 /**
  * Render PWA Install & Version Update Guide Bottom Sheet (Android & iOS).
  */
-export function renderPwaInfoSheet({ appVersion, swStatus, canNativeInstall, isStandalone }) {
+export function renderPwaInfoSheet({ appVersion, swStatus, canNativeInstall, isStandalone, preservedRelease }) {
   return `
     <div class="sheet-handle"></div>
     <div class="sheet-header">
@@ -145,6 +164,14 @@ export function renderPwaInfoSheet({ appVersion, swStatus, canNativeInstall, isS
     }
 
     <div class="detail-list">
+      ${
+        preservedRelease
+          ? `<div class="detail-cell full">
+              <p class="detail-key">已保留可回復版本（P0）</p>
+              <p class="detail-val">Tag <code>${escapeHtml(preservedRelease.tag)}</code> · <span class="sha-chip">${escapeHtml(formatShortSha(preservedRelease.sha))}</span></p>
+            </div>`
+          : ''
+      }
       <div class="detail-cell full">
         <p class="detail-key">Android（Chrome / Edge）</p>
         <ol class="install-steps">

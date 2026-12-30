@@ -1,9 +1,10 @@
 /**
- * Pure deterministic status & honesty rules for AI Team Tower.
- * Core principle:
+ * Pure deterministic status, ACK, and honesty rules for AI Team Tower (V0.1 + V0.2).
+ * Core principles:
  * - Idle (standby) is NOT slacking.
- * - No data MUST NOT fabricate progress, heartbeats, or quota.
- * - Suspected stall is ONLY flagged when an active task exists yet shows no progress beyond threshold.
+ * - No data / unknown MUST NOT fabricate progress, heartbeats, work hours, or quota.
+ * - Suspected stall is ONLY flagged when an active incomplete task lacks progress >= 30 minutes.
+ * - Real mode and Mock mode are strictly segregated and never mixed.
  */
 
 export const VALID_STATUSES = Object.freeze([
@@ -16,13 +17,13 @@ export const VALID_STATUSES = Object.freeze([
 
 export const STATUS_META = Object.freeze({
   working: {
-    label: '工作中',
-    shortLabel: '運作中',
+    label: '執行中',
+    shortLabel: '執行中',
     activityDesc: '正在電腦前專注作業',
     tone: 'ok'
   },
   idle: {
-    label: '待命中',
+    label: '正常待命',
     shortLabel: '待命',
     activityDesc: '正常待命（休息／走動）',
     tone: 'idle'
@@ -30,7 +31,7 @@ export const STATUS_META = Object.freeze({
   blocked: {
     label: '阻塞中',
     shortLabel: '阻塞',
-    activityDesc: '等待前置條件或外部依賴',
+    activityDesc: '等待前置條件、授權或外部排程',
     tone: 'warn'
   },
   error: {
@@ -40,25 +41,32 @@ export const STATUS_META = Object.freeze({
     tone: 'danger'
   },
   no_data: {
-    label: '無資料',
-    shortLabel: '無資料',
-    activityDesc: '尚未收到遠端回報資料',
+    label: '未知',
+    shortLabel: '未知',
+    activityDesc: '尚未串接或無回報資料',
     tone: 'muted'
   }
+});
+
+export const ACK_META = Object.freeze({
+  ACKED: { label: '已 ACK', tone: 'ok' },
+  PENDING_ACK: { label: '等待 ACK', tone: 'warn' },
+  UNVERIFIED: { label: '未確認', tone: 'muted' },
+  NONE: { label: '無需 ACK', tone: 'muted' }
 });
 
 export const STALL_THRESHOLD_MINUTES = 30;
 
 /**
  * Evaluate whether an agent is genuinely suspected of stalling.
- * Never flags standby/idle without task or no_data agents as stalled.
+ * Never flags standby/idle without task, declared blockers, or no_data agents as stalled.
  */
 export function evaluateStallStatus(agent, nowMs = Date.now()) {
   if (!agent || agent.status === 'no_data') {
     return {
       isStalled: false,
       code: 'NO_DATA',
-      reason: '尚未串接或尚無回報資料，不推估進度'
+      reason: '尚未串接或尚無回報資料，不推估進度或工時'
     };
   }
 
@@ -129,6 +137,33 @@ export function formatRelativeTime(isoString, nowMs = Date.now()) {
 }
 
 /**
+ * Format ISO timestamp to concise Taipei (+08:00) readable string.
+ */
+export function formatTimestampTpe(isoString) {
+  if (!isoString) return '未知';
+  const ts = Date.parse(isoString);
+  if (!Number.isFinite(ts)) return '無效時間';
+  try {
+    return new Intl.DateTimeFormat('zh-TW', {
+      timeZone: 'Asia/Taipei',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    }).format(new Date(ts));
+  } catch {
+    return isoString;
+  }
+}
+
+export function formatShortSha(sha) {
+  if (!sha || typeof sha !== 'string') return '無';
+  return sha.slice(0, 7);
+}
+
+/**
  * Format working minutes cleanly; null/undefined returns honest em-dash.
  */
 export function formatDurationMinutes(minutes) {
@@ -139,6 +174,24 @@ export function formatDurationMinutes(minutes) {
   const mins = Math.round(minutes % 60);
   if (hrs === 0) return `${mins} 分`;
   return `${hrs} 時 ${mins} 分`;
+}
+
+/**
+ * Parse standardized `<!-- AI-RELAY-V1 -->` JSON block from a GitHub Issue or Comment body.
+ */
+export function parseRelayV1Block(markdownText) {
+  if (!markdownText || typeof markdownText !== 'string') return null;
+  const match = markdownText.match(
+    /<!--\s*AI-RELAY-V1\s*-->[\s\S]*?```json\s*(\{[\s\S]*?\})\s*```[\s\S]*?<!--\s*\/AI-RELAY-V1\s*-->/
+  );
+  if (!match) return null;
+  try {
+    const obj = JSON.parse(match[1]);
+    if (!obj || typeof obj !== 'object' || !obj.task_id) return null;
+    return obj;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -194,7 +247,9 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
   }
 
   const completedToday = tasks.filter((t) => t.state === 'completed').length;
-  const activeTasks = tasks.filter((t) => t.state === 'in_progress' || t.state === 'blocked' || t.state === 'error').length;
+  const activeTasks = tasks.filter(
+    (t) => t.state === 'in_progress' || t.state === 'blocked' || t.state === 'error'
+  ).length;
 
   return {
     counts,

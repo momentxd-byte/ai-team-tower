@@ -1,14 +1,17 @@
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '0.2.0';
 const CACHE_NAME = `ai-team-tower-v${APP_VERSION}`;
 
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
+  './data/real-snapshot.json',
   './src/styles/tokens.css',
   './src/styles/base.css',
   './src/styles/tower.css',
   './src/data/statusRules.js',
+  './src/data/quotaRegistry.js',
+  './src/data/sanitizer.js',
   './src/data/mockData.js',
   './src/data/provider.js',
   './src/components/towerRenderer.js',
@@ -55,16 +58,18 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Navigation requests: network-first with offline cache fallback
-  if (request.mode === 'navigate') {
+  // Navigation and real-snapshot.json: network-first with offline cache fallback
+  if (request.mode === 'navigate' || url.pathname.endsWith('/data/real-snapshot.json')) {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', clone));
+          if (response && response.status === 200) {
+            const clone = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+          }
           return response;
         })
-        .catch(() => caches.match('./index.html'))
+        .catch(() => caches.match(request).then((m) => m || caches.match('./index.html')))
     );
     return;
   }

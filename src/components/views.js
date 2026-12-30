@@ -1,9 +1,13 @@
 import {
   STATUS_META,
+  ACK_META,
   evaluateStallStatus,
   formatDurationMinutes,
-  formatRelativeTime
+  formatRelativeTime,
+  formatTimestampTpe,
+  formatShortSha
 } from '../data/statusRules.js';
+import { QUOTA_POLICY_MATRIX } from '../data/quotaRegistry.js';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -21,13 +25,14 @@ const TASK_STATE_BADGE = {
 };
 
 /**
- * Tab 2: 任務 (Tasks View)
+ * Tab 2: 任務 (Tasks View — Real GitHub tasks + sanitized milestones in Real Mode; strictly isolated in Mock Mode)
  */
 export function renderTasksView({ snapshot, taskFilter, nowMs }) {
+  const isMock = Boolean(snapshot.isMock);
   const filters = [
     { key: 'all', label: `全部 (${snapshot.tasks.length})` },
-    { key: 'active', label: '進行／異常' },
-    { key: 'completed', label: '今日完成' }
+    { key: 'active', label: '進行／阻塞' },
+    { key: 'completed', label: '已完成' }
   ];
 
   const items = snapshot.tasks.filter((t) => {
@@ -42,7 +47,7 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
     <section class="view-section" aria-label="團隊任務清單">
       <div class="section-head">
         <h2 class="section-title">團隊任務看板</h2>
-        <span class="mock-tag">模擬資料 v1</span>
+        ${isMock ? `<span class="mock-tag">模擬展示</span>` : `<span class="real-tag">真實資料</span>`}
       </div>
 
       <div class="chip-row">
@@ -61,85 +66,155 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
       </div>
 
       <div class="task-list">
-        ${items
-          .map((t) => {
-            const badge = TASK_STATE_BADGE[t.state] || TASK_STATE_BADGE.in_progress;
-            const ownerFloor = floorByNum.get(t.ownerFloor);
-            const stall = ownerFloor ? evaluateStallStatus(ownerFloor, nowMs) : { isStalled: false };
-            const isMatchingActive = ownerFloor?.currentTask?.id === t.id;
+        ${
+          items.length === 0
+            ? `<div class="card card-compact" style="text-align:center;color:var(--ink-muted);font-size:13px;">此篩選條件目前無任務</div>`
+            : items
+                .map((t) => {
+                  const badge = TASK_STATE_BADGE[t.state] || TASK_STATE_BADGE.in_progress;
+                  const ack = ACK_META[t.ack] || ACK_META.NONE;
+                  const ownerFloor = floorByNum.get(t.ownerFloor);
+                  const stall = ownerFloor ? evaluateStallStatus(ownerFloor, nowMs) : { isStalled: false };
+                  const isMatchingActive = ownerFloor?.currentTask?.id === t.id;
+                  const hasProgress = typeof t.progress === 'number';
 
-            return `
-              <button
-                type="button"
-                class="task-item"
-                data-floor="${t.ownerFloor}"
-                id="task-card-${escapeHtml(t.id)}"
-              >
-                <div class="task-top">
-                  <span class="task-id tabular">${escapeHtml(t.id)} · ${t.ownerFloor}F ${escapeHtml(t.ownerName)}</span>
-                  <div style="display:flex;gap:5px;align-items:center;">
-                    ${isMatchingActive && stall.isStalled ? `<span class="stall-chip">疑似停滯</span>` : ''}
-                    <span class="status-pill" data-tone="${badge.tone}">
-                      <span class="dot"></span>${badge.label}
-                    </span>
-                  </div>
-                </div>
-                <p class="task-title">${escapeHtml(t.title)}</p>
-                ${
-                  t.blocker
-                    ? `<div class="task-blocker-note ${t.state === 'error' ? 'is-error' : ''}">
-                        ${escapeHtml(t.blocker)}
-                      </div>`
-                    : ''
-                }
-                <div class="floor-progress-row">
-                  <div class="progress-track">
-                    <div class="progress-fill" data-tone="${badge.tone}" style="width:${t.progress}%"></div>
-                  </div>
-                  <span class="floor-progress-pct tabular">${t.progress}%</span>
-                </div>
-                <div class="task-foot tabular">
-                  <span>驗收：${escapeHtml(t.acceptance)}</span>
-                  <span>更新於 ${formatRelativeTime(t.updatedAt, nowMs)}</span>
-                </div>
-              </button>
-            `;
-          })
-          .join('')}
+                  return `
+                    <button
+                      type="button"
+                      class="task-item"
+                      data-floor="${t.ownerFloor}"
+                      id="task-card-${escapeHtml(t.id)}"
+                    >
+                      <div class="task-top">
+                        <span class="task-id tabular">${escapeHtml(t.id)} · ${t.ownerFloor}F ${escapeHtml(t.ownerName)}</span>
+                        <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+                          <span class="status-pill" data-tone="${ack.tone}">${ack.label}</span>
+                          ${isMatchingActive && stall.isStalled ? `<span class="stall-chip">疑似停滯</span>` : ''}
+                          <span class="status-pill" data-tone="${badge.tone}">
+                            <span class="dot"></span>${badge.label}
+                          </span>
+                        </div>
+                      </div>
+                      <p class="task-title">${escapeHtml(t.title)}</p>
+                      ${
+                        t.blocker
+                          ? `<div class="task-blocker-note ${t.state === 'error' ? 'is-error' : ''}">
+                              ${escapeHtml(t.blocker)}
+                            </div>`
+                          : ''
+                      }
+                      ${
+                        hasProgress
+                          ? `<div class="floor-progress-row">
+                              <div class="progress-track">
+                                <div class="progress-fill" data-tone="${badge.tone}" style="width:${t.progress}%"></div>
+                              </div>
+                              <span class="floor-progress-pct tabular">${t.progress}%</span>
+                            </div>`
+                          : ''
+                      }
+                      <div class="task-foot tabular">
+                        <span style="display:flex;align-items:center;gap:6px;">
+                          <span>驗收：${escapeHtml(t.acceptance || '未知')}</span>
+                          ${t.sha ? `<span class="sha-chip">${escapeHtml(formatShortSha(t.sha))}</span>` : ''}
+                        </span>
+                        <span>${formatRelativeTime(t.updatedAt, nowMs)}</span>
+                      </div>
+                      <div class="source-meta tabular">
+                        來源：${escapeHtml(t.source || '未標示')} · 更新：${formatTimestampTpe(t.sourceUpdatedAt || t.updatedAt)}
+                      </div>
+                    </button>
+                  `;
+                })
+                .join('')
+        }
       </div>
     </section>
   `;
 }
 
 /**
- * Tab 3: 監控 (Monitor View — Alerts, Heartbeats, Animation Previewer & Data Adapter)
+ * Tab 3: 監控 (Monitor View — Real Source Health, P2 Legal Quota Governance, P3 Review Handoff, Mock Simulator)
  */
 export function renderMonitorView({ snapshot, summary, nowMs, simFloor, simStatus, swStatus }) {
   const { alerts, counts } = summary;
+  const isMock = Boolean(snapshot.isMock);
+  const conn = snapshot.connection || {};
+  const ghRate = conn.rateLimit || { remainingLabel: '未知', display: '未取得' };
+  const handoff = snapshot.p3ReviewHandoff || null;
 
   return `
     <section class="view-section" aria-label="監控與異常警示">
       <div class="section-head">
-        <h2 class="section-title">即時監控與異常中心</h2>
-        <span class="mock-tag">模擬資料 v1</span>
+        <h2 class="section-title">即時監控與額度治理</h2>
+        ${isMock ? `<span class="mock-tag">模擬展示</span>` : `<span class="real-tag">真實資料</span>`}
       </div>
 
       <div class="kpi-grid tabular">
         <div class="kpi-tile">
-          <p class="kpi-label">正常心跳席位</p>
+          <p class="kpi-label">已連線／有資料席位</p>
           <p class="kpi-value">${counts.totalSeats - counts.no_data}/${counts.totalSeats}</p>
-          <p class="kpi-sub">1F 無資料（未偽造）</p>
+          <p class="kpi-sub">未知未串接 ${counts.no_data} 席（絕不偽造）</p>
         </div>
         <div class="kpi-tile">
-          <p class="kpi-label">待處理警示</p>
-          <p class="kpi-value" style="color:${alerts.length ? 'var(--status-warn)' : 'var(--status-ok)'}">${alerts.length}</p>
-          <p class="kpi-sub">阻塞 ${counts.blocked} · 異常 ${counts.error} · 停滯 ${counts.stalled}</p>
+          <p class="kpi-label">GitHub API 額度</p>
+          <p class="kpi-value" style="font-size:17px;">${escapeHtml(ghRate.remainingLabel || '未知')}</p>
+          <p class="kpi-sub">${conn.liveConnected ? '瀏覽器即時公開 API' : '快照／離線模式'}</p>
         </div>
       </div>
 
+      <!-- Real Data Source & Connection Health -->
+      <div class="card">
+        <div class="section-head" style="margin-bottom:6px;">
+          <h3 class="section-title" style="font-size:14.5px;">資料來源與同步狀態</h3>
+          <span class="status-pill" data-tone="${isMock ? 'warn' : conn.liveConnected ? 'ok' : 'idle'}">
+            <span class="dot"></span>${isMock ? '隔離模擬' : conn.liveConnected ? '即時連線' : '驗證快照'}
+          </span>
+        </div>
+        <p style="margin:0;font-size:12.5px;color:var(--ink-primary);font-weight:600;">
+          ${escapeHtml(conn.sourceLabel || snapshot.sourceLabel)}
+        </p>
+        <p class="source-meta tabular" style="margin:4px 0 0;">
+          最後更新：${formatTimestampTpe(conn.fetchedAt || snapshot.generatedAt)} (+08:00)
+          ${conn.liveError ? ` · 備註：${escapeHtml(conn.liveError)}` : ''}
+        </p>
+        ${
+          snapshot.preservedRelease
+            ? `<p class="source-meta tabular" style="margin:4px 0 0;">
+                P0 保留版本：Tag <code>${escapeHtml(snapshot.preservedRelease.tag)}</code> · <span class="sha-chip">${escapeHtml(formatShortSha(snapshot.preservedRelease.sha))}</span>
+              </p>`
+            : ''
+        }
+      </div>
+
+      <!-- P3 Cross-AI Autonomous Review Handoff Status (Real Mode) -->
+      ${
+        !isMock && handoff
+          ? `<div class="card">
+              <div class="section-head" style="margin-bottom:6px;">
+                <h3 class="section-title" style="font-size:14.5px;">P3 跨 AI 審查自動回報狀態</h3>
+                <span class="status-pill" data-tone="${handoff.ackStatus === 'ACKED' ? 'ok' : 'warn'}">
+                  <span class="dot"></span>${handoff.ackStatus === 'ACKED' ? '已獲 ACK' : '等待 ACK'}
+                </span>
+              </div>
+              <p style="margin:0;font-size:12.5px;color:var(--ink-primary);font-weight:600;">
+                ${handoff.issueNumber ? `Issue #${handoff.issueNumber}（${escapeHtml(handoff.taskId || 'ai-relay/v1')}）` : '依 ai-relay/v1 模式 B 協議待機'}
+              </p>
+              <p class="source-meta" style="margin:4px 0 0;">
+                ${escapeHtml(handoff.blockerReason || handoff.note || '未收到 ChatGPT ACK 前，絕不假設對方已自動接收。')}
+              </p>
+              ${
+                handoff.updatedAt
+                  ? `<p class="source-meta tabular" style="margin:4px 0 0;">來源：${escapeHtml(handoff.source || 'GitHub')} · 更新：${formatTimestampTpe(handoff.updatedAt)}</p>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+
       <!-- Alert List -->
       <div class="section-head">
-        <h3 class="section-title" style="font-size:14.5px;">異常與停滯提醒</h3>
+        <h3 class="section-title" style="font-size:14.5px;">異常、阻塞與停滯提醒</h3>
         <span class="section-meta">點擊查看樓層</span>
       </div>
 
@@ -163,114 +238,134 @@ export function renderMonitorView({ snapshot, summary, nowMs, simFloor, simStatu
         }
       </div>
 
-      <!-- Heartbeat & Quota Table -->
-      <div class="card">
+      <!-- P2 Legal Quota Governance Table -->
+      <div class="card" id="p2-quota-card">
         <div class="section-head" style="margin-bottom:8px;">
-          <h3 class="section-title" style="font-size:14.5px;">樓層心跳與額度總覽</h3>
-          <span class="section-meta">v1 模擬</span>
+          <h3 class="section-title" style="font-size:14.5px;">P2 合法額度盤點（零偽造）</h3>
+          <span class="section-meta">${isMock ? '模擬模式' : '真實查核'}</span>
         </div>
-        ${snapshot.floors
-          .map((f) => {
-            const meta = STATUS_META[f.status];
+        <div class="perf-row">
+          <div class="perf-head">
+            <span class="perf-name">GitHub REST API（官方支援）</span>
+            <span class="status-pill" data-tone="${ghRate.status === 'known' ? 'ok' : 'muted'}">
+              ${escapeHtml(ghRate.remainingLabel || '未知')}
+            </span>
+          </div>
+          <div class="source-meta">${escapeHtml(ghRate.display || '尚未取得')}</div>
+        </div>
+        ${QUOTA_POLICY_MATRIX.filter((q) => q.id !== 'github-api')
+          .map((q) => {
+            const floorObj = snapshot.floors.find((f) => f.id === q.id);
+            const label = isMock && floorObj?.quota?.remainingLabel ? floorObj.quota.remainingLabel : '未知';
+            const tone = isMock && floorObj?.quota?.isAvailable ? 'warn' : 'muted';
             return `
               <div class="perf-row">
                 <div class="perf-head">
-                  <span class="perf-name tabular">${f.floor}F ${escapeHtml(f.name)}</span>
-                  <span class="status-pill" data-tone="${meta.tone}"><span class="dot"></span>${meta.shortLabel}</span>
+                  <span class="perf-name tabular">${q.floor ? `${q.floor}F ` : ''}${escapeHtml(q.name)}</span>
+                  <span class="status-pill" data-tone="${tone}">${escapeHtml(label)}</span>
                 </div>
-                <div class="perf-stats tabular">
-                  <span>心跳：${formatRelativeTime(f.lastHeartbeat, nowMs)}</span>
-                  <span>額度：${escapeHtml(f.quota?.remainingLabel || '無資料')}</span>
-                </div>
+                <div class="source-meta">${escapeHtml(q.legalNote)}</div>
               </div>
             `;
           })
           .join('')}
       </div>
 
-      <!-- Interactive State Animation Simulator (for verifying all 5 visual animations) -->
+      <!-- Interactive State Animation Simulator (STRICTLY ISOLATED TO MOCK MODE) -->
       <div class="card">
         <div class="section-head" style="margin-bottom:8px;">
-          <h3 class="section-title" style="font-size:14.5px;">動畫狀態展示器（僅限本機預覽）</h3>
+          <h3 class="section-title" style="font-size:14.5px;">5 態動畫展示器（僅限模擬模式）</h3>
         </div>
-        <p style="margin:0 0 10px;font-size:12px;color:var(--ink-secondary);">
-          可切換任一樓層狀態並回到「總部」檢視 5 種人物動畫效果（不寫入任何正式環境）。
-        </p>
-        <div class="sim-controls">
-          <div class="sim-row">
-            <select id="sim-floor-select" class="sim-select" aria-label="選擇樓層">
-              ${snapshot.floors
-                .map(
-                  (f) => `<option value="${f.floor}" ${Number(simFloor) === f.floor ? 'selected' : ''}>${f.floor}F ${escapeHtml(f.name)}</option>`
-                )
-                .join('')}
-            </select>
-            <select id="sim-status-select" class="sim-select" aria-label="選擇狀態">
-              <option value="working" ${simStatus === 'working' ? 'selected' : ''}>工作中</option>
-              <option value="idle" ${simStatus === 'idle' ? 'selected' : ''}>待命中</option>
-              <option value="blocked" ${simStatus === 'blocked' ? 'selected' : ''}>阻塞中</option>
-              <option value="error" ${simStatus === 'error' ? 'selected' : ''}>異常</option>
-              <option value="no_data" ${simStatus === 'no_data' ? 'selected' : ''}>無資料</option>
-            </select>
-          </div>
-          <div class="sim-row">
-            <button type="button" class="btn-primary" style="flex:1;" data-action="apply-sim" id="sim-apply-btn">套用並查看總部</button>
-            <button type="button" class="btn-secondary" data-action="reset-sim" id="sim-reset-btn">重設模擬</button>
-          </div>
-        </div>
+        ${
+          isMock
+            ? `<p style="margin:0 0 10px;font-size:12px;color:var(--ink-secondary);">
+                目前為完全隔離的模擬沙盒，可自由切換各樓層狀態檢視 5 種人物動畫（不影響真實資料）。
+              </p>
+              <div class="sim-controls">
+                <div class="sim-row">
+                  <select id="sim-floor-select" class="sim-select" aria-label="選擇樓層">
+                    ${snapshot.floors
+                      .map(
+                        (f) => `<option value="${f.floor}" ${Number(simFloor) === f.floor ? 'selected' : ''}>${f.floor}F ${escapeHtml(f.name)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                  <select id="sim-status-select" class="sim-select" aria-label="選擇狀態">
+                    <option value="working" ${simStatus === 'working' ? 'selected' : ''}>執行中</option>
+                    <option value="idle" ${simStatus === 'idle' ? 'selected' : ''}>正常待命</option>
+                    <option value="blocked" ${simStatus === 'blocked' ? 'selected' : ''}>阻塞中</option>
+                    <option value="error" ${simStatus === 'error' ? 'selected' : ''}>異常</option>
+                    <option value="no_data" ${simStatus === 'no_data' ? 'selected' : ''}>未知／無資料</option>
+                  </select>
+                </div>
+                <div class="sim-row">
+                  <button type="button" class="btn-primary" style="flex:1;" data-action="apply-sim" id="sim-apply-btn">套用並查看總部</button>
+                  <button type="button" class="btn-secondary" data-action="reset-sim" id="sim-reset-btn">重設模擬</button>
+                </div>
+              </div>`
+            : `<p style="margin:0 0 10px;font-size:12px;color:var(--ink-secondary);">
+                為嚴格遵守「真實與模擬不混用」原則，真實資料模式下停用狀態覆寫。若要體驗 5 種人物動畫，請切換至「模擬」模式。
+              </p>
+              <button type="button" class="btn-secondary" style="width:100%;" data-mode="mock" id="switch-to-mock-btn">切換至模擬展示模式</button>`
+        }
       </div>
 
-      <!-- Data Adapter & PWA Status -->
       <div class="honesty-note">
-        <strong>資料來源與串接介面：</strong>目前使用 <code>MockTowerProvider</code>（schema: <code>${escapeHtml(snapshot.schemaVersion)}</code>），已預留 <code>RemoteJsonProvider</code> 供 v2 串接唯讀 GitHub／API 遙測 JSON。PWA 狀態：${escapeHtml(swStatus)}。
+        <strong>PWA 狀態：</strong>${escapeHtml(swStatus)} · 嚴格隔離：不含 API Key、不含私人 Repo 內容、零永久排程。
       </div>
     </section>
   `;
 }
 
 /**
- * Tab 4: 績效 (Performance View — Honest Metrics, Standby != Slacking)
+ * Tab 4: 績效 (Performance View — Honest Metrics, Standby != Slacking, Never Fabricate Unconnected Agents)
  */
 export function renderPerformanceView({ snapshot, summary, nowMs }) {
+  const isMock = Boolean(snapshot.isMock);
   const trackedFloors = snapshot.floors.filter((f) => typeof f.workMinutesToday === 'number');
-  const totalMinutes = trackedFloors.reduce((acc, f) => acc + f.workMinutesToday, 0);
-  const totalDone = trackedFloors.reduce((acc, f) => acc + (f.completedTodayCount || 0), 0);
+  const totalMinutes = trackedFloors.length > 0 ? trackedFloors.reduce((acc, f) => acc + f.workMinutesToday, 0) : null;
+  const totalDone = snapshot.tasks.filter((t) => t.state === 'completed').length;
 
   return `
     <section class="view-section" aria-label="團隊績效與工時">
       <div class="section-head">
         <h2 class="section-title">團隊績效與誠實工時</h2>
-        <span class="mock-tag">模擬資料 v1</span>
+        ${isMock ? `<span class="mock-tag">模擬展示</span>` : `<span class="real-tag">真實資料</span>`}
       </div>
 
       <div class="kpi-grid tabular">
         <div class="kpi-tile">
-          <p class="kpi-label">已回報累積工時</p>
-          <p class="kpi-value">${formatDurationMinutes(totalMinutes)}</p>
-          <p class="kpi-sub">不含無資料席位</p>
+          <p class="kpi-label">已回報工時</p>
+          <p class="kpi-value">${totalMinutes !== null ? formatDurationMinutes(totalMinutes) : '未知'}</p>
+          <p class="kpi-sub">${totalMinutes !== null ? '僅計算已回報席位' : 'GitHub API 不提供工時（不偽造）'}</p>
         </div>
         <div class="kpi-tile">
-          <p class="kpi-label">席位合計交付</p>
+          <p class="kpi-label">已驗收完成任務</p>
           <p class="kpi-value">${totalDone} 項</p>
           <p class="kpi-sub">正常待命 ${summary.counts.idle} · 疑似停滯 ${summary.counts.stalled}</p>
         </div>
       </div>
 
       <div class="honesty-note">
-        <strong>誠實判定原則：</strong>「待命中（idle）」且無指派任務屬於<strong>正常待命</strong>，絕不判定為偷懶；僅在「有指派進行中任務且逾 30 分鐘無進展」時才標記「疑似停滯」；「無資料」席位不補值、不偽造進度。
+        <strong>誠實判定原則：</strong>「正常待命」不等於偷懶；僅在「有指派任務且逾 30 分鐘無進展」才標記「疑似停滯」；未串接外部來源或無合法工時 API 的席位一律顯示「未知／—」，絕不補假值。
       </div>
 
       <div class="card">
         <div class="section-head" style="margin-bottom:8px;">
-          <h3 class="section-title" style="font-size:14.5px;">各樓層交付與驗收率</h3>
-          <span class="section-meta">模擬展示</span>
+          <h3 class="section-title" style="font-size:14.5px;">各樓層交付、活動與資料來源</h3>
+          <span class="section-meta">${isMock ? '模擬展示' : '真實核實'}</span>
         </div>
         ${snapshot.floors
           .map((f) => {
             const stall = evaluateStallStatus(f, nowMs);
-            const hasMetrics = typeof f.workMinutesToday === 'number';
-            const barPct = hasMetrics ? Math.min(100, Math.round((f.workMinutesToday / 200) * 100)) : 0;
-            const tone = stall.isStalled ? 'danger' : f.status === 'idle' ? 'idle' : 'ok';
+            const meta = STATUS_META[f.status] || STATUS_META.no_data;
+            const hasWork = typeof f.workMinutesToday === 'number';
+            const barPct = hasWork
+              ? Math.min(100, Math.round((f.workMinutesToday / 200) * 100))
+              : typeof f.completedTodayCount === 'number' && f.completedTodayCount > 0
+                ? Math.min(100, f.completedTodayCount * 20)
+                : 0;
+            const tone = stall.isStalled ? 'danger' : meta.tone;
 
             return `
               <div class="perf-row">
@@ -282,10 +377,10 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
                         ? `<span class="status-pill" data-tone="idle">正常待命</span>`
                         : stall.isStalled
                           ? `<span class="stall-chip">疑似停滯</span>`
-                          : ''
+                          : `<span class="status-pill" data-tone="${meta.tone}">${meta.shortLabel}</span>`
                     }
                     <span class="section-meta tabular">
-                      ${hasMetrics ? `通過率 ${f.passRatePercent}%` : '無資料'}
+                      ${typeof f.passRatePercent === 'number' ? `通過率 ${f.passRatePercent}%` : escapeHtml(f.acceptanceResult || '未知')}
                     </span>
                   </div>
                 </div>
@@ -293,8 +388,11 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
                   <div class="progress-fill" data-tone="${tone}" style="width:${barPct}%"></div>
                 </div>
                 <div class="perf-stats tabular">
-                  <span>今日工時：${formatDurationMinutes(f.workMinutesToday)}</span>
-                  <span>交付數：${typeof f.completedTodayCount === 'number' ? `${f.completedTodayCount} 項` : '—'}</span>
+                  <span>工時：${formatDurationMinutes(f.workMinutesToday)}</span>
+                  <span>最後活動：${formatRelativeTime(f.lastActivityAt || f.lastHeartbeat, nowMs)}</span>
+                </div>
+                <div class="source-meta">
+                  來源：${escapeHtml(f.dataSource?.label || '未串接')} · 更新：${formatTimestampTpe(f.dataSource?.updatedAt)}
                 </div>
               </div>
             `;

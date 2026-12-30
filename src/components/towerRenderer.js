@@ -1,7 +1,10 @@
 import {
   STATUS_META,
+  ACK_META,
   evaluateStallStatus,
-  formatRelativeTime
+  formatRelativeTime,
+  formatTimestampTpe,
+  formatShortSha
 } from '../data/statusRules.js';
 
 /**
@@ -447,12 +450,13 @@ export function renderTowerView({
           return f.status === statusFilter;
         });
 
+  const isMock = Boolean(snapshot.isMock);
   const filters = [
     { key: 'all', label: `全部 (${snapshot.floors.length})` },
-    { key: 'working', label: `工作中 (${counts.working})` },
+    { key: 'working', label: `執行中 (${counts.working})` },
     { key: 'idle', label: `待命 (${counts.idle})` },
     { key: 'alert', label: `警示 (${counts.blocked + counts.error + counts.stalled})` },
-    { key: 'no_data', label: `無資料 (${counts.no_data})` }
+    { key: 'no_data', label: `未知 (${counts.no_data})` }
   ];
 
   const floorsHtml =
@@ -461,15 +465,18 @@ export function renderTowerView({
       : visibleFloors
           .map((floor) => {
             const meta = STATUS_META[floor.status] || STATUS_META.no_data;
+            const ack = ACK_META[floor.ackStatus] || ACK_META.NONE;
             const stall = evaluateStallStatus(floor, nowMs);
             const isSelected = selectedFloor === floor.floor;
             const progress = floor.currentTask?.progress;
             const hasProgress = typeof progress === 'number';
+            const sha = floor.currentTask?.sha || floor.commitSha || null;
+            const lastActivity = floor.lastActivityAt || floor.lastHeartbeat || null;
             const taskLine = floor.currentTask
               ? floor.currentTask.title
               : floor.status === 'idle'
-                ? '正常待命中（無指派任務）'
-                : '尚無回報任務資料';
+                ? floor.latestOutcome || '正常待命中（無指派任務）'
+                : '尚未串接外部來源（未知）';
 
             return `
               <button
@@ -491,9 +498,10 @@ export function renderTowerView({
                   <div class="floor-slab-top">
                     <div class="floor-title-wrap">
                       <span class="floor-room-name">${escapeHtml(floor.roomTitle)}</span>
+                      ${sha ? `<span class="sha-chip">${escapeHtml(formatShortSha(sha))}</span>` : ''}
                     </div>
                     <span class="section-meta tabular">
-                      ${floor.lastHeartbeat ? formatRelativeTime(floor.lastHeartbeat, nowMs) : '無心跳'}
+                      ${lastActivity ? formatRelativeTime(lastActivity, nowMs) : '未知'}
                     </span>
                   </div>
                   <div class="floor-task-line">${escapeHtml(taskLine)}</div>
@@ -507,6 +515,10 @@ export function renderTowerView({
                         </div>`
                       : ''
                   }
+                  <div class="source-meta tabular" style="display:flex;justify-content:space-between;gap:6px;">
+                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">來源：${escapeHtml(floor.dataSource?.label || '未串接')}</span>
+                    <span style="flex-shrink:0;">${floor.ackStatus && floor.ackStatus !== 'NONE' ? ack.label : ''}</span>
+                  </div>
                 </div>
               </button>
             `;
@@ -520,7 +532,7 @@ export function renderTowerView({
         <div class="rooftop-spire">
           <div class="rooftop-label">
             <span class="rooftop-beacon ${hasAlert ? 'has-alert' : ''}"></span>
-            <span>頂樓總覽 · 7 層營運中心</span>
+            <span>頂樓總覽 · ${isMock ? '模擬展示' : '真實資料'}</span>
           </div>
           <button
             type="button"
@@ -534,15 +546,15 @@ export function renderTowerView({
         <div class="rooftop-stats tabular">
           <div class="roof-stat">
             <div class="roof-stat-val ok">${counts.working}/${counts.totalSeats}</div>
-            <div class="roof-stat-key">工作中</div>
+            <div class="roof-stat-key">執行中</div>
           </div>
           <div class="roof-stat">
             <div class="roof-stat-val">${completedToday}</div>
-            <div class="roof-stat-key">今日完成</div>
+            <div class="roof-stat-key">已完成</div>
           </div>
           <div class="roof-stat">
             <div class="roof-stat-val">${activeTasks}</div>
-            <div class="roof-stat-key">執行中</div>
+            <div class="roof-stat-key">進行中</div>
           </div>
           <div class="roof-stat">
             <div class="roof-stat-val ${hasAlert ? 'warn' : ''}">${alertCount}</div>
@@ -582,8 +594,8 @@ export function renderTowerView({
       </div>
 
       <div class="tower-plinth">
-        <span>點擊任一樓層查看詳細進度與額度</span>
-        <span class="tabular">資料：模擬 v1</span>
+        <span>點擊樓層查看 SHA、ACK 與額度</span>
+        <span class="tabular">更新：${formatTimestampTpe(snapshot.connection?.fetchedAt || snapshot.generatedAt)}</span>
       </div>
     </section>
   `;
