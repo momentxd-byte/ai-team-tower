@@ -12,6 +12,8 @@
 export const VALID_STATUSES = Object.freeze([
   'working',
   'idle',
+  'awaiting_review',
+  'pending_ack',
   'blocked',
   'error',
   'no_data'
@@ -28,6 +30,18 @@ export const STATUS_META = Object.freeze({
     label: '正常待命',
     shortLabel: '待命',
     activityDesc: '正常待命（休息／走動）',
+    tone: 'idle'
+  },
+  awaiting_review: {
+    label: '待獨立審查',
+    shortLabel: '待審查',
+    activityDesc: '已完成作者交付，等待獨立審查／監控核對（非阻塞、非故障）',
+    tone: 'idle'
+  },
+  pending_ack: {
+    label: '等待接收',
+    shortLabel: '待接收',
+    activityDesc: '已派工，等待代理可信 ACK 回覆（非阻塞、非故障、非停滯）',
     tone: 'idle'
   },
   blocked: {
@@ -62,8 +76,9 @@ export const STALL_THRESHOLD_MINUTES = 30;
 
 /**
  * Evaluate whether an agent is genuinely suspected of stalling.
- * V0.3.2 guarantees:
- * - Never flags standby/idle without task, declared blockers, no_data, or UN-ACKED tasks as stalled.
+ * V0.3.3 guarantees:
+ * - Never flags standby/idle without task, waiting reception (`pending_ack`), delivered candidates
+ *   awaiting review (`awaiting_review`), declared blockers, or `no_data` as stalled.
  * - When `currentTask.ackedAt` is present, stall timing is anchored strictly to credible post-ACK
  *   activity for THIS task (`>= ackedAt`); stale timestamps carried over from a previous task are ignored.
  */
@@ -84,24 +99,29 @@ export function evaluateStallStatus(agent, nowMs = Date.now()) {
     };
   }
 
-  // V0.3.2: Un-ACKed task is strictly waiting for reception, NEVER running or stalled
+  // V0.3.3: Un-ACKed task is strictly waiting for reception, NEVER running, blocked fault, or stalled
   const isPendingAck =
+    agent.status === 'pending_ack' ||
     agent.ackStatus === 'PENDING_ACK' ||
     agent.currentTask?.ack === 'PENDING_ACK';
   if (isPendingAck) {
     return {
       isStalled: false,
       code: 'PENDING_RECEPTION',
-      reason: '任務尚未收到可信 ACK，屬「等待接收」狀態（非執行中，不計入執行停滯）'
+      reason: '任務尚未收到可信 ACK，屬「等待接收」狀態（非執行中、非阻塞故障、不計入停滯）'
     };
   }
 
-  // V0.3.3: Delivered candidate awaiting independent review is NOT running and NOT stalled
-  if (agent.currentTask?.state === 'awaiting_review' || agent.reviewPending === true) {
+  // V0.3.3: Delivered candidate awaiting independent review/monitoring is NOT running, NOT blocked fault, and NOT stalled
+  if (
+    agent.status === 'awaiting_review' ||
+    agent.currentTask?.state === 'awaiting_review' ||
+    agent.reviewPending === true
+  ) {
     return {
       isStalled: false,
       code: 'AWAITING_REVIEW',
-      reason: '作者已交付最新候選版本，目前等待獨立審查（非執行中、不計入執行停滯）'
+      reason: '作者已交付最新候選版本，目前等待獨立審查／監控核對（非執行中、非阻塞故障、不計入停滯）'
     };
   }
 
@@ -248,14 +268,20 @@ export function parseRelayV1Block(markdownText) {
 
 /**
  * Compute rooftop & overview statistics strictly from current floor states.
- * V0.3.2: Only genuinely verified `completed` tasks count in `completedToday`;
- * historical `expired` / `superseded` / `closed_unverified` / `incompatible_legacy` are excluded from active/completed inflation.
+ * V0.3.3:
+ * - Only genuinely verified `completed` tasks count in `completedToday`;
+ *   historical `expired` / `superseded` / `closed_unverified` / `incompatible_legacy` are excluded from active/completed inflation.
+ * - Waiting reception (`pending_ack`) and awaiting independent review (`awaiting_review`) are counted and surfaced
+ *   independently in `counts.pending_ack`, `counts.awaiting_review`, and `waitingNotices` (NEVER severity `blocked`,
+ *   NEVER counted in `counts.blocked` or fault `alerts` / `alertCount`).
  */
 export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
   const counts = {
     totalSeats: floors.length,
     working: 0,
     idle: 0,
+    awaiting_review: 0,
+    pending_ack: 0,
     blocked: 0,
     error: 0,
     no_data: 0,
@@ -263,15 +289,32 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
   };
 
   const alerts = [];
+  const waitingNotices = [];
 
   for (const floor of floors) {
-    if (Object.prototype.hasOwnProperty.call(counts, floor.status)) {
+    const isPendingAck =
+      floor.status === 'pending_ack' ||
+      (floor.status === 'blocked' &&
+        (floor.ackStatus === 'PENDING_ACK' || floor.currentTask?.ack === 'PENDING_ACK'));
+    const isAwaitingReview =
+      !isPendingAck &&
+      (floor.status === 'awaiting_review' ||
+        (floor.status === 'blocked' &&
+          (floor.currentTask?.state === 'awaiting_review' || floor.reviewPending === true)));
+
+    if (isAwaitingReview) {
+      counts.awaiting_review += 1;
+    } else if (isPendingAck) {
+      counts.pending_ack += 1;
+    } else if (Object.prototype.hasOwnProperty.call(counts, floor.status)) {
       counts[floor.status] += 1;
     }
+
     const stall = evaluateStallStatus(floor, nowMs);
     if (stall.isStalled) {
       counts.stalled += 1;
     }
+
     if (floor.status === 'error') {
       alerts.push({
         severity: 'error',
@@ -280,27 +323,32 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
         title: `${floor.floor}F ${floor.name} 發生異常`,
         detail: floor.blockerReason || '未提供異常詳情'
       });
+    } else if (isAwaitingReview) {
+      waitingNotices.push({
+        severity: 'awaiting_review',
+        floorNumber: floor.floor,
+        agentName: floor.name,
+        title: `${floor.floor}F ${floor.name} 待獨立審查`,
+        detail: floor.blockerReason || '作者已交付候選版本，待獨立審查／監控核對（非阻塞、非執行中）'
+      });
+    } else if (isPendingAck) {
+      waitingNotices.push({
+        severity: 'pending_ack',
+        floorNumber: floor.floor,
+        agentName: floor.name,
+        title: `${floor.floor}F ${floor.name} 等待接收（未 ACK）`,
+        detail: floor.blockerReason || '已派工，等待代理可信 ACK 回覆（非阻塞、非停滯）'
+      });
     } else if (floor.status === 'blocked') {
-      const isWaiting = floor.ackStatus === 'PENDING_ACK';
-      const isAwaitingReview = floor.currentTask?.state === 'awaiting_review' || floor.reviewPending === true;
       alerts.push({
         severity: 'blocked',
         floorNumber: floor.floor,
         agentName: floor.name,
-        title: isWaiting
-          ? `${floor.floor}F ${floor.name} 等待接收（未 ACK）`
-          : isAwaitingReview
-            ? `${floor.floor}F ${floor.name} 待獨立審查`
-            : `${floor.floor}F ${floor.name} 阻塞中`,
-        detail:
-          floor.blockerReason ||
-          (isWaiting
-            ? '已派工，等待可信 ACK 回覆'
-            : isAwaitingReview
-              ? '作者已交付候選版本，待獨立審查驗收（非執行中）'
-              : '等待依賴解除')
+        title: `${floor.floor}F ${floor.name} 阻塞中`,
+        detail: floor.blockerReason || '等待依賴解除'
       });
     }
+
     if (stall.isStalled) {
       alerts.push({
         severity: 'stalled',
@@ -327,6 +375,8 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
     completedToday,
     activeTasks,
     alertCount: alerts.length,
-    alerts
+    alerts,
+    waitingCount: waitingNotices.length,
+    waitingNotices
   };
 }

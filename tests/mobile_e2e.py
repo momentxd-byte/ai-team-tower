@@ -210,13 +210,23 @@ def run_e2e():
                 f"Issue #8 task card mismatch: {dot_task_text}"
             )
 
+            muse_card = page.locator("#task-card-TOWER-MUSE-001")
+            muse_text = muse_card.inner_text()
+            muse_pills = [t.strip() for t in muse_card.locator(".status-pill").all_inner_texts()]
+            assert "4F Muse" in muse_text and "待審查" in muse_pills and "等待接收" not in muse_pills, (
+                f"Issue #10 Muse task card must show 4F + 待審查 (never 等待接收): {muse_pills} / {muse_text}"
+            )
+            assert "19×47=893" in muse_text and "階段 A" in muse_text, (
+                f"Issue #10 Muse card missing staged arithmetic delivery: {muse_text}"
+            )
+
             coop2_text = page.locator("#task-card-TOWER-COOP-002").inner_text()
             assert "格式不相容" in coop2_text and "不默認 PASS" in coop2_text
             coop1_text = page.locator("#task-card-TOWER-COOP-001").inner_text()
             assert "已取代" in coop1_text and "TOWER-COOP-002 (#5)" in coop1_text
-            results.append(("5. Tasks tab shows Issue #6 multi-round R1->R2 bab70c3 (待審查), Issue #8 Dot, & historical states", "PASS"))
+            results.append(("5. Tasks tab shows Issue #10 Muse (階段 A 待審查), Issue #6 multi-round R1->R2 bab70c3, Issue #8 Dot & historical states", "PASS"))
 
-            # Check 6: Monitor tab shows V0.3.3, 6F Dot summary card, manual refresh throttle guard note, preserved v0.3.2, and P4 identity caveat
+            # Check 6: Monitor tab shows V0.3.3, 6F Dot summary card, separate non-fault waiting notices, throttle guard note & preserved releases
             page.locator("#nav-tab-monitor").click()
             page.wait_for_selector("#dot-monitor-summary-card", timeout=5000)
             overflow_mon = page.evaluate(
@@ -227,10 +237,12 @@ def run_e2e():
             assert "V0.3.3" in mon_text, "Monitor footer missing V0.3.3"
             assert "v0.3.2" in mon_text and "v0.3.1" in mon_text, "Missing preserved v0.3.2/v0.3.1 releases"
             assert "6F Dot 唯讀監控" in mon_text and "持續監控：NOT RUN" in mon_text
+            assert "待審查與等待接收（非阻塞、非故障）" in mon_text, "Monitor missing non-fault waiting section"
+            assert "全大樓目前無異常、阻塞或疑似停滯警報" in mon_text, "Waiting/review floors falsely raised fault/blocked alerts!"
             assert page.locator("#manual-refresh-guard-note").is_visible()
-            results.append(("6. Monitor tab V0.3.3, 6F Dot summary card, throttle guard note & preserved releases", "PASS"))
+            results.append(("6. Monitor tab V0.3.3, 6F Dot summary, separate non-fault waiting notices, 0 false blocked alerts & throttle guard", "PASS"))
 
-            # Check 7: Performance tab shows separated GitHub activity vs AI heartbeat, 6F Dot n=0 & AI心跳未回報
+            # Check 7: Performance tab shows 3-way separated platform activity / self-reported work / continuous heartbeat, 4F Muse & 6F Dot
             page.locator("#nav-tab-performance").click()
             page.wait_for_selector(".perf-row", timeout=5000)
             overflow_perf = page.evaluate(
@@ -238,9 +250,12 @@ def run_e2e():
             )
             assert overflow_perf <= 0, f"Performance tab overflow: {overflow_perf}px"
             perf_text = page.locator("#app-view-root").inner_text()
-            assert "GitHub 活動：" in perf_text and "AI 心跳：" in perf_text
+            assert "GitHub 活動：" in perf_text and "自報工作：" in perf_text and "持續心跳：未接入" in perf_text, (
+                f"Performance tab missing 3-way timestamp separation: {perf_text}"
+            )
             assert "6F Dot" in perf_text and "未知（n=0）" in perf_text
-            results.append(("7. Performance tab separates GitHub activity vs AI heartbeat & 6F n=0", "PASS"))
+            assert "4F Muse" in perf_text and "待審查" in perf_text
+            results.append(("7. Performance tab separates platform activity, self-reported work & continuous heartbeat (未接入) + 4F/6F consistent", "PASS"))
 
             # Check 8: 7F Boss Overview & PWA Info Sheet (v0.3.3 & v0.3.2 rollback)
             page.locator("#nav-tab-tower").click()

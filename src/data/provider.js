@@ -83,7 +83,9 @@ function applyDotReportToFloor(f6, dotReport, liveConnected, fetchedAtIso) {
 
   f6.dotMonitor = dotReport;
   f6.identityNote = dotReport.identityNote || null;
-  // V0.3.3 STRICT: observed_at and GitHub write time are NEVER treated as live AI heartbeat!
+  // V0.3.3 STRICT: observed_at and GitHub write time are NEVER treated as continuous live heartbeat!
+  f6.selfReportedWorkAt = dotReport.observedAt || null;
+  f6.continuousHeartbeatAt = null;
   f6.aiHeartbeatAt = null;
   f6.lastHeartbeat = null;
   f6.passSampleCount = 0;
@@ -144,11 +146,12 @@ function applyDotReportToFloor(f6, dotReport, liveConnected, fetchedAtIso) {
  * V0.3.3 Guarantees:
  * - Positive public field allowlist (`sanitizePublicSnapshot`) with exact URL path boundaries.
  * - Strict 6F Dot `tower-monitor/v1` verification (Issue #8 Comment 8209866393); never treats check/write time as live heartbeat.
- * - Multi-round author delivery history preservation (Issue #6); displays latest valid SHA & time; awaiting_review != working/PASS.
- * - Strict separation of `githubLastActivityAt` vs `aiHeartbeatAt`.
- * - Per-task commit SHA comes strictly from that issue/reply's own payload (never unrelated latest commits).
- * - Un-ACKed tasks show `pending_ack` ("等待接收"), NEVER `working`/`in_progress`.
- * - Stall timer anchors strictly to credible post-ACK activity for THIS task (never prior tasks, never awaiting_review).
+ * - Strict `tower-agent-report/v1` ingestion (Issue #10 Muse Stage A delivery -> awaiting_review pending Stage B Dot monitoring).
+ * - Multi-round author delivery history preservation (Issue #6/#9); displays latest valid SHA & time; awaiting_review != working/blocked/PASS.
+ * - Unknown owners stay explicitly `ownerFloor: null` / `ownerName: '未知'` — NEVER defaulting arbitrary public issues to 5F.
+ * - Strict 3-way timestamp separation: `githubLastActivityAt` (platform), `selfReportedWorkAt` (agent self-report),
+ *   and `continuousHeartbeatAt` / `aiHeartbeatAt` (ALWAYS null for GitHub-only historical reports).
+ * - Preserves prior data and marks individual un-updated issues `isStale: true` when quota/403/429 halts a partial sync.
  * - Zero duplicate task counting (`deduplicateTasks`) and zero mock data mixing.
  */
 export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetchedAtIso, options = {}) {
@@ -168,23 +171,35 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     liveError = null,
     notModifiedCount = 0,
     cacheFallback = false,
+    partialSync = false,
+    staleIssueNumbers = [],
     backoffUntil = null,
     dedupedRequestsCount = 0,
     throttleNote = null,
     manualRefreshBlockedReason = null
   } = liveBundle;
 
+  const staleIssueSet = new Set(
+    (Array.isArray(staleIssueNumbers) ? staleIssueNumbers : []).filter(
+      (n) => typeof n === 'number' && Number.isInteger(n) && n >= 1
+    )
+  );
+
   snapshot.connection = {
     liveConnected,
     liveError,
     notModifiedCount,
     cacheFallback,
+    partialSync: Boolean(partialSync || staleIssueSet.size > 0),
+    staleIssueNumbers: [...staleIssueSet],
     backoffUntil,
     dedupedRequestsCount,
     throttleNote,
     manualRefreshBlockedReason,
     sourceLabel: liveConnected
-      ? `GitHub 公開 API 即時連線（${GITHUB_REPO}）`
+      ? staleIssueSet.size > 0
+        ? `GitHub 公開 API 部分同步（${GITHUB_REPO} · ${staleIssueSet.size} 筆留言沿用快取）`
+        : `GitHub 公開 API 即時連線（${GITHUB_REPO}）`
       : cacheFallback
         ? `公開快取降級資料（${GITHUB_REPO} · 非即時連線）`
         : `已驗證靜態真實快照（${baseSnapshot.syncedAt ? '離線／降級回退' : '基準快照'}）`,
@@ -220,7 +235,7 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
   snapshot.preservedReleases = preservedList;
   snapshot.preservedRelease = preservedList[0] || baseSnapshot.preservedRelease || null;
 
-  // Hydrate 5F Antigravity commit telemetry strictly as GitHub activity (NEVER fabricating aiHeartbeatAt)
+  // Hydrate 5F Antigravity commit telemetry strictly as GitHub platform activity (NEVER fabricating live heartbeat)
   const latestCommit = commits[0] || null;
   const f5 = snapshot.floors.find((f) => f.floor === 5);
   const latestCommitTime =
@@ -230,9 +245,10 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     f5.commitSha = latestCommit.sha;
     f5.githubLastActivityAt = latestIsoTimestamp(f5.githubLastActivityAt, latestCommitTime);
     f5.lastActivityAt = f5.githubLastActivityAt;
-    // V0.3.2+: GitHub commit date is GitHub activity, NOT an AI runtime heartbeat
-    f5.aiHeartbeatAt = f5.aiHeartbeatAt || null;
-    f5.lastHeartbeat = f5.aiHeartbeatAt;
+    // V0.3.3 STRICT: GitHub commit date is platform activity, NEVER a continuous AI heartbeat
+    f5.continuousHeartbeatAt = null;
+    f5.aiHeartbeatAt = null;
+    f5.lastHeartbeat = null;
     f5.latestOutcome = `${commitMsg}（${latestCommit.sha.slice(0, 7)}）`;
     f5.dataSource = {
       label: `GitHub Commits API (${GITHUB_REPO})`,
@@ -249,7 +265,33 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
 
   // Separate authorized Dot monitor Issue #8 from relay/delivery issues so 6F Dot never collides with 5F
   const dotIssue = realIssues.find((i) => i.number === DOT_MONITOR_ISSUE_NUMBER) || null;
-  const relayCandidateIssues = realIssues.filter((i) => i.number !== DOT_MONITOR_ISSUE_NUMBER);
+  const dotIssueIsIncompleteStale = Boolean(
+    dotIssue &&
+      staleIssueSet.has(dotIssue.number) &&
+      (dotIssue.comments || 0) > 0 &&
+      (!Array.isArray(commentsByIssue[dotIssue.number]) || commentsByIssue[dotIssue.number].length === 0)
+  );
+
+  // For issues whose comments could not be fetched due to quota/403/429 and have no cached comments yet,
+  // preserve prior baseSnapshot task/floor state instead of overwriting with empty-comment `pending_ack`!
+  const baseTasksByIssueNum = new Map();
+  for (const bt of baseSnapshot.tasks || []) {
+    const m = String(bt?.source || '').match(/#(\d+)/);
+    if (m) baseTasksByIssueNum.set(Number(m[1]), bt);
+  }
+  const preservedStaleIssueNumbers = new Set();
+  const relayCandidateIssues = realIssues.filter((i) => {
+    if (i.number === DOT_MONITOR_ISSUE_NUMBER) return false;
+    const isStaleWithoutCachedComments =
+      staleIssueSet.has(i.number) &&
+      (i.comments || 0) > 0 &&
+      (!Array.isArray(commentsByIssue[i.number]) || commentsByIssue[i.number].length === 0);
+    if (isStaleWithoutCachedComments && baseTasksByIssueNum.has(i.number)) {
+      preservedStaleIssueNumbers.add(i.number);
+      return false;
+    }
+    return true;
+  });
 
   const rawEvaluations = relayCandidateIssues.map((iss) =>
     evaluateRelayIssue(iss, commentsByIssue[iss.number] || [], fetchedMs, options)
@@ -261,19 +303,24 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
   const latestIssueByFloor = new Map();
   let latestReviewHandoff = null;
   const verifiedReplyGithubTimesByFloor = new Map();
-  const verifiedReplyAiTimesByFloor = new Map();
+  const verifiedReplySelfReportTimesByFloor = new Map();
 
   // Hydrate 6F Dot strictly from Issue #8 Comment 8209866393 (tower-monitor/v1) or refresh cached snapshot freshness
   const f6 = snapshot.floors.find((f) => f.floor === 6);
-  if (dotIssue) {
+  if (dotIssue && !dotIssueIsIncompleteStale) {
     const dotReport = evaluateDotMonitorReport(
       dotIssue,
       commentsByIssue[dotIssue.number] || [],
       fetchedMs,
-      { ...options, liveConnected }
+      { ...options, liveConnected: liveConnected && !staleIssueSet.has(dotIssue.number) }
     );
-    applyDotReportToFloor(f6, dotReport, liveConnected, fetchedAtIso);
-    dynamicTasks.push(buildDotTaskFromReport(dotReport, dotIssue, fetchedAtIso));
+    applyDotReportToFloor(f6, dotReport, liveConnected && !staleIssueSet.has(dotIssue.number), fetchedAtIso);
+    const dotTask = buildDotTaskFromReport(dotReport, dotIssue, fetchedAtIso);
+    if (staleIssueSet.has(dotIssue.number)) {
+      dotTask.isStale = true;
+      dotTask.staleReason = '受 GitHub API 額度保護／403/429 退避暫停，暫保留舊留言快取資料';
+    }
+    dynamicTasks.push(dotTask);
   } else if (f6 && f6.dotMonitor && !options.strictDotMissing) {
     // Recompute honest freshness & offline-snapshot tag on preserved base snapshot Dot monitor report
     const prevDot = structuredClone(f6.dotMonitor);
@@ -291,6 +338,9 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       prevDot.isOfflineSnapshot = true;
     }
     applyDotReportToFloor(f6, prevDot, false, fetchedAtIso);
+    if (dotIssueIsIncompleteStale) {
+      preservedStaleIssueNumbers.add(DOT_MONITOR_ISSUE_NUMBER);
+    }
   } else if (f6 && options.strictDotMissing) {
     const missingReport = evaluateDotMonitorReport(null, [], fetchedMs, { ...options, liveConnected });
     applyDotReportToFloor(f6, missingReport, liveConnected, fetchedAtIso);
@@ -298,6 +348,7 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
 
   for (const evalInfo of evaluatedIssues) {
     const iss = relayCandidateIssues.find((i) => i.number === evalInfo.issueNumber);
+    const isTaskStale = staleIssueSet.has(evalInfo.issueNumber);
     dynamicTasks.push({
       id: evalInfo.taskId,
       title: iss?.title || `Issue #${evalInfo.issueNumber}`,
@@ -310,7 +361,7 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       progress: evalInfo.taskState === 'completed' ? 100 : null,
       // V0.3.2+ STRICT: ONLY use SHA explicitly declared by THIS issue/reply (NEVER unrelated latestCommit!)
       sha: evalInfo.commitSha || null,
-      deliverable: evalInfo.issueUrl,
+      deliverable: evalInfo.deliverableUrl || evalInfo.issueUrl,
       blocker: evalInfo.blockerReason,
       acceptance: evalInfo.acceptance,
       supersededBy: evalInfo.supersededBy || null,
@@ -321,29 +372,38 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       deliveryCount: evalInfo.deliveryCount || 0,
       latestDeliveredAt: evalInfo.latestDeliveredAt || null,
       deliveryHistory: Array.isArray(evalInfo.deliveryHistory) ? evalInfo.deliveryHistory : [],
+      isStale: isTaskStale,
+      staleReason: isTaskStale
+        ? '受 GitHub API 額度保護／403/429 退避暫停，未抓取最新留言，暫保留舊快取資料'
+        : null,
       updatedAt: evalInfo.updatedAt,
-      source: `GitHub Issues API (${GITHUB_REPO} #${evalInfo.issueNumber})`,
+      source: evalInfo.agentReport
+        ? `GitHub Issue #${evalInfo.issueNumber}${evalInfo.agentReport.commentId ? ` Comment ${evalInfo.agentReport.commentId}` : ''} (tower-agent-report/v1)`
+        : `GitHub Issues API (${GITHUB_REPO} #${evalInfo.issueNumber})`,
       sourceUpdatedAt: fetchedAtIso
     });
 
-    if (evalInfo.replyGithubActivityAt) {
-      const prev = verifiedReplyGithubTimesByFloor.get(evalInfo.ownerFloor);
-      verifiedReplyGithubTimesByFloor.set(
-        evalInfo.ownerFloor,
-        latestIsoTimestamp(prev, evalInfo.replyGithubActivityAt)
-      );
-    }
-    if (evalInfo.replyAiHeartbeatAt) {
-      const prev = verifiedReplyAiTimesByFloor.get(evalInfo.ownerFloor);
-      verifiedReplyAiTimesByFloor.set(
-        evalInfo.ownerFloor,
-        latestIsoTimestamp(prev, evalInfo.replyAiHeartbeatAt)
-      );
+    // STRICT V0.3.3: Unknown-owner issues (`ownerFloor === null`) NEVER pollute 5F or any floor!
+    if (evalInfo.ownerFloor !== null) {
+      if (evalInfo.replyGithubActivityAt) {
+        const prev = verifiedReplyGithubTimesByFloor.get(evalInfo.ownerFloor);
+        verifiedReplyGithubTimesByFloor.set(
+          evalInfo.ownerFloor,
+          latestIsoTimestamp(prev, evalInfo.replyGithubActivityAt)
+        );
+      }
+      if (evalInfo.replySelfReportedAt) {
+        const prev = verifiedReplySelfReportTimesByFloor.get(evalInfo.ownerFloor);
+        verifiedReplySelfReportTimesByFloor.set(
+          evalInfo.ownerFloor,
+          latestIsoTimestamp(prev, evalInfo.replySelfReportedAt)
+        );
+      }
+      if (!latestIssueByFloor.has(evalInfo.ownerFloor)) {
+        latestIssueByFloor.set(evalInfo.ownerFloor, evalInfo);
+      }
     }
 
-    if (!latestIssueByFloor.has(evalInfo.ownerFloor)) {
-      latestIssueByFloor.set(evalInfo.ownerFloor, evalInfo);
-    }
     if (evalInfo.isRelay && evalInfo.ownerFloor === 3 && !latestReviewHandoff) {
       latestReviewHandoff = evalInfo;
     }
@@ -351,18 +411,22 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
 
   // Hydrate all AI floors (6F–1F, skipping 6F when already hydrated by Dot monitor engine)
   for (const floor of snapshot.floors) {
+    // STRICT V0.3.3: GitHub-hydrated / historical real floors NEVER claim continuous live heartbeats!
+    floor.continuousHeartbeatAt = null;
+    floor.aiHeartbeatAt = null;
+    floor.lastHeartbeat = null;
+
     if (floor.floor === 7) continue;
     if (floor.floor === 6 && floor.dotMonitor) continue;
 
     const latestRelay = latestIssueByFloor.get(floor.floor);
     const verifiedReplyGh = verifiedReplyGithubTimesByFloor.get(floor.floor) || null;
-    const verifiedReplyAi = verifiedReplyAiTimesByFloor.get(floor.floor) || null;
+    const verifiedReplySelf = verifiedReplySelfReportTimesByFloor.get(floor.floor) || null;
 
-    // P2/V0.3.2 Consistency: activity & AI heartbeat ONLY advance on THAT agent's own verified events
+    // Strict timestamp separation: platform evidence (`githubLastActivityAt`) vs self-reported work (`selfReportedWorkAt`)
     floor.githubLastActivityAt = latestIsoTimestamp(floor.githubLastActivityAt, verifiedReplyGh);
-    floor.aiHeartbeatAt = latestIsoTimestamp(floor.aiHeartbeatAt, verifiedReplyAi);
+    floor.selfReportedWorkAt = latestIsoTimestamp(floor.selfReportedWorkAt, verifiedReplySelf);
     floor.lastActivityAt = floor.githubLastActivityAt;
-    floor.lastHeartbeat = floor.aiHeartbeatAt;
 
     if (!latestRelay) {
       // Preserve base 5F commit state when no live issue is assigned to 5F (e.g., unit tests with only 3F issues)
@@ -376,7 +440,7 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       continue;
     }
 
-    // Do not falsely claim 4F/2F/1F integration from non-relay isolated test issues without ai-relay/v1 activity
+    // Do not falsely claim 4F/2F/1F integration from un-ACKed non-relay isolated test issues
     if (
       (floor.floor === 4 || floor.floor === 2 || floor.floor === 1) &&
       !latestRelay.isRelay &&
@@ -391,8 +455,10 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     floor.acceptanceResult = latestRelay.acceptance;
     floor.reviewPending = false;
     floor.dataSource = {
-      label: `GitHub Issues API (${GITHUB_REPO} #${latestRelay.issueNumber})`,
-      type: liveConnected ? 'live_github_api' : 'synced_snapshot',
+      label: latestRelay.agentReport
+        ? `GitHub Issue #${latestRelay.issueNumber}${latestRelay.agentReport.commentId ? ` Comment ${latestRelay.agentReport.commentId}` : ''} (tower-agent-report/v1)`
+        : `GitHub Issues API (${GITHUB_REPO} #${latestRelay.issueNumber})`,
+      type: liveConnected && !staleIssueSet.has(latestRelay.issueNumber) ? 'live_github_api' : 'synced_snapshot',
       updatedAt: fetchedAtIso
     };
 
@@ -404,8 +470,9 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
         floor.latestOutcome = latestRelay.replySummary;
       }
     } else if (latestRelay.taskState === 'awaiting_review') {
-      // V0.3.3 STRICT: Delivered candidate awaiting independent review is NEVER shown as `working` or `completed`!
-      floor.status = 'blocked';
+      // V0.3.3 STRICT: Delivered candidate awaiting independent review/monitoring uses independent `awaiting_review` status
+      // (NEVER `working`, NEVER `blocked` fault, NEVER `completed`/independent `PASS`!)
+      floor.status = 'awaiting_review';
       floor.reviewPending = true;
       floor.blockerReason = latestRelay.blockerReason;
       if (latestRelay.replySummary) {
@@ -413,7 +480,9 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       }
       floor.currentTask = {
         id: latestRelay.taskId,
-        title: `待獨立審查（Issue #${latestRelay.issueNumber} · ${latestRelay.taskId}）`,
+        title: latestRelay.agentReport
+          ? `階段 A 已交付・待 Dot 監控與獨立驗收（Issue #${latestRelay.issueNumber} · ${latestRelay.taskId}）`
+          : `待獨立審查（Issue #${latestRelay.issueNumber} · ${latestRelay.taskId}）`,
         state: 'awaiting_review',
         ack: 'ACKED',
         ackedAt: latestRelay.ackedAt,
@@ -504,7 +573,7 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
         state: 'error',
         ack: latestRelay.ackStatus,
         ackedAt: latestRelay.ackedAt,
-        verifiedActivityAt: latestRelay.replyAiHeartbeatAt || latestRelay.replyGithubActivityAt,
+        verifiedActivityAt: latestRelay.replySelfReportedAt || latestRelay.replyGithubActivityAt,
         progress: null,
         sha: latestRelay.commitSha || null,
         deliveryCount: latestRelay.deliveryCount || 0,
@@ -527,8 +596,8 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
         floor.latestOutcome = latestRelay.replySummary;
       }
     } else {
-      // `pending_ack` / `blocked`: un-ACKed tasks are NEVER shown as `working`!
-      floor.status = 'blocked';
+      // V0.3.3 STRICT: Un-ACKed tasks use independent `pending_ack` status (NEVER `working`, NEVER `blocked` fault!)
+      floor.status = 'pending_ack';
       floor.blockerReason = latestRelay.blockerReason;
       floor.currentTask = {
         id: latestRelay.taskId,
@@ -582,8 +651,20 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     }
   }
 
-  // P2 Deduplication: strict canonical task_id dedupe so NO task is ever double-counted
-  const historicalTasks = baseSnapshot.tasks || [];
+  // P2 Deduplication: strict canonical task_id dedupe so NO task is ever double-counted.
+  // Mark preserved baseSnapshot tasks whose live comments were skipped due to quota/403/429 as individually stale!
+  const historicalTasks = (baseSnapshot.tasks || []).map((t) => {
+    const m = String(t?.source || '').match(/#(\d+)/);
+    const issueNum = m ? Number(m[1]) : null;
+    if (issueNum !== null && preservedStaleIssueNumbers.has(issueNum)) {
+      return {
+        ...t,
+        isStale: true,
+        staleReason: '受 GitHub API 額度保護／403/429 退避暫停，未抓取最新留言，保留既有快取資料'
+      };
+    }
+    return t;
+  });
   snapshot.tasks = deduplicateTasks([...dynamicTasks, ...historicalTasks]);
 
   // Dynamic Performance Recalculation strictly from verified decided tasks (excludes awaiting_review/superseded/expired/incompatible)
@@ -619,14 +700,61 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
   return sanitizePublicSnapshot(snapshot);
 }
 
+export const QUOTA_RESERVE_REMAINING = 2;
+
+/**
+ * Pure monotonic rate-limit merger.
+ * Prevents out-of-order concurrent responses within the same `resetAt` window from raising `remaining`.
+ * Only allows `remaining` to increase when `incoming.resetAt > prev.resetAt` (a genuinely new reset window).
+ */
+export function mergeMonotonicRateLimit(prev, incoming, nowMs = Date.now()) {
+  if (!incoming || typeof incoming !== 'object') return prev || null;
+  if (!prev || typeof prev !== 'object') return incoming;
+
+  const prevReset = typeof prev.resetAt === 'number' && Number.isFinite(prev.resetAt) ? prev.resetAt : null;
+  const incReset = typeof incoming.resetAt === 'number' && Number.isFinite(incoming.resetAt) ? incoming.resetAt : null;
+
+  // Strictly newer reset window -> quota genuinely reset
+  if (prevReset !== null && incReset !== null && incReset > prevReset) {
+    return incoming;
+  }
+  // Strictly older reset window -> ignore stale response
+  if (prevReset !== null && incReset !== null && incReset < prevReset) {
+    return prev;
+  }
+  // Previous window already elapsed in wall clock & incoming carries a future resetAt -> accept incoming
+  if (prevReset !== null && prevReset <= nowMs && incReset !== null && incReset > nowMs) {
+    return incoming;
+  }
+
+  // Same window (or missing resetAt before previous window resets): keep monotonic minimum remaining!
+  const prevRem = typeof prev.remaining === 'number' && Number.isFinite(prev.remaining) ? prev.remaining : null;
+  const incRem = typeof incoming.remaining === 'number' && Number.isFinite(incoming.remaining) ? incoming.remaining : null;
+  const lowestRemaining =
+    prevRem !== null && incRem !== null
+      ? Math.min(prevRem, incRem)
+      : incRem !== null
+        ? incRem
+        : prevRem;
+
+  return {
+    ...incoming,
+    limit: typeof incoming.limit === 'number' && Number.isFinite(incoming.limit) ? incoming.limit : prev.limit ?? null,
+    remaining: lowestRemaining,
+    resetAt: incReset ?? prevReset,
+    updatedAt: latestIsoTimestamp(prev.updatedAt, incoming.updatedAt) || incoming.updatedAt || prev.updatedAt || null
+  };
+}
+
 /**
  * RealTowerProvider (V0.3.3 Hardened Public GitHub Client):
  * - Conditional requests (`If-None-Match` + `If-Modified-Since`) with 304 Not Modified quota conservation.
  * - Single-flight in-flight request deduplication (both per-URL and per-snapshot).
+ * - Per-request monotonic quota budget check (`QUOTA_RESERVE_REMAINING = 2`) BEFORE EVERY send.
+ * - Sequential / bounded-concurrency execution; stops all subsequent requests immediately on 403/429 or budget exhaustion.
+ * - Preserves prior cached data & marks individual un-updated issues as stale (`staleIssueNumbers`) on partial syncs.
  * - Public sanitized response cache (memory + optional localStorage, zero tokens/secrets).
- * - Issue metadata change detection so unchanged issue comments are NOT re-fetched every cycle.
- * - 403/429 backoff honoring `Retry-After` and `X-RateLimit-Reset` + exponential backoff.
- * - Non-bypassable manual refresh guard (manual clicks obey backoff, low-quota guard, and cooldowns).
+ * - Non-bypassable manual refresh guard (manual clicks obey backoff, low-quota guard, per-request budget, and cooldowns).
  */
 export class RealTowerProvider {
   constructor(snapshotUrl = './data/real-snapshot.json', options = {}) {
@@ -637,6 +765,7 @@ export class RealTowerProvider {
     this.storage = options.storage !== undefined ? options.storage : this._resolveStorage();
     this.minManualCooldownMs = options.minManualCooldownMs ?? MANUAL_REFRESH_COOLDOWN_MS;
     this.minLiveGapMs = options.minLiveGapMs ?? MIN_LIVE_FETCH_GAP_MS;
+    this.maxConcurrency = Math.max(1, Math.min(3, Math.floor(options.maxConcurrency ?? 1)));
 
     this.etagCache = new Map(); // url -> { etag, lastModified, data, updatedAtMs }
     this.issueCommentsMeta = new Map(); // issueNumber -> { updatedAt, commentsCount }
@@ -726,6 +855,40 @@ export class RealTowerProvider {
     return this.backoffUntilMs;
   }
 
+  _updateRateLimitMonotonic(incoming, nowMs = Date.now()) {
+    if (!incoming) return this.lastRateLimit;
+    this.lastRateLimit = mergeMonotonicRateLimit(this.lastRateLimit, incoming, nowMs);
+    return this.lastRateLimit;
+  }
+
+  /**
+   * Compute how many additional requests can safely be launched right now
+   * without dropping monotonic `remaining` below `QUOTA_RESERVE_REMAINING` (2) before `resetAt`.
+   */
+  _getAvailableQuotaBudget(nowMs = Date.now(), inFlightCount = 0) {
+    if (this.backoffUntilMs > nowMs) return 0;
+    const rl = this.lastRateLimit;
+    const rem = typeof rl?.remaining === 'number' && Number.isFinite(rl.remaining) ? rl.remaining : null;
+    const resetAt = typeof rl?.resetAt === 'number' && Number.isFinite(rl.resetAt) ? rl.resetAt : null;
+
+    if (rem === null) {
+      // Cold start: probe 1 request first to learn real rate-limit headers before sending more
+      return Math.max(0, 1 - inFlightCount);
+    }
+    if (resetAt !== null && resetAt <= nowMs) {
+      // Window reset elapsed: probe 1 request first to read fresh post-reset headers
+      return Math.max(0, 1 - inFlightCount);
+    }
+    return Math.max(0, rem - QUOTA_RESERVE_REMAINING - inFlightCount);
+  }
+
+  _isQuotaGuardTriggered(nowMs = Date.now()) {
+    const rl = this.lastRateLimit;
+    const rem = typeof rl?.remaining === 'number' && Number.isFinite(rl.remaining) ? rl.remaining : null;
+    const resetAt = typeof rl?.resetAt === 'number' && Number.isFinite(rl.resetAt) ? rl.resetAt : null;
+    return rem !== null && rem <= QUOTA_RESERVE_REMAINING && (!resetAt || resetAt > nowMs);
+  }
+
   async fetchBaseSnapshot() {
     const res = await this.fetchImpl(this.snapshotUrl, { cache: 'no-cache' });
     if (!res.ok) {
@@ -762,7 +925,7 @@ export class RealTowerProvider {
       const limit = rawLimit !== null ? Number(rawLimit) : NaN;
       const remaining = rawRemaining !== null ? Number(rawRemaining) : NaN;
       const resetEpoch = rawReset !== null ? Number(rawReset) : NaN;
-      const rateLimit =
+      const incomingRateLimit =
         Number.isFinite(limit) && limit > 0
           ? {
               limit,
@@ -773,9 +936,9 @@ export class RealTowerProvider {
             }
           : null;
 
-      if (rateLimit) {
-        this.lastRateLimit = rateLimit;
-      }
+      const rateLimit = incomingRateLimit
+        ? this._updateRateLimitMonotonic(incomingRateLimit, nowMs)
+        : this.lastRateLimit;
 
       if (res.status === 304 && cached) {
         cached.updatedAtMs = nowMs;
@@ -787,7 +950,7 @@ export class RealTowerProvider {
         this.backoffUntilMs = computeBackoffUntilMs({
           status: res.status,
           retryAfterHeader: retryAfter,
-          rateLimit: rateLimit || this.lastRateLimit,
+          rateLimit: this.lastRateLimit || incomingRateLimit,
           consecutiveErrors: this.consecutiveBackoffs,
           nowMs
         });
@@ -798,7 +961,7 @@ export class RealTowerProvider {
           rateLimited: true,
           data: cached?.data ?? null,
           status: res.status,
-          rateLimit: rateLimit || this.lastRateLimit,
+          rateLimit: this.lastRateLimit || incomingRateLimit,
           retryAfter
         };
       }
@@ -810,7 +973,7 @@ export class RealTowerProvider {
           rateLimited: false,
           data: cached?.data ?? null,
           status: res.status,
-          rateLimit: rateLimit || this.lastRateLimit,
+          rateLimit: this.lastRateLimit || incomingRateLimit,
           retryAfter: null
         };
       }
@@ -835,7 +998,10 @@ export class RealTowerProvider {
     }
   }
 
-  _buildCachedDegradedBundle(reasonText, { manualBlockedReason = null } = {}) {
+  _buildCachedDegradedBundle(
+    reasonText,
+    { manualBlockedReason = null, staleIssueNumbers = [], partialSync = false } = {}
+  ) {
     const cached = this.lastLiveBundle;
     const backoffIso =
       this.backoffUntilMs && this.backoffUntilMs > 0 ? new Date(this.backoffUntilMs).toISOString() : null;
@@ -844,6 +1010,8 @@ export class RealTowerProvider {
         liveConnected: false,
         liveError: reasonText,
         cacheFallback: true,
+        partialSync: Boolean(partialSync || staleIssueNumbers.length > 0),
+        staleIssueNumbers,
         backoffUntil: backoffIso,
         dedupedRequestsCount: this.dedupedRequestsCount,
         throttleNote: reasonText,
@@ -860,6 +1028,8 @@ export class RealTowerProvider {
       liveConnected: false,
       liveError: reasonText,
       cacheFallback: false,
+      partialSync: Boolean(partialSync || staleIssueNumbers.length > 0),
+      staleIssueNumbers,
       backoffUntil: backoffIso,
       dedupedRequestsCount: this.dedupedRequestsCount,
       throttleNote: reasonText,
@@ -882,9 +1052,9 @@ export class RealTowerProvider {
     }
 
     // 2. Strictly enforce low-quota pause (`remaining <= 2` before reset — manual refresh CANNOT bypass!)
-    const rem = typeof this.lastRateLimit?.remaining === 'number' ? this.lastRateLimit.remaining : null;
-    const resetAt = typeof this.lastRateLimit?.resetAt === 'number' ? this.lastRateLimit.resetAt : null;
-    if (rem !== null && rem <= 2 && (!resetAt || resetAt > nowMs)) {
+    if (this._isQuotaGuardTriggered(nowMs)) {
+      const rem = this.lastRateLimit.remaining;
+      const resetAt = this.lastRateLimit.resetAt;
       const waitMin = resetAt && resetAt > nowMs ? Math.max(1, Math.ceil((resetAt - nowMs) / 60_000)) : 10;
       const msg = `GitHub API 額度保護暫停（剩餘 ${rem}，約 ${waitMin} 分後重置；${manual ? '手動重整不可繞過限制，' : ''}使用快取降級資料）`;
       return this._buildCachedDegradedBundle(msg, { manualBlockedReason: manual ? msg : null });
@@ -907,39 +1077,119 @@ export class RealTowerProvider {
       this.lastManualRefreshMs = nowMs;
     }
 
-    const [commitsRes, issuesRes, tagsRes] = await Promise.all([
-      this.fetchJsonWithEtag(`${GITHUB_API_BASE}/commits?per_page=8`, nowMs),
-      this.fetchJsonWithEtag(`${GITHUB_API_BASE}/issues?state=all&per_page=20`, nowMs),
-      this.fetchJsonWithEtag(`${GITHUB_API_BASE}/tags?per_page=6`, nowMs)
-    ]);
+    // 4. Fetch core endpoints sequentially with per-request budget verification (prevents blowing past remaining <= 2!)
+    const coreSpecs = [
+      { key: 'commits', url: `${GITHUB_API_BASE}/commits?per_page=8` },
+      { key: 'issues', url: `${GITHUB_API_BASE}/issues?state=all&per_page=20` },
+      { key: 'tags', url: `${GITHUB_API_BASE}/tags?per_page=6` }
+    ];
+    const coreRes = {};
+    let notModifiedCount = 0;
+    let coreRateLimitedStatus = null;
+    let coreStoppedByQuota = false;
 
-    const rateLimit = commitsRes.rateLimit || issuesRes.rateLimit || tagsRes.rateLimit || this.lastRateLimit || null;
-    let notModifiedCount =
-      (commitsRes.notModified ? 1 : 0) +
-      (issuesRes.notModified ? 1 : 0) +
-      (tagsRes.notModified ? 1 : 0);
-
-    if (commitsRes.rateLimited || issuesRes.rateLimited || tagsRes.rateLimited) {
-      const statusCode = commitsRes.rateLimited ? commitsRes.status : issuesRes.rateLimited ? issuesRes.status : tagsRes.status;
-      const waitMin = Math.max(1, Math.ceil(Math.max(0, this.backoffUntilMs - nowMs) / 60_000));
-      const msg = `GitHub API 回應 HTTP ${statusCode}（已啟動退避約 ${waitMin} 分，降級顯示快取／已驗證快照）`;
-      return this._buildCachedDegradedBundle(msg, { manualBlockedReason: manual ? msg : null });
+    for (const spec of coreSpecs) {
+      if (this.backoffUntilMs > nowMs) {
+        coreRateLimitedStatus = coreRateLimitedStatus || 429;
+        break;
+      }
+      if (this._getAvailableQuotaBudget(nowMs, 0) < 1) {
+        coreStoppedByQuota = true;
+        break;
+      }
+      const res = await this.fetchJsonWithEtag(spec.url, nowMs);
+      coreRes[spec.key] = res;
+      if (res.notModified) notModifiedCount += 1;
+      if (res.rateLimited) {
+        coreRateLimitedStatus = res.status;
+        break;
+      }
     }
 
-    if (!commitsRes.ok || !issuesRes.ok) {
-      const msg = `GitHub 公開 API 回應 HTTP ${commitsRes.status}/${issuesRes.status}（降級使用快取／已驗證真實快照）`;
+    // Preserve prior cached arrays for any skipped/failed core endpoint
+    const prevBundle = this.lastLiveBundle || {};
+    const commits = coreRes.commits?.ok && Array.isArray(coreRes.commits.data)
+      ? coreRes.commits.data
+      : Array.isArray(prevBundle.commits)
+        ? prevBundle.commits
+        : [];
+    const issues = coreRes.issues?.ok && Array.isArray(coreRes.issues.data)
+      ? coreRes.issues.data
+      : Array.isArray(prevBundle.issues)
+        ? prevBundle.issues
+        : [];
+    const tags = coreRes.tags?.ok && Array.isArray(coreRes.tags.data)
+      ? coreRes.tags.data
+      : Array.isArray(prevBundle.tags)
+        ? prevBundle.tags
+        : [];
+    const commentsByIssue = { ...(prevBundle.commentsByIssue || {}) };
+
+    if (coreRateLimitedStatus !== null) {
+      // Save whatever succeeded before the 403/429 without discarding cached data
+      this.lastLiveBundle = {
+        rateLimit: this.lastRateLimit || prevBundle.rateLimit || null,
+        notModifiedCount,
+        commits,
+        issues,
+        commentsByIssue,
+        tags
+      };
+      this._persistPublicCache();
+      const waitMin = Math.max(1, Math.ceil(Math.max(0, this.backoffUntilMs - nowMs) / 60_000));
+      const msg = `GitHub API 回應 HTTP ${coreRateLimitedStatus}（已啟動退避約 ${waitMin} 分，立即停止後續請求並降級顯示快取）`;
+      return this._buildCachedDegradedBundle(msg, {
+        manualBlockedReason: manual ? msg : null,
+        partialSync: true
+      });
+    }
+
+    if (coreStoppedByQuota) {
+      this.lastLiveBundle = {
+        rateLimit: this.lastRateLimit || prevBundle.rateLimit || null,
+        notModifiedCount,
+        commits,
+        issues,
+        commentsByIssue,
+        tags
+      };
+      this._persistPublicCache();
+      const rem = this.lastRateLimit?.remaining ?? QUOTA_RESERVE_REMAINING;
+      const staleIssueNumbers = issues
+        .filter((i) => !i.pull_request && (i.comments || 0) > 0)
+        .map((i) => i.number);
+      const msg = `GitHub API 額度保護已於剩餘 ${rem} 時停止後續核心／留言請求（保留額度 ≥ ${QUOTA_RESERVE_REMAINING} 與舊快取資料）`;
+      return {
+        liveConnected: false,
+        liveError: msg,
+        cacheFallback: true,
+        partialSync: true,
+        staleIssueNumbers,
+        backoffUntil: null,
+        dedupedRequestsCount: this.dedupedRequestsCount,
+        throttleNote: msg,
+        manualRefreshBlockedReason: null,
+        rateLimit: this.lastRateLimit || prevBundle.rateLimit || null,
+        notModifiedCount,
+        commits,
+        issues,
+        commentsByIssue,
+        tags
+      };
+    }
+
+    if (!coreRes.commits?.ok || !coreRes.issues?.ok) {
+      const msg = `GitHub 公開 API 回應 HTTP ${coreRes.commits?.status ?? 'skip'}/${coreRes.issues?.status ?? 'skip'}（降級使用快取／已驗證真實快照）`;
       return this._buildCachedDegradedBundle(msg);
     }
 
-    // Live fetch succeeded -> reset consecutive backoff counters
+    // Core live fetch succeeded -> reset consecutive backoff counters
     this.consecutiveBackoffs = 0;
     this.backoffUntilMs = 0;
     this.lastLiveFetchMs = nowMs;
 
-    const issues = Array.isArray(issuesRes.data) ? issuesRes.data : [];
-    const commentsByIssue = { ...(this.lastLiveBundle?.commentsByIssue || {}) };
-
-    // Fetch comments ONLY for issues with comments > 0 whose updated_at or comment count changed (or never cached)
+    // 5. Fetch comments ONLY for issues with comments > 0 whose updated_at or comment count changed (or never cached),
+    //    checking monotonic quota budget & 403/429 abort BEFORE EVERY SINGLE SEND with bounded concurrency / sequential workers!
     const issuesWithComments = issues.filter((i) => !i.pull_request && (i.comments || 0) > 0).slice(0, 12);
     const toFetchComments = issuesWithComments.filter((i) => {
       const prevMeta = this.issueCommentsMeta.get(i.number);
@@ -948,62 +1198,137 @@ export class RealTowerProvider {
       return prevMeta.commentsCount !== i.comments || prevMeta.updatedAt !== i.updated_at;
     });
 
+    const staleIssueNumbers = [];
+    let commentsAbortedStatus = null;
+    let commentsStoppedByQuota = false;
+
     if (toFetchComments.length > 0) {
-      const commentResults = await Promise.all(
-        toFetchComments.map((i) =>
-          this.fetchJsonWithEtag(`${GITHUB_API_BASE}/issues/${i.number}/comments?per_page=20`, nowMs).then((r) => ({
-            issue: i,
-            res: r
-          }))
-        )
-      );
-      for (const item of commentResults) {
-        if (item.res.rateLimited) {
-          const waitMin = Math.max(1, Math.ceil(Math.max(0, this.backoffUntilMs - nowMs) / 60_000));
-          const msg = `取得留言時遇到 HTTP ${item.res.status}（已啟動退避約 ${waitMin} 分，保留已快取資料）`;
-          return this._buildCachedDegradedBundle(msg);
+      let nextIndex = 0;
+      let activeInFlight = 0;
+      const handledIssueNumbers = new Set();
+
+      const worker = async () => {
+        while (true) {
+          if (commentsAbortedStatus !== null || this.backoffUntilMs > nowMs) {
+            break;
+          }
+          if (this._getAvailableQuotaBudget(nowMs, activeInFlight) < 1) {
+            commentsStoppedByQuota = true;
+            break;
+          }
+          const idx = nextIndex;
+          if (idx >= toFetchComments.length) break;
+          nextIndex += 1;
+
+          const issue = toFetchComments[idx];
+          activeInFlight += 1;
+          let res;
+          try {
+            res = await this.fetchJsonWithEtag(
+              `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=20`,
+              nowMs
+            );
+          } finally {
+            activeInFlight -= 1;
+          }
+
+          if (res.rateLimited) {
+            commentsAbortedStatus = res.status;
+            // Preserve old cached comments & mark this issue stale
+            staleIssueNumbers.push(issue.number);
+            handledIssueNumbers.add(issue.number);
+            break;
+          }
+          if (res.ok && Array.isArray(res.data)) {
+            commentsByIssue[issue.number] = res.data;
+            this.issueCommentsMeta.set(issue.number, {
+              commentsCount: issue.comments,
+              updatedAt: issue.updated_at
+            });
+            if (res.notModified) notModifiedCount += 1;
+            handledIssueNumbers.add(issue.number);
+          } else {
+            // Non-ok (e.g. 5xx): keep prior cached comments & mark individually stale
+            staleIssueNumbers.push(issue.number);
+            handledIssueNumbers.add(issue.number);
+          }
         }
-        if (item.res.ok && Array.isArray(item.res.data)) {
-          commentsByIssue[item.issue.number] = item.res.data;
-          this.issueCommentsMeta.set(item.issue.number, {
-            commentsCount: item.issue.comments,
-            updatedAt: item.issue.updated_at
-          });
-          if (item.res.notModified) notModifiedCount += 1;
+      };
+
+      const initialBudget = this._getAvailableQuotaBudget(nowMs, 0);
+      if (initialBudget < 1) {
+        commentsStoppedByQuota = true;
+      } else {
+        const workerCount = Math.min(this.maxConcurrency, toFetchComments.length, initialBudget);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      }
+
+      // Any issue in `toFetchComments` that was never started stays on its prior cached comments & is marked stale
+      for (const iss of toFetchComments) {
+        if (!handledIssueNumbers.has(iss.number) && !staleIssueNumbers.includes(iss.number)) {
+          staleIssueNumbers.push(iss.number);
         }
       }
     }
 
-    const liveResult = {
-      liveConnected: true,
-      liveError: null,
-      cacheFallback: false,
-      backoffUntil: null,
-      dedupedRequestsCount: this.dedupedRequestsCount,
-      throttleNote:
-        toFetchComments.length < issuesWithComments.length
-          ? `未異動 Issue 留言已走本地快取（省下 ${issuesWithComments.length - toFetchComments.length} 次請求）`
-          : null,
-      manualRefreshBlockedReason: null,
-      rateLimit: this.lastRateLimit || rateLimit,
+    const partialSync = staleIssueNumbers.length > 0 || commentsAbortedStatus !== null || commentsStoppedByQuota;
+    const savedBundle = {
+      rateLimit: this.lastRateLimit || prevBundle.rateLimit || null,
       notModifiedCount,
-      commits: Array.isArray(commitsRes.data) ? commitsRes.data : [],
+      commits,
       issues,
       commentsByIssue,
-      tags: tagsRes.ok && Array.isArray(tagsRes.data) ? tagsRes.data : []
+      tags
     };
-
-    this.lastLiveBundle = {
-      rateLimit: liveResult.rateLimit,
-      notModifiedCount,
-      commits: liveResult.commits,
-      issues: liveResult.issues,
-      commentsByIssue: liveResult.commentsByIssue,
-      tags: liveResult.tags
-    };
+    this.lastLiveBundle = savedBundle;
     this._persistPublicCache();
 
-    return liveResult;
+    if (commentsAbortedStatus !== null) {
+      const waitMin = Math.max(1, Math.ceil(Math.max(0, this.backoffUntilMs - nowMs) / 60_000));
+      const msg = `取得留言時遇到 HTTP ${commentsAbortedStatus}（已啟動退避約 ${waitMin} 分，停止後續請求並保留 ${staleIssueNumbers.length} 筆舊快取）`;
+      return {
+        liveConnected: false,
+        liveError: msg,
+        cacheFallback: true,
+        partialSync: true,
+        staleIssueNumbers,
+        backoffUntil: this.backoffUntilMs > 0 ? new Date(this.backoffUntilMs).toISOString() : null,
+        dedupedRequestsCount: this.dedupedRequestsCount,
+        throttleNote: msg,
+        manualRefreshBlockedReason: null,
+        rateLimit: savedBundle.rateLimit,
+        notModifiedCount,
+        commits,
+        issues,
+        commentsByIssue,
+        tags
+      };
+    }
+
+    const savedByMetaCache = issuesWithComments.length - toFetchComments.length;
+    const throttleNote = commentsStoppedByQuota
+      ? `GitHub API 額度降至保護線（剩餘 ${this.lastRateLimit?.remaining ?? QUOTA_RESERVE_REMAINING}），已停止後續留言請求並保留 ${staleIssueNumbers.length} 筆 Issue 舊快取資料`
+      : savedByMetaCache > 0
+        ? `未異動 Issue 留言已走本地快取（省下 ${savedByMetaCache} 次請求）`
+        : null;
+
+    return {
+      liveConnected: !commentsStoppedByQuota,
+      liveError: commentsStoppedByQuota ? throttleNote : null,
+      cacheFallback: commentsStoppedByQuota,
+      partialSync,
+      staleIssueNumbers,
+      backoffUntil: null,
+      dedupedRequestsCount: this.dedupedRequestsCount,
+      throttleNote,
+      manualRefreshBlockedReason: null,
+      rateLimit: savedBundle.rateLimit,
+      notModifiedCount,
+      commits,
+      issues,
+      commentsByIssue,
+      tags
+    };
   }
 
   async fetchSnapshot(nowMs = Date.now(), options = {}) {
@@ -1019,6 +1344,8 @@ export class RealTowerProvider {
         liveConnected: false,
         liveError: '離線或未執行即時連線',
         cacheFallback: false,
+        partialSync: false,
+        staleIssueNumbers: [],
         backoffUntil: this.backoffUntilMs > nowMs ? new Date(this.backoffUntilMs).toISOString() : null,
         dedupedRequestsCount: this.dedupedRequestsCount,
         throttleNote: null,

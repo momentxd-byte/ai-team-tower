@@ -257,6 +257,12 @@
   color: #eff6ff;
 }
 
+.floor-alert-tag[data-status="awaiting_review"],
+.floor-alert-tag[data-status="pending_ack"] {
+  background: rgba(79, 70, 229, 0.88);
+  color: #eef2ff;
+}
+
 .floor-alert-tag[data-status="blocked"] {
   background: rgba(217, 119, 6, 0.94);
   color: #fffbeb;

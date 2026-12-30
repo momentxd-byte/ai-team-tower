@@ -66,21 +66,30 @@ test('P1 & P3: Real snapshot hydrates live GitHub commits/issues without mixing 
   assert.equal(f5.quota.status, 'unknown');
 
   const f3 = merged.floors.find((f) => f.floor === 3);
-  assert.equal(f3.status, 'blocked');
+  assert.equal(f3.status, 'pending_ack');
   assert.equal(f3.ackStatus, 'PENDING_ACK');
   assert.ok(f3.blockerReason.includes('ChatGPT 留言 ACK') && f3.blockerReason.includes('絕不假設已接收'));
 
   // Unconnected floors remain strictly no_data with unknown quota (zero mock mixing)
-  for (const floorNum of [4, 2, 1]) {
+  for (const floorNum of [2, 1]) {
     const fl = merged.floors.find((f) => f.floor === floorNum);
     assert.equal(fl.status, 'no_data');
     assert.equal(fl.workMinutesToday, null);
     assert.equal(fl.quota.remainingLabel, '未知');
   }
 
+  // V0.3.3: 4F Muse reflects Issue #10 Stage A delivery without fabricating live heartbeat, workMinutes, or quota
+  const f4 = merged.floors.find((f) => f.floor === 4);
+  assert.equal(f4.status, 'awaiting_review');
+  assert.equal(f4.aiHeartbeatAt, null);
+  assert.equal(f4.continuousHeartbeatAt, null);
+  assert.equal(f4.workMinutesToday, null);
+  assert.equal(f4.quota.remainingLabel, '未知');
+
   // V0.3.3: 6F Dot ingests single read-only report without fabricating live heartbeat, workMinutes, or quota
   const f6 = merged.floors.find((f) => f.floor === 6);
   assert.equal(f6.aiHeartbeatAt, null);
+  assert.equal(f6.continuousHeartbeatAt, null);
   assert.equal(f6.workMinutesToday, null);
   assert.equal(f6.quota.remainingLabel, '未知');
 });

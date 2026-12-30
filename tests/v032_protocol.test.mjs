@@ -71,7 +71,9 @@ test('V0.3.2 Item 1: Canonical ai-relay/v1 Mode B reply builder & strict missing
   assert.equal(okEval.taskState, 'completed');
   assert.equal(okEval.verifiedVerdict, 'PASS');
   assert.equal(okEval.receptionMode, 'manual_github');
-  assert.equal(okEval.replyAiHeartbeatAt, '2026-12-30T02:05:00Z');
+  assert.equal(okEval.replySelfReportedAt, '2026-12-30T02:05:00Z');
+  assert.equal(okEval.replyContinuousHeartbeatAt, null);
+  assert.equal(okEval.replyAiHeartbeatAt, null);
   assert.equal(okEval.replyGithubActivityAt, '2026-12-30T02:05:05Z');
 
   // Missing protocol, missing mode, missing result.executed_at, missing result.execution_mode must all fail canonical validation!
@@ -600,6 +602,7 @@ test('V0.3.2 Review Fix 2: Untrusted ACK self-reported timestamp (after comment 
   const rFuture = evaluateRelayIssue(DISPATCH_ISSUE, [futureAck], Date.parse('2026-12-30T02:10:00Z'));
   assert.equal(rFuture.ackStatus, 'ACKED');
   assert.equal(rFuture.ackedAt, '2026-12-30T02:05:00Z');
+  assert.equal(rFuture.replySelfReportedAt, null);
   assert.equal(rFuture.replyAiHeartbeatAt, null);
 
   // 2B. ACK self-reported time BEFORE dispatch created_at -> must fall back to comment.created_at
@@ -620,9 +623,10 @@ test('V0.3.2 Review Fix 2: Untrusted ACK self-reported timestamp (after comment 
   };
   const rPre = evaluateRelayIssue(DISPATCH_ISSUE, [preDispatchAck], Date.parse('2026-12-30T02:10:00Z'));
   assert.equal(rPre.ackedAt, '2026-12-30T02:06:00Z');
+  assert.equal(rPre.replySelfReportedAt, null);
   assert.equal(rPre.replyAiHeartbeatAt, null);
 
-  // 2C. Valid ACK self-reported time within [dispatch, comment] -> accepted
+  // 2C. Valid ACK self-reported time within [dispatch, comment] -> accepted as self-reported timestamp (NEVER continuous heartbeat!)
   const validAck = {
     created_at: '2026-12-30T02:06:00Z',
     user: { login: 'momentxd-byte' },
@@ -640,7 +644,9 @@ test('V0.3.2 Review Fix 2: Untrusted ACK self-reported timestamp (after comment 
   };
   const rValid = evaluateRelayIssue(DISPATCH_ISSUE, [validAck], Date.parse('2026-12-30T02:10:00Z'));
   assert.equal(rValid.ackedAt, '2026-12-30T02:05:55Z');
-  assert.equal(rValid.replyAiHeartbeatAt, '2026-12-30T02:05:55Z');
+  assert.equal(rValid.replySelfReportedAt, '2026-12-30T02:05:55Z');
+  assert.equal(rValid.replyContinuousHeartbeatAt, null);
+  assert.equal(rValid.replyAiHeartbeatAt, null);
 });
 
 test('V0.3.2 Review Fix 3: Unrelated post-ACK repo commits never count as task progress; explicitly linked commits do', () => {

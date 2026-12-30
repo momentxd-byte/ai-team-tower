@@ -221,8 +221,8 @@ function renderCharacter(avatarKey, status) {
     `;
   }
 
-  if (status === 'idle') {
-    // Standing & walking calmly in lounge holding coffee cup
+  if (status === 'idle' || status === 'awaiting_review' || status === 'pending_ack') {
+    // Calm standing pose (never displays fault/blocked warning beacon for awaiting_review or pending_ack)
     return `
       <g transform="translate(190, 86) scale(1.14)">
         <g class="char-idle">
@@ -443,6 +443,9 @@ export function renderTowerView({
     statusFilter === 'all'
       ? snapshot.floors
       : snapshot.floors.filter((f) => {
+          if (statusFilter === 'waiting') {
+            return f.status === 'awaiting_review' || f.status === 'pending_ack';
+          }
           if (statusFilter === 'alert') {
             const stall = evaluateStallStatus(f, nowMs);
             return f.status === 'blocked' || f.status === 'error' || stall.isStalled;
@@ -451,10 +454,12 @@ export function renderTowerView({
         });
 
   const isMock = Boolean(snapshot.isMock);
+  const waitingTotal = (counts.awaiting_review || 0) + (counts.pending_ack || 0);
   const filters = [
     { key: 'all', label: `全部 (${snapshot.floors.length})` },
     { key: 'working', label: `執行中 (${counts.working})` },
     { key: 'idle', label: `待命 (${counts.idle})` },
+    ...(waitingTotal > 0 ? [{ key: 'waiting', label: `待審／待收 (${waitingTotal})` }] : []),
     { key: 'alert', label: `警示 (${counts.blocked + counts.error + counts.stalled})` },
     { key: 'no_data', label: `未知 (${counts.no_data})` }
   ];
@@ -473,11 +478,15 @@ export function renderTowerView({
             const sha = floor.currentTask?.sha || floor.commitSha || null;
             const dotMon = floor.floor === 6 && floor.dotMonitor ? floor.dotMonitor : null;
             const isAwaitingReview =
-              floor.status === 'blocked' &&
-              (floor.currentTask?.state === 'awaiting_review' || floor.reviewPending === true);
+              floor.status === 'awaiting_review' ||
+              (floor.status === 'blocked' &&
+                (floor.currentTask?.state === 'awaiting_review' || floor.reviewPending === true));
+            const isPendingAck =
+              floor.status === 'pending_ack' ||
+              (floor.status === 'blocked' && floor.ackStatus === 'PENDING_ACK');
             const lastActivity = dotMon
               ? dotMon.observedAt || dotMon.githubWrittenAt || null
-              : floor.lastActivityAt || floor.lastHeartbeat || null;
+              : floor.githubLastActivityAt || floor.selfReportedWorkAt || floor.lastActivityAt || null;
             const floorAlertLabel = dotMon
               ? dotMon.state === 'valid'
                 ? '單次查核'
@@ -486,7 +495,7 @@ export function renderTowerView({
                   : dotMon.state === 'invalid'
                     ? '報告無效'
                     : '缺資料'
-              : floor.status === 'blocked' && floor.ackStatus === 'PENDING_ACK'
+              : isPendingAck
                 ? '等待接收'
                 : isAwaitingReview
                   ? '待審查'

@@ -86,7 +86,11 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                   const badge = TASK_STATE_BADGE[t.state] || TASK_STATE_BADGE.pending_ack;
                   const ack = ACK_META[t.ack] || ACK_META.NONE;
                   const rec = RECEPTION_MODE_META[t.receptionMode] || null;
-                  const ownerFloor = floorByNum.get(t.ownerFloor);
+                  const hasOwnerFloor = typeof t.ownerFloor === 'number' && Number.isInteger(t.ownerFloor);
+                  const ownerFloor = hasOwnerFloor ? floorByNum.get(t.ownerFloor) : null;
+                  const ownerLabel = hasOwnerFloor
+                    ? `${t.ownerFloor}F ${t.ownerName || ''}`.trim()
+                    : `未知歸屬（${t.ownerName || 'unknown'}）`;
                   const stall = ownerFloor ? evaluateStallStatus(ownerFloor, nowMs) : { isStalled: false };
                   const isMatchingActive = ownerFloor?.currentTask?.id === t.id && t.state === 'in_progress';
                   const hasProgress = typeof t.progress === 'number';
@@ -96,12 +100,13 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                     <button
                       type="button"
                       class="task-item"
-                      data-floor="${t.ownerFloor}"
+                      data-floor="${hasOwnerFloor ? t.ownerFloor : ''}"
                       id="task-card-${escapeHtml(t.id)}"
                     >
                       <div class="task-top">
-                        <span class="task-id tabular">${escapeHtml(t.id)} · ${t.ownerFloor}F ${escapeHtml(t.ownerName)}</span>
+                        <span class="task-id tabular">${escapeHtml(t.id)} · ${escapeHtml(ownerLabel)}</span>
                         <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+                          ${t.isStale ? `<span class="status-pill" data-tone="warn">快取舊資料</span>` : ''}
                           <span class="status-pill" data-tone="${ack.tone}">${ack.label}</span>
                           ${isMatchingActive && stall.isStalled ? `<span class="stall-chip">疑似停滯</span>` : ''}
                           <span class="status-pill" data-tone="${badge.tone}">
@@ -111,6 +116,11 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                       </div>
                       <p class="task-title">${escapeHtml(t.title)}</p>
                       ${
+                        t.isStale && t.staleReason
+                          ? `<div class="source-meta">同步註記：${escapeHtml(t.staleReason)}</div>`
+                          : ''
+                      }
+                      ${
                         rec && t.receptionMode !== 'not_applicable'
                           ? `<div class="source-meta">接收／核驗：<strong>${escapeHtml(rec.label)}</strong></div>`
                           : ''
@@ -119,7 +129,7 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                         deliveryHist.length > 0
                           ? `<div class="source-meta tabular">
                               交付歷程（共 ${deliveryHist.length} 輪，最新 ${formatTimestampTpe(t.latestDeliveredAt || t.updatedAt)}）：${deliveryHist
-                                .map((d) => `R${d.round} ${escapeHtml(formatShortSha(d.sha))}`)
+                                .map((d) => `R${d.round} ${escapeHtml(d.sha ? formatShortSha(d.sha) : '回報')}`)
                                 .join(' → ')}
                             </div>`
                           : ''
@@ -319,7 +329,32 @@ export function renderMonitorView({
           : ''
       }
 
-      <!-- Alert List -->
+      <!-- Waiting Review / Pending ACK Non-Fault Status Section -->
+      ${
+        Array.isArray(summary.waitingNotices) && summary.waitingNotices.length > 0
+          ? `<div class="section-head">
+              <h3 class="section-title" style="font-size:14.5px;">待審查與等待接收（非阻塞、非故障）</h3>
+              <span class="section-meta">${summary.waitingNotices.length} 項待機中</span>
+            </div>
+            <div class="task-list" id="waiting-notices-list">
+              ${summary.waitingNotices
+                .map(
+                  (w) => `
+                <button type="button" class="task-item" data-floor="${w.floorNumber}">
+                  <div class="task-top">
+                    <span class="task-id tabular">${escapeHtml(w.title)}</span>
+                    <span class="status-pill" data-tone="idle">${w.severity === 'awaiting_review' ? '待獨立審查' : '等待接收'}</span>
+                  </div>
+                  <div class="source-meta">${escapeHtml(w.detail)}</div>
+                </button>
+              `
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+
+      <!-- Alert List (Genuine Faults, Real Blockers & Stalls ONLY) -->
       <div class="section-head">
         <h3 class="section-title" style="font-size:14.5px;">異常、阻塞與停滯提醒</h3>
         <span class="section-meta">點擊查看樓層</span>
@@ -425,7 +460,7 @@ export function renderMonitorView({
 }
 
 /**
- * Tab 4: 績效 (Performance View — Explicit sample size `n` + statistical scope + separated activity/heartbeat)
+ * Tab 4: 績效 (Performance View — Explicit sample size `n` + statistical scope + 3-way separated timestamps)
  */
 export function renderPerformanceView({ snapshot, summary, nowMs }) {
   const isMock = Boolean(snapshot.isMock);
@@ -449,12 +484,12 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
         <div class="kpi-tile">
           <p class="kpi-label">去重完成任務</p>
           <p class="kpi-value">${totalDone} 項</p>
-          <p class="kpi-sub">正常待命 ${summary.counts.idle} · 疑似停滯 ${summary.counts.stalled}</p>
+          <p class="kpi-sub">待命 ${summary.counts.idle} · 待審／待收 ${(summary.counts.awaiting_review || 0) + (summary.counts.pending_ack || 0)} · 停滯 ${summary.counts.stalled}</p>
         </div>
       </div>
 
       <div class="honesty-note">
-        <strong>P2 統計正確性原則：</strong>所有通過率皆明確標示<strong>樣本數（n）與統計範圍</strong>；同任務 ID 嚴格去重不重複計數；「正常待命」不等於偷懶；「待審查」不計為執行中或通過；未回報工時與進度一律顯示「未知／—」。
+        <strong>P2 統計正確性原則：</strong>所有通過率皆明確標示<strong>樣本數（n）與統計範圍</strong>；同任務 ID 嚴格去重不重複計數；「待審查」與「等待接收」獨立統計且不報阻塞或故障；GitHub 活動與歷史自報絕不當作持續心跳或即時在線。
       </div>
 
       <div class="card">
@@ -471,9 +506,13 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
             const rateLabel = hasRate ? `通過率 ${f.passRatePercent}%（n=${n}）` : `未知（n=${n}）`;
             const scopeLabel = f.passScopeLabel || (n > 0 ? '已結案任務紀錄' : '尚無已結案紀錄');
             const isAwaitingReview =
-              f.status === 'blocked' &&
-              (f.currentTask?.state === 'awaiting_review' || f.reviewPending === true);
+              f.status === 'awaiting_review' ||
+              (f.status === 'blocked' && (f.currentTask?.state === 'awaiting_review' || f.reviewPending === true));
+            const isPendingAck =
+              f.status === 'pending_ack' ||
+              (f.status === 'blocked' && f.ackStatus === 'PENDING_ACK');
             const dotMon = !isMock && f.floor === 6 && f.dotMonitor ? f.dotMonitor : null;
+            const continuousHeartbeat = f.continuousHeartbeatAt || (isMock ? f.aiHeartbeatAt : null) || null;
 
             return `
               <div class="perf-row">
@@ -484,12 +523,14 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
                       dotMon
                         ? `<span class="status-pill" data-tone="${dotMon.state === 'valid' ? 'idle' : 'warn'}">${dotMon.state === 'valid' ? '單次查核' : dotMon.state === 'stale' ? '查核已過期' : '缺／無效'}</span>`
                         : isAwaitingReview
-                          ? `<span class="status-pill" data-tone="warn">待審查</span>`
-                          : f.status === 'idle'
-                            ? `<span class="status-pill" data-tone="idle">正常待命</span>`
-                            : stall.isStalled
-                              ? `<span class="stall-chip">疑似停滯</span>`
-                              : `<span class="status-pill" data-tone="${meta.tone}">${meta.shortLabel}</span>`
+                          ? `<span class="status-pill" data-tone="idle">待審查</span>`
+                          : isPendingAck
+                            ? `<span class="status-pill" data-tone="idle">待接收</span>`
+                            : f.status === 'idle'
+                              ? `<span class="status-pill" data-tone="idle">正常待命</span>`
+                              : stall.isStalled
+                                ? `<span class="stall-chip">疑似停滯</span>`
+                                : `<span class="status-pill" data-tone="${meta.tone}">${meta.shortLabel}</span>`
                     }
                     <span class="section-meta tabular">${rateLabel}</span>
                   </div>
@@ -504,7 +545,8 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
                 <div class="source-meta">統計範圍：${escapeHtml(scopeLabel)}</div>
                 <div class="perf-stats tabular">
                   <span>GitHub 活動：${f.githubLastActivityAt ? formatRelativeTime(f.githubLastActivityAt, nowMs) : '未知'}</span>
-                  <span>AI 心跳：${f.aiHeartbeatAt ? formatRelativeTime(f.aiHeartbeatAt, nowMs) : '未回報'}</span>
+                  <span>自報工作：${f.selfReportedWorkAt ? formatRelativeTime(f.selfReportedWorkAt, nowMs) : '未自報'}</span>
+                  <span>持續心跳：${continuousHeartbeat ? formatRelativeTime(continuousHeartbeat, nowMs) : '未接入'}</span>
                 </div>
                 <div class="source-meta">
                   來源：${escapeHtml(f.dataSource?.label || '未串接')} · 工時：${formatDurationMinutes(f.workMinutesToday)}

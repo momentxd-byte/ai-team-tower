@@ -49,6 +49,8 @@ export const ALLOWED_FLOOR_KEYS = Object.freeze([
   'currentTask',
   'workMinutesToday',
   'githubLastActivityAt',
+  'selfReportedWorkAt',
+  'continuousHeartbeatAt',
   'aiHeartbeatAt',
   'lastHeartbeat',
   'lastActivityAt',
@@ -85,6 +87,8 @@ export const ALLOWED_TASK_KEYS = Object.freeze([
   'deliveryCount',
   'latestDeliveredAt',
   'deliveryHistory',
+  'isStale',
+  'staleReason',
   'updatedAt',
   'source',
   'sourceUpdatedAt'
@@ -243,6 +247,12 @@ const CONNECTION_SCHEMA = {
     syncedAt: { kind: 'iso', fallback: null },
     notModifiedCount: { kind: 'number', min: 0, max: 100000, fallback: 0 },
     cacheFallback: { kind: 'boolean', fallback: false },
+    partialSync: { kind: 'boolean', fallback: false },
+    staleIssueNumbers: {
+      kind: 'array',
+      maxItems: 50,
+      itemSchema: { kind: 'number', min: 1, max: 1000000, fallback: null }
+    },
     backoffUntil: { kind: 'iso', fallback: null },
     dedupedRequestsCount: { kind: 'number', min: 0, max: 100000, fallback: 0 },
     throttleNote: { kind: 'string', maxLen: 220, fallback: null },
@@ -466,7 +476,11 @@ const FLOOR_SCHEMA = {
     name: { kind: 'string', maxLen: 48, fallback: '未知' },
     roomTitle: { kind: 'string', maxLen: 64, fallback: '辦公室' },
     role: { kind: 'string', maxLen: 80, fallback: '' },
-    status: { kind: 'enum', values: ['working', 'idle', 'blocked', 'error', 'no_data'], fallback: 'no_data' },
+    status: {
+      kind: 'enum',
+      values: ['working', 'idle', 'awaiting_review', 'pending_ack', 'blocked', 'error', 'no_data'],
+      fallback: 'no_data'
+    },
     avatarTheme: { kind: 'string', maxLen: 32, fallback: 'grok' },
     roomTheme: { kind: 'string', maxLen: 32, fallback: 'bunker' },
     dataMode: { kind: 'enum', values: ['real', 'mock'], fallback: 'real' },
@@ -478,6 +492,8 @@ const FLOOR_SCHEMA = {
     currentTask: CURRENT_TASK_SCHEMA,
     workMinutesToday: { kind: 'number', min: 0, max: 1440, fallback: null },
     githubLastActivityAt: { kind: 'iso', fallback: null },
+    selfReportedWorkAt: { kind: 'iso', fallback: null },
+    continuousHeartbeatAt: { kind: 'iso', fallback: null },
     aiHeartbeatAt: { kind: 'iso', fallback: null },
     lastHeartbeat: { kind: 'iso', fallback: null },
     lastActivityAt: { kind: 'iso', fallback: null },
@@ -500,8 +516,8 @@ const TASK_SCHEMA = {
   fields: {
     id: { kind: 'string', maxLen: 64, fallback: null },
     title: { kind: 'string', maxLen: 180, fallback: '' },
-    ownerFloor: { kind: 'number', min: 1, max: 7, fallback: 5 },
-    ownerName: { kind: 'string', maxLen: 48, fallback: '' },
+    ownerFloor: { kind: 'number', min: 1, max: 7, fallback: null },
+    ownerName: { kind: 'string', maxLen: 48, fallback: '未知' },
     state: {
       kind: 'enum',
       values: TASK_STATES,
@@ -522,6 +538,8 @@ const TASK_SCHEMA = {
     deliveryCount: { kind: 'number', min: 0, max: 100, fallback: 0 },
     latestDeliveredAt: { kind: 'iso', fallback: null },
     deliveryHistory: { kind: 'array', maxItems: 20, itemSchema: DELIVERY_HISTORY_ITEM_SCHEMA },
+    isStale: { kind: 'boolean', fallback: false },
+    staleReason: { kind: 'string', maxLen: 240, fallback: null },
     updatedAt: { kind: 'iso', fallback: null },
     source: { kind: 'string', maxLen: 160, fallback: null },
     sourceUpdatedAt: { kind: 'iso', fallback: null }

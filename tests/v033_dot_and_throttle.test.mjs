@@ -8,7 +8,11 @@ import {
   evaluateDotMonitorReport,
   parseTowerMonitorV1Block
 } from '../src/data/dotMonitor.js';
-import { evaluateRelayIssue } from '../src/data/relayLifecycle.js';
+import {
+  evaluateRelayIssue,
+  extractNonRelayTargetReceiver,
+  parseTowerAgentReportV1
+} from '../src/data/relayLifecycle.js';
 import { evaluateStallStatus, computeTowerSummary } from '../src/data/statusRules.js';
 import { formatGitHubRateQuota } from '../src/data/quotaRegistry.js';
 import {
@@ -18,6 +22,8 @@ import {
 } from '../src/data/pollingController.js';
 import {
   mergeLiveGitHubIntoRealSnapshot,
+  mergeMonotonicRateLimit,
+  QUOTA_RESERVE_REMAINING,
   RealTowerProvider,
   MockTowerProvider
 } from '../src/data/provider.js';
@@ -431,7 +437,7 @@ test('V0.3.3 Req 3: Issue #6 multi-round author delivery preserves history, disp
     nowIso
   );
   const f5 = merged.floors.find((f) => f.floor === 5);
-  assert.equal(f5.status, 'blocked'); // NEVER 'working'!
+  assert.equal(f5.status, 'awaiting_review'); // Dedicated non-fault enum: NEVER 'working' and NEVER 'blocked'!
   assert.equal(f5.reviewPending, true);
   assert.equal(f5.currentTask.state, 'awaiting_review');
   assert.equal(f5.currentTask.sha, 'bab70c30379e449b138926c3a2f0dfb1fab7a303');
@@ -445,8 +451,15 @@ test('V0.3.3 Req 3: Issue #6 multi-round author delivery preserves history, disp
 
   const summary = computeTowerSummary(merged.floors, merged.tasks, nowMs);
   assert.equal(summary.counts.working, 0);
+  assert.equal(summary.counts.blocked, 0);
   assert.equal(summary.counts.stalled, 0);
-  assert.ok(summary.alerts.some((a) => a.floorNumber === 5 && a.title.includes('待獨立審查')));
+  assert.ok(summary.counts.awaiting_review >= 1);
+  assert.equal(summary.alerts.some((a) => a.floorNumber === 5), false); // NEVER counted as blocked/fault alert!
+  assert.ok(
+    summary.waitingNotices.some(
+      (n) => n.floorNumber === 5 && n.severity === 'awaiting_review' && n.title.includes('待獨立審查')
+    )
+  );
 
   // Cross-view rendering consistency check
   const towerHtml = renderTowerView({ snapshot: merged, summary, theme: 'light', selectedFloor: 5, statusFilter: 'all', nowMs });
@@ -456,7 +469,7 @@ test('V0.3.3 Req 3: Issue #6 multi-round author delivery preserves history, disp
   const perfHtml = renderPerformanceView({ snapshot: merged, summary, nowMs });
 
   assert.ok(towerHtml.includes('待審查'));
-  assert.ok(sheetHtml.includes('待獨立審查（非執行中）'));
+  assert.ok(sheetHtml.includes('待獨立審查（非執行中・非阻塞）'));
   assert.ok(sheetHtml.includes('89b45c4') && sheetHtml.includes('bab70c3'));
   assert.ok(tasksHtml.includes('待審查') && tasksHtml.includes('R1 89b45c4 → R2 bab70c3'));
   assert.ok(monitorHtml.includes('待獨立審查'));
@@ -668,4 +681,474 @@ test('V0.3.3 Req 5: Strict Real vs Mock isolation keeps mock overrides and Dot t
   });
   assert.equal(cleanReal.dataMode, 'real');
   assert.equal('injectedPrivateField' in cleanReal.floors[0].dotMonitor, false);
+});
+
+// ============================================================================
+// Dot Review 8212114925 Regression Suites (Defects 1, 2, 3)
+// ============================================================================
+
+const ISSUE_10_MUSE = {
+  number: 10,
+  title: '[TOWER-MUSE-001] Muse → Dot 工作回報隔離測試',
+  state: 'open',
+  comments: 1,
+  html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/10',
+  created_at: '2026-12-30T04:45:24Z',
+  updated_at: '2026-12-30T04:49:16Z',
+  body: '使用者同意先測試 Muse（Karina）與 Dot 合作。階段 A（Muse 為唯一執行者）：計算 19×47，新增唯一一則結構化回報 schema=tower-agent-report/v1。階段 B（Dot 為唯一監控者）：唯讀核對。本測試不宣稱已接入 4F 或 6F 持續監控。'
+};
+
+const VALID_MUSE_COMMENT_BODY = [
+  'schema=tower-agent-report/v1',
+  'task_id=TOWER-MUSE-001',
+  'agent=muse',
+  'execution_mode=manual_github',
+  'observed_at=2026-12-30T04:49:10Z',
+  'executed_at=2026-12-30T04:49:10Z',
+  'status=completed',
+  'verdict=PASS',
+  'answer=19×47=893',
+  'evidence=GitHub Issue #10 read via Muse GitHub connector; comments empty before write',
+  'limitations=manual trigger only; no claim of scheduled or continuous monitoring'
+].join('\n');
+
+const VALID_MUSE_COMMENT = {
+  id: 8210296396,
+  html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/10#issuecomment-8210296396',
+  created_at: '2026-12-30T04:49:16Z',
+  user: { login: 'momentxd-byte' },
+  author_association: 'OWNER',
+  performed_via_github_app: { slug: 'meta-muse-ai' },
+  body: VALID_MUSE_COMMENT_BODY
+};
+
+test('V0.3.3 Dot Fix 1: Issue #10 tower-agent-report/v1 key=value strict parsing, arithmetic, UTC order, dedupe, staged delivery & real snapshot consistency', () => {
+  const nowIso = '2026-12-30T06:25:00Z';
+  const nowMs = Date.parse(nowIso);
+
+  // 1A. Valid Issue #10 Comment 8210296396 -> staged awaiting_review (Stage A Muse delivered, Stage B Dot monitor pending)
+  const ev = evaluateRelayIssue(ISSUE_10_MUSE, [VALID_MUSE_COMMENT], nowMs);
+  assert.equal(ev.ownerFloor, 4);
+  assert.equal(ev.ownerName, 'Muse（Karina）');
+  assert.equal(ev.ackStatus, 'ACKED');
+  assert.equal(ev.taskState, 'awaiting_review');
+  assert.equal(ev.verifiedVerdict, null); // NEVER auto-PASS without independent review!
+  assert.equal(ev.receptionMode, 'manual_github'); // manual != auto!
+  assert.equal(ev.deliveryCount, 1);
+  assert.equal(ev.deliverableUrl, 'https://github.com/momentxd-byte/ai-team-tower/issues/10#issuecomment-8210296396');
+  assert.ok(ev.acceptance.includes('階段 A') && ev.acceptance.includes('19×47=893') && ev.acceptance.includes('Dot 監控'));
+  assert.ok(ev.identityNote.includes('共用帳號仍不等於獨立使用者身分'));
+  assert.equal(ev.replyGithubActivityAt, '2026-12-30T04:49:16Z');
+  assert.equal(ev.replySelfReportedAt, '2026-12-30T04:49:10Z');
+  assert.equal(ev.replyContinuousHeartbeatAt, null);
+  assert.equal(ev.replyAiHeartbeatAt, null);
+
+  // 1B. Deduplication: duplicate comment ID and second conflicting report are ignored cleanly
+  const secondReport = {
+    ...VALID_MUSE_COMMENT,
+    id: 8210299999,
+    html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/10#issuecomment-8210299999',
+    created_at: '2026-12-30T04:50:00Z',
+    body: VALID_MUSE_COMMENT_BODY.replace('verdict=PASS', 'verdict=FAIL').replace('status=completed', 'status=failed')
+  };
+  const evDup = evaluateRelayIssue(ISSUE_10_MUSE, [VALID_MUSE_COMMENT, VALID_MUSE_COMMENT, secondReport], nowMs);
+  assert.equal(evDup.duplicateRepliesIgnored, 2);
+  assert.equal(evDup.taskState, 'awaiting_review'); // First valid reply wins!
+  assert.equal(evDup.deliveryCount, 1);
+
+  // 1C. Self-claimed scheduled_unattended without independent host attestation -> auto_claimed_unverified (manual != auto)
+  const selfClaimedSched = {
+    ...VALID_MUSE_COMMENT,
+    body: VALID_MUSE_COMMENT_BODY.replace('execution_mode=manual_github', 'execution_mode=scheduled_unattended')
+  };
+  const evSched = evaluateRelayIssue(ISSUE_10_MUSE, [selfClaimedSched], nowMs);
+  assert.equal(evSched.receptionMode, 'auto_claimed_unverified');
+
+  // 1D. Negative cases: untrusted author, missing author_association, wrong source URL, wrong schema/task_id/agent,
+  //     duplicate key, unlisted key, wrong arithmetic / injection text, wrong UTC order, secret leak -> ALL REJECTED!
+  const negComments = [
+    { ...VALID_MUSE_COMMENT, user: { login: 'stranger' }, author_association: 'NONE' },
+    { ...VALID_MUSE_COMMENT, author_association: null },
+    { ...VALID_MUSE_COMMENT, html_url: 'https://github.com/momentxd-byte/ai-team-tower-evil/issues/10#issuecomment-8210296396' },
+    { ...VALID_MUSE_COMMENT, html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/9#issuecomment-8210296396' },
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('schema=tower-agent-report/v1', 'schema=tower-agent-report/v2') },
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('task_id=TOWER-MUSE-001', 'task_id=TOWER-OTHER-999') },
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('agent=muse', 'agent=antigravity') },
+    { ...VALID_MUSE_COMMENT, body: `${VALID_MUSE_COMMENT_BODY}\nverdict=FAIL` }, // duplicate key
+    { ...VALID_MUSE_COMMENT, body: `${VALID_MUSE_COMMENT_BODY}\nunexpected_key=evil` }, // unlisted key
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('answer=19×47=893', 'answer=19×47=894') }, // wrong arithmetic
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('answer=19×47=893', 'answer=18×47=846') }, // wrong operands
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('answer=19×47=893', 'answer=19×47=893; process.exit(1)') }, // injection text (never executed)
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('observed_at=2026-12-30T04:49:10Z', 'observed_at=2026-12-30T04:30:00Z') }, // before issue created
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('executed_at=2026-12-30T04:49:10Z', 'executed_at=2026-12-30T04:48:00Z') }, // executed before observed
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('executed_at=2026-12-30T04:49:10Z', 'executed_at=2026-12-30T04:55:00Z') }, // after comment created
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('observed_at=2026-12-30T04:49:10Z', 'observed_at=2026-12-30T12:49:10+08:00') }, // non-UTC
+    { ...VALID_MUSE_COMMENT, body: VALID_MUSE_COMMENT_BODY.replace('evidence=GitHub Issue #10', 'evidence=leaked ghp_1234567890abcdefghij1234567890') }
+  ];
+  for (const bad of negComments) {
+    const res = evaluateRelayIssue(ISSUE_10_MUSE, [bad], nowMs);
+    assert.equal(res.ackStatus, 'PENDING_ACK', `Expected rejection for comment: ${bad.body?.slice(0, 80)}`);
+    assert.equal(res.taskState, 'pending_ack');
+    assert.equal(res.deliveryCount, 0);
+    assert.ok(res.untrustedRepliesRejected + res.invalidRepliesRejected >= 1);
+  }
+
+  // Non-agent prose returns null from parseTowerAgentReportV1 (not treated as malformed report)
+  assert.equal(parseTowerAgentReportV1('Just a normal discussion comment.'), null);
+
+  // 1E. Real synced `data/real-snapshot.json` directly reflects Issue #10 & 4F Muse accurately!
+  const realSnap = JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf-8'));
+  const museTask = realSnap.tasks.find((t) => t.id === 'TOWER-MUSE-001');
+  const f4 = realSnap.floors.find((f) => f.floor === 4);
+  assert.ok(museTask, 'real-snapshot.json must include TOWER-MUSE-001');
+  assert.equal(museTask.ownerFloor, 4);
+  assert.equal(museTask.state, 'awaiting_review');
+  assert.equal(museTask.ack, 'ACKED');
+  assert.equal(museTask.receptionMode, 'manual_github');
+  assert.equal(museTask.deliverable, 'https://github.com/momentxd-byte/ai-team-tower/issues/10#issuecomment-8210296396');
+  assert.equal(f4.status, 'awaiting_review');
+  assert.equal(f4.ackStatus, 'ACKED');
+  assert.equal(f4.aiHeartbeatAt, null);
+  assert.equal(f4.continuousHeartbeatAt, null);
+  assert.equal(f4.selfReportedWorkAt, '2026-12-30T04:49:10Z');
+  assert.equal(f4.githubLastActivityAt, '2026-12-30T04:49:16Z');
+});
+
+test('V0.3.3 Dot Fix 2: Unknown owner stays unknown/null (never defaults to 5F), waiting/review separated from severity blocked, and cross-page consistency preserved', () => {
+  const nowIso = '2026-12-30T06:25:00Z';
+  const nowMs = Date.parse(nowIso);
+
+  // 2A. Arbitrary public Issue without explicit owner MUST NOT default to 5F Antigravity
+  const arbitraryPublicIssue = {
+    number: 99,
+    title: 'General question about mobile layout',
+    state: 'open',
+    comments: 0,
+    html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/99',
+    created_at: '2026-12-30T06:00:00Z',
+    updated_at: '2026-12-30T06:00:00Z',
+    body: 'Hi, just asking a public question without assigning any agent.'
+  };
+  assert.equal(extractNonRelayTargetReceiver(arbitraryPublicIssue), null);
+  const unknownEval = evaluateRelayIssue(arbitraryPublicIssue, [], nowMs);
+  assert.equal(unknownEval.ownerFloor, null);
+  assert.equal(unknownEval.ownerName, '未知');
+  assert.equal(unknownEval.receiver, 'unknown');
+
+  // 2B. Relay issue with unknown receiver also stays ownerFloor=null (never fallback 5F!)
+  const unknownRelayIssue = {
+    number: 100,
+    title: '[RELAY][TOWER-EXT-001] External Bot Task',
+    state: 'open',
+    comments: 0,
+    html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/100',
+    created_at: '2026-12-30T06:05:00Z',
+    updated_at: '2026-12-30T06:05:00Z',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-EXT-001',
+      sender: 'chatgpt-external',
+      receiver: 'unregistered-bot',
+      status: 'DISPATCHED',
+      nonce: 'nonce-ext-1',
+      created_at: '2026-12-30T06:05:00Z',
+      expires_at: '2026-12-30T07:35:00Z',
+      result: null
+    })
+  };
+  const unknownRelayEval = evaluateRelayIssue(unknownRelayIssue, [], nowMs);
+  assert.equal(unknownRelayEval.ownerFloor, null);
+  assert.equal(unknownRelayEval.ownerName, '未知');
+  assert.equal(unknownRelayEval.receiver, 'unregistered-bot');
+
+  // 2C. Explicit Issue #9 ("主力 Antigravity") still resolves to 5F Antigravity
+  const issue9 = {
+    number: 9,
+    title: '[TOWER-V033] 6F Dot 真實監控資料接入與額度節流',
+    state: 'open',
+    comments: 1,
+    html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/9',
+    created_at: '2026-12-30T04:35:00Z',
+    updated_at: '2026-12-30T04:37:47Z',
+    body: '使用者授權啟動 V0.3.3 開發。主力 Antigravity，ChatGPT 獨立審查。'
+  };
+  const issue9Ack = {
+    id: 8210063522,
+    created_at: '2026-12-30T04:37:47Z',
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    performed_via_github_app: { slug: 'antigravity-for-github' },
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-V033',
+      sender: 'antigravity-remote',
+      receiver: 'chatgpt-external',
+      status: 'ACK',
+      nonce: null,
+      acked_at: '2026-12-30T04:37:46Z',
+      execution_mode: 'manual_github'
+    })
+  };
+  assert.equal(extractNonRelayTargetReceiver(issue9), 'antigravity-remote');
+
+  // 2D. Whitelist sanitization keeps missing/invalid ownerFloor strictly `null` (NEVER fallback 5!)
+  const sanitizedUnknown = sanitizePublicSnapshot({
+    schemaVersion: 'tower-telemetry/v3.3',
+    isMock: false,
+    floors: [],
+    tasks: [{ id: 'UNKNOWN-1', title: 'Public question', ownerFloor: null, ownerName: '未知', state: 'pending_ack' }]
+  });
+  assert.equal(sanitizedUnknown.tasks[0].ownerFloor, null);
+
+  // 2E. Merging Issue #99 (higher issue #!) + Issue #9 + Issue #10 + un-ACKed Issue #50 (3F) into snapshot:
+  //     - Issue #99 MUST NOT pollute 5F Antigravity (5F stays on Issue #9 working)!
+  //     - Issue #10 puts 4F Muse into `awaiting_review` (NOT `blocked`!)
+  //     - Un-ACKed 3F issue puts 3F ChatGPT into `pending_ack` (NOT `blocked`!)
+  //     - `computeTowerSummary` reports 0 `blocked` alerts (`alertCount === 0`), and counts `awaiting_review` & `pending_ack` in `waitingNotices`!
+  const unacked3F = {
+    number: 50,
+    title: '[RELAY][TOWER-REV-PENDING] Pending Review',
+    state: 'open',
+    comments: 0,
+    html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/50',
+    created_at: '2026-12-30T06:10:00Z',
+    updated_at: '2026-12-30T06:10:00Z',
+    body: makeRelayBody({
+      protocol: 'ai-relay/v1',
+      mode: 'B',
+      task_id: 'TOWER-REV-PENDING',
+      sender: 'antigravity-remote',
+      receiver: 'chatgpt-external',
+      status: 'DISPATCHED',
+      nonce: 'n-pending-3f',
+      created_at: '2026-12-30T06:10:00Z',
+      expires_at: '2026-12-30T07:40:00Z',
+      result: null
+    })
+  };
+  const base = JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf-8'));
+  const merged = mergeLiveGitHubIntoRealSnapshot(
+    base,
+    {
+      liveConnected: true,
+      commits: [],
+      tags: [],
+      issues: [arbitraryPublicIssue, unknownRelayIssue, unacked3F, ISSUE_10_MUSE, issue9],
+      commentsByIssue: { 10: [VALID_MUSE_COMMENT], 9: [issue9Ack] }
+    },
+    nowIso
+  );
+
+  const f5 = merged.floors.find((f) => f.floor === 5);
+  const f4 = merged.floors.find((f) => f.floor === 4);
+  const f3 = merged.floors.find((f) => f.floor === 3);
+  assert.equal(f5.status, 'working');
+  assert.equal(f5.currentTask.id, 'TOWER-V033'); // NOT overwritten by higher-numbered unknown Issue #99/#100!
+  assert.equal(f4.status, 'awaiting_review');
+  assert.equal(f3.status, 'pending_ack');
+
+  const task99 = merged.tasks.find((t) => t.id === 'GH-#99');
+  assert.equal(task99.ownerFloor, null);
+  assert.equal(task99.ownerName, '未知');
+
+  const summary = computeTowerSummary(merged.floors, merged.tasks, Date.parse('2026-12-30T04:50:00Z'));
+  assert.equal(summary.counts.blocked, 0);
+  assert.equal(summary.counts.error, 0);
+  assert.equal(summary.counts.awaiting_review, 1);
+  assert.equal(summary.counts.pending_ack, 1);
+  assert.equal(summary.alertCount, 0); // Neither awaiting_review nor pending_ack raises a fault/blocked alert!
+  assert.equal(summary.waitingCount, 2);
+  assert.ok(summary.waitingNotices.some((w) => w.floorNumber === 4 && w.severity === 'awaiting_review'));
+  assert.ok(summary.waitingNotices.some((w) => w.floorNumber === 3 && w.severity === 'pending_ack'));
+  assert.equal(summary.alerts.some((a) => a.severity === 'blocked'), false);
+
+  // Cross-page consistency for unknown owner & non-fault waiting/review across all 4 tabs + floor sheet
+  const towerHtml = renderTowerView({ snapshot: merged, summary, theme: 'light', selectedFloor: 4, statusFilter: 'all', nowMs });
+  const tasksHtml = renderTasksView({ snapshot: merged, taskFilter: 'all', nowMs });
+  const monitorHtml = renderMonitorView({ snapshot: merged, summary, nowMs, simFloor: 4, simStatus: 'working', swStatus: 'ok', pollPlan: { label: '60s' }, appVersion: '0.3.3' });
+  const perfHtml = renderPerformanceView({ snapshot: merged, summary, nowMs });
+  const f4Sheet = renderFloorDetailSheet(f4, merged.floors, nowMs);
+
+  assert.ok(towerHtml.includes('待審／待收 (2)') && towerHtml.includes('警示 (0)'));
+  assert.ok(tasksHtml.includes('未知歸屬（未知）') && tasksHtml.includes('data-floor=""'));
+  assert.ok(monitorHtml.includes('待審查與等待接收（非阻塞、非故障）') && monitorHtml.includes('全大樓目前無異常、阻塞或疑似停滯警報'));
+  assert.ok(perfHtml.includes('待審查') && perfHtml.includes('待接收') && perfHtml.includes('持續心跳：未接入'));
+  assert.ok(f4Sheet.includes('待獨立審查（非執行中・非阻塞）') && f4Sheet.includes('未回報心跳（未接入持續心跳）'));
+});
+
+test('V0.3.3 Dot Fix 3: Per-request quota budget (5->2 fires 0 comments, 3 preserves 2), mid-batch 429 stops subsequent, monotonic rateLimit, stale preservation, manual guard & self-report vs heartbeat', async () => {
+  const baseSnapshotJson = JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf-8'));
+  const nowMs = Date.parse('2026-12-30T06:30:00Z');
+  const resetAtMs = nowMs + 1800_000;
+  const resetEpoch = Math.floor(resetAtMs / 1000);
+
+  // 3A. Monotonic rate limit merger: out-of-order response in same reset window NEVER raises remaining!
+  const rl4 = { limit: 60, remaining: 4, resetAt: resetAtMs, updatedAt: '2026-12-30T06:30:01Z' };
+  const rl5OutOfOrder = { limit: 60, remaining: 5, resetAt: resetAtMs, updatedAt: '2026-12-30T06:30:00Z' };
+  const mergedSameWindow = mergeMonotonicRateLimit(rl4, rl5OutOfOrder, nowMs);
+  assert.equal(mergedSameWindow.remaining, 4); // NEVER raised back to 5!
+  const rlNextWindow = { limit: 60, remaining: 59, resetAt: resetAtMs + 3600_000, updatedAt: '2026-12-30T07:01:00Z' };
+  assert.equal(mergeMonotonicRateLimit(rl4, rlNextWindow, nowMs).remaining, 59); // Genuinely new reset window accepted!
+
+  // 3B. Regression: initial remaining=5 -> 3 core calls drop 5->4->3->2 -> MUST send 0 extra comment requests & preserve stale issues!
+  const reqs5to2 = [];
+  let rem5to2 = 5;
+  const fourCommentIssues = [
+    ISSUE_10_MUSE,
+    ISSUE_8,
+    { ...ISSUE_10_MUSE, number: 9, title: '[TOWER-V033] 6F Dot', body: '主力 Antigravity', comments: 2 },
+    { ...ISSUE_10_MUSE, number: 6, title: '[TOWER-V032] Fix', body: '派工：ChatGPT → Antigravity', comments: 4 }
+  ];
+  const fetch5to2 = async (url) => {
+    if (String(url).includes('real-snapshot.json')) {
+      return { ok: true, status: 200, headers: new Headers(), json: async () => structuredClone(baseSnapshotJson) };
+    }
+    reqs5to2.push(String(url));
+    rem5to2 -= 1;
+    const headers = new Headers({
+      'x-ratelimit-limit': '60',
+      'x-ratelimit-remaining': String(rem5to2),
+      'x-ratelimit-reset': String(resetEpoch)
+    });
+    if (String(url).includes('/issues?')) {
+      return { ok: true, status: 200, headers, json: async () => fourCommentIssues };
+    }
+    return { ok: true, status: 200, headers, json: async () => [] };
+  };
+  const prov5to2 = new RealTowerProvider('./data/real-snapshot.json', {
+    fetchImpl: fetch5to2,
+    storage: null
+  });
+  prov5to2.lastRateLimit = { limit: 60, remaining: 5, resetAt: resetAtMs, updatedAt: new Date(nowMs).toISOString() };
+  const snap5to2 = await prov5to2.fetchSnapshot(nowMs, { manual: false });
+  assert.equal(reqs5to2.length, 3); // ONLY commits, issues, tags
+  assert.equal(reqs5to2.filter((u) => u.includes('/comments')).length, 0); // STRICT: 0 extra comment requests!
+  assert.equal(prov5to2.lastRateLimit.remaining, QUOTA_RESERVE_REMAINING);
+  assert.equal(snap5to2.connection.partialSync, true);
+  assert.deepEqual([...snap5to2.connection.staleIssueNumbers].sort((a, b) => a - b), [6, 8, 9, 10]);
+  // Preserved Issue #10 from base snapshot stays intact (NOT overwritten with empty-comment pending_ack) AND flagged isStale!
+  const staleMuse = snap5to2.tasks.find((t) => t.id === 'TOWER-MUSE-001');
+  assert.equal(staleMuse.state, 'awaiting_review');
+  assert.equal(staleMuse.isStale, true);
+  // Manual refresh immediately after remaining=2 MUST NOT bypass (0 requests)!
+  const manualAfter2 = await prov5to2.fetchSnapshot(nowMs + 60_000, { manual: true });
+  assert.equal(reqs5to2.length, 3);
+  assert.ok(manualAfter2.connection.manualRefreshBlockedReason.includes('額度保護'));
+
+  // 3C. Regression: initial remaining=3 -> reserve 2 -> sends at most 1 request, preserving remaining=2!
+  const reqsRem3 = [];
+  let rem3 = 3;
+  const fetchRem3 = async (url) => {
+    if (String(url).includes('real-snapshot.json')) {
+      return { ok: true, status: 200, headers: new Headers(), json: async () => structuredClone(baseSnapshotJson) };
+    }
+    reqsRem3.push(String(url));
+    rem3 -= 1;
+    const headers = new Headers({
+      'x-ratelimit-limit': '60',
+      'x-ratelimit-remaining': String(rem3),
+      'x-ratelimit-reset': String(resetEpoch)
+    });
+    return { ok: true, status: 200, headers, json: async () => [] };
+  };
+  const provRem3 = new RealTowerProvider('./data/real-snapshot.json', {
+    fetchImpl: fetchRem3,
+    storage: null
+  });
+  provRem3.lastRateLimit = { limit: 60, remaining: 3, resetAt: resetAtMs, updatedAt: new Date(nowMs).toISOString() };
+  const snapRem3 = await provRem3.fetchSnapshot(nowMs, { manual: false });
+  assert.equal(reqsRem3.length, 1); // Strictly 1 request (3 -> 2)!
+  assert.equal(rem3, 2); // Remaining strictly preserved at 2!
+  assert.equal(provRem3.lastRateLimit.remaining, 2);
+  assert.equal(snapRem3.connection.partialSync, true);
+  // Manual refresh cannot bypass remaining=2!
+  await provRem3.fetchSnapshot(nowMs + 60_000, { manual: true });
+  assert.equal(reqsRem3.length, 1);
+
+  // 3D. Regression: mid-batch 429 with bounded concurrency (maxConcurrency=2) across 6 issues ->
+  //     only already-in-flight (<=2) complete, 0 subsequent requests (#3..#6 never sent), old cached comments preserved & stale marked, manual cannot bypass!
+  const sixIssues = [10, 9, 8, 7, 6, 5].map((num) => ({
+    number: num,
+    title: `[TOWER-BATCH-${num}] Batch ${num}`,
+    state: 'open',
+    comments: 1,
+    html_url: `https://github.com/momentxd-byte/ai-team-tower/issues/${num}`,
+    created_at: '2026-12-30T04:00:00Z',
+    updated_at: '2026-12-30T05:00:00Z',
+    body: '主力 Antigravity'
+  }));
+  const commentReqs429 = [];
+  const fetchMid429 = async (url) => {
+    if (String(url).includes('real-snapshot.json')) {
+      return { ok: true, status: 200, headers: new Headers(), json: async () => structuredClone(baseSnapshotJson) };
+    }
+    const headersOk = new Headers({
+      'x-ratelimit-limit': '60',
+      'x-ratelimit-remaining': '40',
+      'x-ratelimit-reset': String(resetEpoch)
+    });
+    if (String(url).includes('/issues?')) {
+      return { ok: true, status: 200, headers: headersOk, json: async () => sixIssues };
+    }
+    if (String(url).includes('/comments')) {
+      commentReqs429.push(String(url));
+      if (String(url).includes('/issues/10/comments')) {
+        return {
+          ok: false,
+          status: 429,
+          headers: new Headers({
+            'retry-after': '180',
+            'x-ratelimit-limit': '60',
+            'x-ratelimit-remaining': '0',
+            'x-ratelimit-reset': String(resetEpoch)
+          }),
+          json: async () => ({ message: 'secondary rate limit' })
+        };
+      }
+      // Small delay for second in-flight worker (#9) so #10 triggers 429 while #9 is already in flight
+      await new Promise((r) => setTimeout(r, 15));
+      return { ok: true, status: 200, headers: headersOk, json: async () => [] };
+    }
+    return { ok: true, status: 200, headers: headersOk, json: async () => [] };
+  };
+  const provMid429 = new RealTowerProvider('./data/real-snapshot.json', {
+    fetchImpl: fetchMid429,
+    storage: null,
+    maxConcurrency: 2
+  });
+  // Seed old cached comments for #10 and #5 so we verify they are preserved when #10 gets 429 and #5 is skipped!
+  provMid429.lastLiveBundle = {
+    rateLimit: { limit: 60, remaining: 40, resetAt: resetAtMs },
+    commits: [],
+    issues: sixIssues,
+    commentsByIssue: { 10: [VALID_MUSE_COMMENT], 5: [{ id: 1, body: 'old cached #5' }] },
+    tags: []
+  };
+  provMid429.lastRateLimit = { limit: 60, remaining: 40, resetAt: resetAtMs, updatedAt: new Date(nowMs).toISOString() };
+  const snapMid429 = await provMid429.fetchSnapshot(nowMs, { manual: false });
+  // Only #10 (hit 429) and #9 (already in flight) were called -> 0 calls for #8, #7, #6, #5!
+  assert.equal(commentReqs429.length, 2);
+  assert.ok(commentReqs429.some((u) => u.includes('/issues/10/comments')));
+  assert.ok(commentReqs429.some((u) => u.includes('/issues/9/comments')));
+  assert.equal(commentReqs429.some((u) => /\/issues\/[5678]\//.test(u)), false);
+  // Old cached comments for #10 & #5 preserved, and un-updated issues marked stale!
+  assert.equal(provMid429.lastLiveBundle.commentsByIssue[10].length, 1);
+  assert.equal(provMid429.lastLiveBundle.commentsByIssue[5].length, 1);
+  assert.ok(snapMid429.connection.staleIssueNumbers.includes(10));
+  assert.ok(snapMid429.connection.staleIssueNumbers.includes(5));
+  assert.ok(snapMid429.connection.backoffUntil);
+  // Manual refresh during 429 backoff fires 0 additional comment requests!
+  const beforeManual429 = commentReqs429.length;
+  const manual429 = await provMid429.fetchSnapshot(nowMs + 30_000, { manual: true });
+  assert.equal(commentReqs429.length, beforeManual429);
+  assert.ok(manual429.connection.manualRefreshBlockedReason.includes('403/429'));
+
+  // 3E. Self-report timestamp vs platform evidence vs continuous heartbeat across real-snapshot.json
+  for (const fl of baseSnapshotJson.floors) {
+    assert.equal(fl.aiHeartbeatAt, null, `Real floor ${fl.floor}F must NOT mislabel historical/self-reported timestamps as aiHeartbeatAt`);
+    assert.equal(fl.continuousHeartbeatAt, null, `Real floor ${fl.floor}F must NOT claim continuousHeartbeatAt`);
+    assert.equal(fl.lastHeartbeat, null, `Real floor ${fl.floor}F must NOT claim lastHeartbeat`);
+  }
 });

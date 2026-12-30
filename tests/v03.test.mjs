@@ -154,7 +154,9 @@ test('P0/P2/P4 Relay Lifecycle: separates auto_scheduled vs manual_github vs unr
   assert.equal(verified.receptionMode, 'auto_scheduled');
   assert.equal(verified.verifiedVerdict, 'PASS');
   assert.equal(verified.replyGithubActivityAt, '2026-12-30T01:12:05Z');
-  assert.equal(verified.replyAiHeartbeatAt, '2026-12-30T01:12:01Z');
+  assert.equal(verified.replySelfReportedAt, '2026-12-30T01:12:01Z');
+  assert.equal(verified.replyContinuousHeartbeatAt, null);
+  assert.equal(verified.replyAiHeartbeatAt, null);
 
   // 4. Deduplication prevents counting the same task twice
   const deduped = deduplicateTasks([
@@ -291,7 +293,9 @@ test('P0 Handoff Repair (Req 6/7/8): Verified ChatGPT reply unblocks 3F, updates
   assert.equal(f3.blockerReason, null);
   assert.equal(f3.currentTask, null);
   assert.equal(f3.githubLastActivityAt, '2026-12-30T02:20:02Z');
-  assert.equal(f3.aiHeartbeatAt, '2026-12-30T02:20:00Z');
+  assert.equal(f3.selfReportedWorkAt, '2026-12-30T02:20:00Z');
+  assert.equal(f3.continuousHeartbeatAt, null);
+  assert.equal(f3.aiHeartbeatAt, null);
   assert.equal(f3.completedTodayCount, baseF3Samples + 1);
   assert.equal(f3.passSampleCount, baseF3Samples + 1);
   assert.equal(f3.passRatePercent, 100);

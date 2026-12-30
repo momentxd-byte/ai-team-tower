@@ -367,8 +367,9 @@ document.addEventListener('click', async (e) => {
 
   const floorTarget = e.target.closest('[data-floor]');
   if (floorTarget) {
-    const floorNum = Number(floorTarget.dataset.floor);
-    if (Number.isFinite(floorNum)) {
+    const rawFloor = floorTarget.dataset.floor;
+    const floorNum = rawFloor ? Number(rawFloor) : NaN;
+    if (Number.isInteger(floorNum) && floorNum >= 1 && floorNum <= 7) {
       openFloorSheet(floorNum);
     }
     return;

@@ -185,8 +185,11 @@ function renderBossTeamOverview(allFloors, nowMs) {
             const meta = STATUS_META[f.status] || STATUS_META.no_data;
             const ack = ACK_META[f.ackStatus] || ACK_META.NONE;
             const isAwaitingReview =
-              f.status === 'blocked' &&
-              (f.currentTask?.state === 'awaiting_review' || f.reviewPending === true);
+              f.status === 'awaiting_review' ||
+              (f.status === 'blocked' && (f.currentTask?.state === 'awaiting_review' || f.reviewPending === true));
+            const isPendingAck =
+              f.status === 'pending_ack' ||
+              (f.status === 'blocked' && f.ackStatus === 'PENDING_ACK');
             const dotMon = f.floor === 6 && f.dotMonitor ? f.dotMonitor : null;
             const pillLabel = dotMon
               ? dotMon.state === 'valid'
@@ -198,7 +201,7 @@ function renderBossTeamOverview(allFloors, nowMs) {
                     : '缺資料'
               : isAwaitingReview
                 ? '待審查'
-                : f.status === 'blocked' && f.ackStatus === 'PENDING_ACK'
+                : isPendingAck
                   ? '待接收'
                   : meta.shortLabel;
             const taskLabel = dotMon
@@ -208,8 +211,10 @@ function renderBossTeamOverview(allFloors, nowMs) {
                 : f.status === 'idle'
                   ? '目前無指派任務（正常待命）'
                   : '未知（尚無回報任務）';
-            const lastReport = dotMon ? dotMon.observedAt : f.aiHeartbeatAt || f.githubLastActivityAt;
-            const lastReportPrefix = dotMon ? '實際查核' : '最後回報';
+            const lastReport = dotMon
+              ? dotMon.observedAt
+              : f.githubLastActivityAt || f.selfReportedWorkAt;
+            const lastReportPrefix = dotMon ? '實際查核' : '最近紀錄';
             return `
               <button type="button" class="task-item" data-floor="${f.floor}" id="boss-overview-row-${f.floor}f">
                 <div class="task-top">
@@ -224,7 +229,7 @@ function renderBossTeamOverview(allFloors, nowMs) {
                 ${
                   f.blockerReason
                     ? `<div class="task-blocker-note ${f.status === 'error' ? 'is-error' : ''}" style="font-size:11.5px;">
-                        阻塞／說明：${escapeHtml(f.blockerReason)}
+                        ${isAwaitingReview || isPendingAck ? '狀態說明：' : '阻塞／說明：'}${escapeHtml(f.blockerReason)}
                       </div>`
                     : ''
                 }
@@ -253,11 +258,15 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
   const isMock = floor.dataMode === 'mock';
   const sha = task?.sha || floor.commitSha || null;
   const ghActivity = floor.githubLastActivityAt || null;
-  const aiHeartbeat = floor.aiHeartbeatAt || null;
+  const selfReportedWorkAt = floor.selfReportedWorkAt || null;
+  const continuousHeartbeat = floor.continuousHeartbeatAt || (isMock ? floor.aiHeartbeatAt : null) || null;
   const dotMon = !isMock && floor.floor === 6 && floor.dotMonitor ? floor.dotMonitor : null;
   const isAwaitingReview =
-    floor.status === 'blocked' &&
-    (task?.state === 'awaiting_review' || floor.reviewPending === true);
+    floor.status === 'awaiting_review' ||
+    (floor.status === 'blocked' && (task?.state === 'awaiting_review' || floor.reviewPending === true));
+  const isPendingAck =
+    floor.status === 'pending_ack' ||
+    (floor.status === 'blocked' && floor.ackStatus === 'PENDING_ACK');
 
   const topStatusText = dotMon
     ? dotMon.state === 'valid'
@@ -267,10 +276,10 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
         : dotMon.state === 'invalid'
           ? '報告驗證失敗（已拒收）'
           : '缺資料（無合法監控報告）'
-    : floor.status === 'blocked' && floor.ackStatus === 'PENDING_ACK'
-      ? '等待接收（未 ACK）'
+    : isPendingAck
+      ? '等待接收（未 ACK・非阻塞）'
       : isAwaitingReview
-        ? '待獨立審查（非執行中）'
+        ? '待獨立審查（非執行中・非阻塞）'
         : `${meta.label} · ${meta.activityDesc}`;
 
   return `
@@ -322,7 +331,7 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
                 ${task.deliveryHistory
                   .map(
                     (d) =>
-                      `第 ${d.round} 輪 <code>${escapeHtml(formatShortSha(d.sha))}</code> (${formatTimestampTpe(d.deliveredAt)})`
+                      `第 ${d.round} 輪 ${d.sha ? `<code>${escapeHtml(formatShortSha(d.sha))}</code> ` : ''}(${formatTimestampTpe(d.deliveredAt)})`
                   )
                   .join(' → ')}
               </div>`
@@ -343,15 +352,21 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
       </div>
 
       <div class="detail-cell">
-        <p class="detail-key">${dotMon ? 'GitHub 寫入活動' : 'GitHub 最後活動'}</p>
+        <p class="detail-key">${dotMon ? '平台證據（GitHub 寫入）' : '平台證據（GitHub 活動）'}</p>
         <p class="detail-val tabular">${ghActivity ? formatRelativeTime(ghActivity, nowMs) : '未知'}</p>
         <p class="source-meta tabular" style="margin:2px 0 0;">${ghActivity ? formatTimestampTpe(ghActivity) : '無 GitHub 事件'}</p>
       </div>
 
       <div class="detail-cell">
-        <p class="detail-key">AI 真實工作心跳</p>
-        <p class="detail-val tabular">${aiHeartbeat ? formatRelativeTime(aiHeartbeat, nowMs) : '未回報心跳'}</p>
-        <p class="source-meta tabular" style="margin:2px 0 0;">${aiHeartbeat ? formatTimestampTpe(aiHeartbeat) : dotMon ? '查核／寫入時間絕不當作即時心跳' : '與 GitHub 活動分開統計'}</p>
+        <p class="detail-key">自報工作時間（非心跳）</p>
+        <p class="detail-val tabular">${selfReportedWorkAt ? formatRelativeTime(selfReportedWorkAt, nowMs) : '未自報'}</p>
+        <p class="source-meta tabular" style="margin:2px 0 0;">${selfReportedWorkAt ? formatTimestampTpe(selfReportedWorkAt) : '歷史自報絕不當作即時在線'}</p>
+      </div>
+
+      <div class="detail-cell full">
+        <p class="detail-key">持續心跳（即時在線監測）</p>
+        <p class="detail-val tabular">${continuousHeartbeat ? formatRelativeTime(continuousHeartbeat, nowMs) : '未回報心跳（未接入持續心跳）'}</p>
+        <p class="source-meta tabular" style="margin:2px 0 0;">${continuousHeartbeat ? formatTimestampTpe(continuousHeartbeat) : '平台寫入與自報工作時間均非持續心跳，不宣稱即時在線'}</p>
       </div>
 
       <div class="detail-cell">
