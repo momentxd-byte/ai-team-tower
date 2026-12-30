@@ -855,6 +855,92 @@ export function evaluateCrossAgentChain(taskRuns = []) {
 }
 
 /**
+ * Resolve truthful workbench stage for a hydrated task without unconditionally
+ * turning any `completed` or `CONDITIONAL_PASS` / historical record into formal `pass`.
+ */
+export function resolveWorkbenchTaskStage(t) {
+  if (!t || typeof t !== 'object') return null;
+
+  const bv = typeof t.businessVerdict === 'string' ? t.businessVerdict.trim().toUpperCase() : null;
+  const ir = typeof t.independentReviewStatus === 'string' ? t.independentReviewStatus.trim().toUpperCase() : null;
+  const acc = typeof t.acceptance === 'string' ? t.acceptance.trim() : '';
+  const accUpper = acc.toUpperCase();
+
+  // 1. Any explicit FAIL in state, business verdict, independent review, or acceptance MUST block release -> `fail`
+  if (t.state === 'error' || bv === 'FAIL' || ir === 'FAIL' || accUpper === 'FAIL') {
+    return {
+      stage: 'fail',
+      stageLabel: ir === 'FAIL' ? '獨立審查 FAIL' : 'FAIL',
+      nextTaskReady: false
+    };
+  }
+
+  // 2. Expired or blocked (including invalid/missing reports) NEVER become green
+  if (t.state === 'expired' || t.state === 'blocked') {
+    return {
+      stage: 'expired_or_blocked',
+      stageLabel: WORKBENCH_STAGE_META.expired_or_blocked.shortLabel,
+      nextTaskReady: false
+    };
+  }
+
+  // 3. Conditional pass is NEVER formal PASS and NEVER unlocks next task
+  if (
+    ir === 'CONDITIONAL_PASS' ||
+    acc === '有條件通過' ||
+    accUpper === 'CONDITIONAL_PASS' ||
+    acc.includes('CONDITIONAL_PASS')
+  ) {
+    return {
+      stage: 'awaiting_review',
+      stageLabel: '有條件通過（非正式 PASS）',
+      nextTaskReady: false
+    };
+  }
+
+  // 4. Pre-completion active stages preserve their truthful stage
+  if (t.state === 'pending_ack') {
+    return { stage: 'pending_ack', stageLabel: WORKBENCH_STAGE_META.pending_ack.shortLabel, nextTaskReady: false };
+  }
+  if (t.state === 'acked') {
+    return { stage: 'acked', stageLabel: WORKBENCH_STAGE_META.acked.shortLabel, nextTaskReady: false };
+  }
+  if (t.state === 'in_progress') {
+    return { stage: 'in_progress', stageLabel: WORKBENCH_STAGE_META.in_progress.shortLabel, nextTaskReady: false };
+  }
+  if (t.state === 'awaiting_approval') {
+    return { stage: 'awaiting_approval', stageLabel: WORKBENCH_STAGE_META.awaiting_approval.shortLabel, nextTaskReady: false };
+  }
+  if (t.state === 'awaiting_review') {
+    return {
+      stage: 'awaiting_review',
+      stageLabel: bv === 'NOT RUN' ? '業務 NOT RUN（未放行）' : WORKBENCH_STAGE_META.awaiting_review.shortLabel,
+      nextTaskReady: false
+    };
+  }
+
+  // 5. Strict gate for `completed`: ONLY count as formal `pass` when BOTH business verdict AND independent review are explicitly PASS!
+  //    Historical/unverified `completed` records remain preserved without inflating formal independent PASS count.
+  if (t.state === 'completed') {
+    if (bv === 'PASS' && ir === 'PASS') {
+      return { stage: 'pass', stageLabel: WORKBENCH_STAGE_META.pass.shortLabel, nextTaskReady: true };
+    }
+    if (bv === 'NOT RUN' || ir === 'NOT RUN') {
+      return { stage: 'awaiting_review', stageLabel: '審查 NOT RUN（未放行）', nextTaskReady: false };
+    }
+    return {
+      stage: 'not_run',
+      stageLabel: '歷史紀錄（非本輪獨立 PASS）',
+      nextTaskReady: false,
+      excludeFromFormalPass: true
+    };
+  }
+
+  // Historical superseded / expired / legacy / closed_unverified stay in historical archive
+  return null;
+}
+
+/**
  * Derive a public-safe workbench summary directly from hydrated real snapshot tasks & floors.
  */
 export function buildWorkbenchSummary(tasks = [], floors = [], fetchedAtIso = null) {
@@ -879,23 +965,20 @@ export function buildWorkbenchSummary(tasks = [], floors = [], fetchedAtIso = nu
 
   const pipelineTasks = [];
   for (const t of tasks) {
-    let stage = 'pending_ack';
-    if (t.state === 'completed') stage = 'pass';
-    else if (t.state === 'error') stage = 'fail';
-    else if (t.state === 'awaiting_review') stage = 'awaiting_review';
-    else if (t.state === 'awaiting_approval') stage = 'awaiting_approval';
-    else if (t.state === 'in_progress') stage = 'in_progress';
-    else if (t.state === 'acked') stage = 'acked';
-    else if (t.state === 'expired' || t.state === 'blocked') stage = 'expired_or_blocked';
-    else if (t.state === 'pending_ack') stage = 'pending_ack';
-    else continue; // historical superseded / legacy / closed_unverified kept in historical tab
+    const resolved = resolveWorkbenchTaskStage(t);
+    if (!resolved) continue;
 
-    stageCounts[stage] = (stageCounts[stage] || 0) + 1;
+    if (!resolved.excludeFromFormalPass) {
+      stageCounts[resolved.stage] = (stageCounts[resolved.stage] || 0) + 1;
+    }
     pipelineTasks.push({
       id: t.id,
       ownerName: t.ownerName || '未知',
-      stage,
-      stageLabel: (WORKBENCH_STAGE_META[stage] || WORKBENCH_STAGE_META.pending_ack).shortLabel,
+      stage: resolved.stage,
+      stageLabel: resolved.stageLabel,
+      businessVerdict: t.businessVerdict || null,
+      independentReviewStatus: t.independentReviewStatus || null,
+      nextTaskReady: Boolean(resolved.nextTaskReady),
       sha: t.sha || null,
       triggerMode: t.receptionMode || 'unreceived',
       observedAt: t.updatedAt || null

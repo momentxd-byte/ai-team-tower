@@ -25,32 +25,61 @@ export const GITHUB_REPO = 'momentxd-byte/ai-team-tower';
 export const GITHUB_API_BASE = `https://api.github.com/repos/${GITHUB_REPO}`;
 export const PUBLIC_CACHE_STORAGE_KEY = 'ai-team-tower-v033-public-gh-cache';
 
-function buildDotTaskFromReport(dotReport, issue, fetchedAtIso) {
+export function buildDotTaskFromReport(dotReport, issue, fetchedAtIso) {
   const isOk = dotReport.state === 'valid' || dotReport.state === 'stale';
-  const state =
-    dotReport.state === 'invalid' || dotReport.state === 'missing'
-      ? 'blocked'
-      : dotReport.verdict === 'FAIL'
-        ? 'error'
-        : dotReport.reviewStatus === 'NOT RUN'
-          ? 'awaiting_review'
-          : 'completed';
-  const acceptance =
-    dotReport.state === 'invalid'
-      ? '報告無效（已拒收）'
-      : dotReport.state === 'missing'
-        ? '缺資料（未取得報告）'
-        : dotReport.reviewStatus === 'NOT RUN'
-          ? `單次唯讀監控 ${dotReport.verdict}（獨立審查 NOT RUN）`
-          : dotReport.verdict;
-  const blocker =
-    dotReport.state === 'invalid'
-      ? `驗證失敗（已拒收）：${(dotReport.validationErrors || []).join('；') || '結構或來源不符'}`
-      : dotReport.state === 'missing'
-        ? (dotReport.blockers || [])[0] || '缺資料：未找到 Issue #8 合法監控報告'
-        : dotReport.blockers && dotReport.blockers.length > 0
-          ? dotReport.blockers[0]
-          : '持續監控 NOT RUN（僅單次人工查核，待獨立審查）';
+  const businessVerdict = isOk && dotReport.verdict ? dotReport.verdict : null;
+  const independentReviewStatus = isOk && dotReport.reviewStatus ? dotReport.reviewStatus : 'NOT RUN';
+  const isFail = isOk && (businessVerdict === 'FAIL' || independentReviewStatus === 'FAIL');
+  const isConditional = isOk && !isFail && independentReviewStatus === 'CONDITIONAL_PASS';
+  const isFormalPass = isOk && businessVerdict === 'PASS' && independentReviewStatus === 'PASS';
+
+  let state = 'awaiting_review';
+  if (!isOk) {
+    state = 'blocked';
+  } else if (isFail) {
+    state = 'error';
+  } else if (isFormalPass) {
+    state = 'completed';
+  } else {
+    // Covers reviewStatus === 'NOT RUN', reviewStatus === 'CONDITIONAL_PASS', or verdict === 'NOT RUN'
+    state = 'awaiting_review';
+  }
+
+  let acceptance = '未知';
+  if (dotReport.state === 'invalid') {
+    acceptance = '報告無效（已拒收）';
+  } else if (dotReport.state === 'missing') {
+    acceptance = '缺資料（未取得報告）';
+  } else if (isFail) {
+    acceptance = `業務 ${businessVerdict || '未知'}｜獨立審查 ${independentReviewStatus}（阻止放行）`;
+  } else if (isConditional) {
+    acceptance = `業務 ${businessVerdict || '未知'}｜獨立審查 CONDITIONAL_PASS（有條件通過，非正式 PASS）`;
+  } else if (isFormalPass) {
+    acceptance = 'PASS';
+  } else if (businessVerdict === 'PASS' && independentReviewStatus === 'NOT RUN') {
+    acceptance = '單次唯讀監控 PASS（獨立審查 NOT RUN）';
+  } else {
+    acceptance = `業務 ${businessVerdict || '未知'}｜獨立審查 ${independentReviewStatus}（未放行）`;
+  }
+
+  let blocker = null;
+  if (dotReport.state === 'invalid') {
+    blocker = `驗證失敗（已拒收）：${(dotReport.validationErrors || []).join('；') || '結構或來源不符'}`;
+  } else if (dotReport.state === 'missing') {
+    blocker = (dotReport.blockers || [])[0] || '缺資料：未找到 Issue #8 合法監控報告';
+  } else if (isFail) {
+    blocker =
+      (dotReport.blockers && dotReport.blockers.length > 0 && dotReport.blockers[0]) ||
+      `獨立審查／監控判定 FAIL（業務 ${businessVerdict || '未知'} / 審查 ${independentReviewStatus}），禁止放行或推進下一任務`;
+  } else if (isConditional) {
+    blocker =
+      (dotReport.blockers && dotReport.blockers.length > 0 && dotReport.blockers[0]) ||
+      '獨立審查為有條件通過（CONDITIONAL_PASS），尚有未滿條件，不等於正式 PASS 且不得推進下一任務';
+  } else if (dotReport.blockers && dotReport.blockers.length > 0) {
+    blocker = dotReport.blockers[0];
+  } else if (!isFormalPass) {
+    blocker = '持續監控 NOT RUN（僅單次人工查核，待獨立審查明確 PASS 才可放行）';
+  }
 
   return {
     id: dotReport.taskId || 'TOWER-DOT-001',
@@ -65,6 +94,9 @@ function buildDotTaskFromReport(dotReport, issue, fetchedAtIso) {
     deliverable: dotReport.commentUrl || issue?.html_url || `https://github.com/${GITHUB_REPO}/issues/${DOT_MONITOR_ISSUE_NUMBER}`,
     blocker,
     acceptance,
+    businessVerdict,
+    independentReviewStatus,
+    nextTaskReady: isFormalPass,
     supersededBy: null,
     compatibilityNote: null,
     scheduleEvidenceNote: `${dotReport.executionLabel} · 持續監控：NOT RUN`,
@@ -94,23 +126,36 @@ function applyDotReportToFloor(f6, dotReport, liveConnected, fetchedAtIso) {
   f6.passScopeLabel = '僅單次唯讀監控報告（獨立審查 NOT RUN，不計入任務通過率）';
 
   if (dotReport.state === 'valid' || dotReport.state === 'stale') {
-    const isFail = dotReport.verdict === 'FAIL';
+    const isFail = dotReport.verdict === 'FAIL' || dotReport.reviewStatus === 'FAIL';
+    const isFormalPass = dotReport.verdict === 'PASS' && dotReport.reviewStatus === 'PASS';
     f6.status = isFail ? 'error' : 'idle';
     f6.ackStatus = 'ACKED';
     f6.receptionMode = dotReport.executionMode || 'manual_github';
-    f6.reviewPending = dotReport.reviewStatus === 'NOT RUN';
+    f6.reviewPending = !isFail && !isFormalPass;
     f6.githubLastActivityAt = dotReport.githubWrittenAt || null;
     f6.lastActivityAt = dotReport.githubWrittenAt || null;
     f6.currentTask = null;
     f6.commitSha = null;
     f6.acceptanceResult =
-      dotReport.reviewStatus === 'NOT RUN'
-        ? `唯讀查核 ${dotReport.verdict}（審查 NOT RUN）`
-        : dotReport.verdict || '未知';
+      dotReport.reviewStatus === 'FAIL'
+        ? `業務 ${dotReport.verdict || '未知'}｜審查 FAIL`
+        : dotReport.reviewStatus === 'CONDITIONAL_PASS'
+          ? `業務 ${dotReport.verdict || '未知'}｜審查有條件通過`
+          : dotReport.reviewStatus === 'NOT RUN'
+            ? `唯讀查核 ${dotReport.verdict}（審查 NOT RUN）`
+            : isFormalPass
+              ? '業務 PASS｜審查 PASS'
+              : `業務 ${dotReport.verdict || '未知'}｜審查 ${dotReport.reviewStatus || 'NOT RUN'}`;
     const prefix = dotReport.state === 'stale' ? '已過期單次查核' : '人工單次查核';
-    f6.latestOutcome = `${prefix}：${dotReport.verdict}（PASS ${dotReport.counts.pass} / FAIL ${dotReport.counts.fail} / NOT RUN ${dotReport.counts.notRun}；持續監控 NOT RUN）`;
+    f6.latestOutcome = `${prefix}：${dotReport.verdict}（審查：${dotReport.reviewStatus || 'NOT RUN'}；PASS ${dotReport.counts.pass} / FAIL ${dotReport.counts.fail} / NOT RUN ${dotReport.counts.notRun}；持續監控 NOT RUN）`;
     f6.blockerReason =
-      dotReport.blockers && dotReport.blockers.length > 0 ? dotReport.blockers[0] : null;
+      dotReport.blockers && dotReport.blockers.length > 0
+        ? dotReport.blockers[0]
+        : isFail
+          ? `獨立審查／監控 FAIL（禁止放行）`
+          : dotReport.reviewStatus === 'CONDITIONAL_PASS'
+            ? '獨立審查為有條件通過（CONDITIONAL_PASS，不等於正式 PASS）'
+            : null;
     f6.dataSource = {
       label: `GitHub Issue #${dotReport.issueNumber} Comment ${dotReport.commentId} (tower-monitor/v1)`,
       type: liveConnected ? 'live_github_api' : 'synced_snapshot',
@@ -350,6 +395,27 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
   for (const evalInfo of evaluatedIssues) {
     const iss = relayCandidateIssues.find((i) => i.number === evalInfo.issueNumber);
     const isTaskStale = staleIssueSet.has(evalInfo.issueNumber);
+    const verifiedReviewStatus =
+      evalInfo.verifiedVerdict === 'PASS'
+        ? 'PASS'
+        : evalInfo.verifiedVerdict === '有條件通過' || evalInfo.verifiedVerdict === 'CONDITIONAL_PASS'
+          ? 'CONDITIONAL_PASS'
+          : evalInfo.verifiedVerdict === 'FAIL'
+            ? 'FAIL'
+            : evalInfo.nonRelayReviewReceived
+              ? 'UNVERIFIED'
+              : 'NOT RUN';
+    const taskBusinessVerdict =
+      evalInfo.verifiedVerdict === 'FAIL' || evalInfo.acceptance === '作者回報失敗'
+        ? 'FAIL'
+        : evalInfo.verifiedVerdict || evalInfo.authorDeliveryReceived
+          ? 'PASS'
+          : null;
+    const isFormalTaskPass =
+      evalInfo.taskState === 'completed' &&
+      taskBusinessVerdict === 'PASS' &&
+      verifiedReviewStatus === 'PASS';
+
     dynamicTasks.push({
       id: evalInfo.taskId,
       title: iss?.title || `Issue #${evalInfo.issueNumber}`,
@@ -365,6 +431,9 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       deliverable: evalInfo.deliverableUrl || evalInfo.issueUrl,
       blocker: evalInfo.blockerReason,
       acceptance: evalInfo.acceptance,
+      businessVerdict: taskBusinessVerdict,
+      independentReviewStatus: verifiedReviewStatus,
+      nextTaskReady: isFormalTaskPass,
       supersededBy: evalInfo.supersededBy || null,
       compatibilityNote: evalInfo.compatibilityNote || null,
       scheduleEvidenceNote: evalInfo.scheduleEvidenceNote || null,

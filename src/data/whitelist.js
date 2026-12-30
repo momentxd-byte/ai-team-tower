@@ -79,6 +79,9 @@ export const ALLOWED_TASK_KEYS = Object.freeze([
   'deliverable',
   'blocker',
   'acceptance',
+  'businessVerdict',
+  'independentReviewStatus',
+  'nextTaskReady',
   'supersededBy',
   'compatibilityNote',
   'scheduleEvidenceNote',
@@ -584,6 +587,13 @@ const WORKBENCH_PIPELINE_TASK_SCHEMA = {
       fallback: 'pending_ack'
     },
     stageLabel: { kind: 'string', maxLen: 48, fallback: '待 ACK' },
+    businessVerdict: { kind: 'enum', values: ['PASS', 'FAIL', 'NOT RUN'], fallback: null },
+    independentReviewStatus: {
+      kind: 'enum',
+      values: ['PASS', 'CONDITIONAL_PASS', 'FAIL', 'NOT RUN', 'UNVERIFIED'],
+      fallback: null
+    },
+    nextTaskReady: { kind: 'boolean', fallback: false },
     sha: { kind: 'sha', fallback: null },
     triggerMode: { kind: 'enum', values: RECEPTION_MODES, fallback: 'unreceived' },
     observedAt: { kind: 'iso', fallback: null }
@@ -628,7 +638,14 @@ const TASK_SCHEMA = {
     sha: { kind: 'sha', fallback: null },
     deliverable: { kind: 'string', maxLen: 260, fallback: null },
     blocker: { kind: 'string', maxLen: 260, fallback: null },
-    acceptance: { kind: 'string', maxLen: 80, fallback: '等待接收' },
+    acceptance: { kind: 'string', maxLen: 120, fallback: '等待接收' },
+    businessVerdict: { kind: 'enum', values: ['PASS', 'FAIL', 'NOT RUN'], fallback: null },
+    independentReviewStatus: {
+      kind: 'enum',
+      values: ['PASS', 'CONDITIONAL_PASS', 'FAIL', 'NOT RUN', 'UNVERIFIED'],
+      fallback: null
+    },
+    nextTaskReady: { kind: 'boolean', fallback: false },
     supersededBy: { kind: 'string', maxLen: 80, fallback: null },
     compatibilityNote: { kind: 'string', maxLen: 260, fallback: null },
     scheduleEvidenceNote: { kind: 'string', maxLen: 240, fallback: null },

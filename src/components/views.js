@@ -74,7 +74,7 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
           <span class="status-pill" data-tone="warn">兩次自動接力：${escapeHtml(wb.twoRoundAutoRelayStatus || 'NOT RUN')}</span>
         </div>
         <div class="source-meta" style="margin-bottom:6px;">
-          <strong>鐵律：</strong>運輸成功 ≠ 業務成功 · GitHub 讀取 ≠ 自動喚醒 · Codex 備援禁止派工 · 唯一成員數 ${wb.uniqueMemberCount || 0}（Muse／Karina 不重複計數）
+          <strong>鐵律：</strong>運輸成功 ≠ 業務成功 · GitHub 讀取 ≠ 自動喚醒 · 放行須業務 PASS ＋ 獨立審查 PASS（CONDITIONAL_PASS 非正式 PASS）· Codex 備援禁止派工 · 唯一成員數 ${wb.uniqueMemberCount || 0}（Muse／Karina 不重複計數）
         </div>
         <div class="source-meta tabular" style="display:flex;gap:6px;flex-wrap:wrap;">
           <span class="sha-chip">待 ACK ${wb.stageCounts?.pending_ack ?? 0}</span>
@@ -155,6 +155,13 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                       ${
                         t.isStale && t.staleReason
                           ? `<div class="source-meta">同步註記：${escapeHtml(t.staleReason)}</div>`
+                          : ''
+                      }
+                      ${
+                        t.businessVerdict || t.independentReviewStatus
+                          ? `<div class="source-meta tabular" data-verdict-review-split="true">
+                              業務 Verdict：<strong>${escapeHtml(t.businessVerdict || '未知')}</strong> · 獨立審查 Review：<strong>${escapeHtml(t.independentReviewStatus || 'NOT RUN')}</strong>${t.independentReviewStatus === 'CONDITIONAL_PASS' ? '（非正式 PASS）' : ''}
+                            </div>`
                           : ''
                       }
                       ${

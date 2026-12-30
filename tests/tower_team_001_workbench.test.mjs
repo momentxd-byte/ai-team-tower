@@ -9,12 +9,15 @@ import {
   assertSeatDispatchAllowed,
   sanitizePrivateProjectSummary,
   evaluateWorkbenchTask,
-  evaluateCrossAgentChain
+  evaluateCrossAgentChain,
+  buildWorkbenchSummary,
+  resolveWorkbenchTaskStage
 } from '../src/data/relayWorkbench.js';
 import { evaluateRelayIssue } from '../src/data/relayLifecycle.js';
 import { mergeLiveGitHubIntoRealSnapshot } from '../src/data/provider.js';
 import { sanitizePublicSnapshot } from '../src/data/whitelist.js';
 import { computeTowerSummary } from '../src/data/statusRules.js';
+import { renderTasksView } from '../src/components/views.js';
 
 const TRUSTED_USER = { login: 'momentxd-byte' };
 const FULL_SHA = '0a289b3a883884ad2f5f2e2e48bac7a998c449cb';
@@ -559,3 +562,183 @@ test('TOWER-TEAM-001 P0-5: Real consumer verifies #9 fixed envelopes (closing ma
     'NOT RUN'
   );
 });
+
+test('TOWER-TEAM-001 P0-6 (R2 P1 Regression): provider -> workbench -> UI requires BOTH verdict=PASS and reviewStatus=PASS; rejects FAIL/CONDITIONAL_PASS/NOT RUN/invalid/missing false-green and preserves #8 history', () => {
+  const base = JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf-8'));
+  const emptyBase = { ...base, tasks: [] };
+
+  const ISSUE_8 = {
+    number: 8,
+    title: '[TOWER-DOT-001] 6F Dot 唯讀監控接入驗證',
+    state: 'open',
+    comments: 1,
+    html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/8',
+    created_at: '2026-12-30T04:10:41Z',
+    updated_at: '2026-12-30T04:28:00Z',
+    body: '使用者已同意進行 Dot 第一階段唯讀接入測試。主力 Dot，ChatGPT 審查。'
+  };
+
+  function makeDotComment(reviewStatus, verdict = 'PASS') {
+    const payload = {
+      schema: 'tower-monitor/v1',
+      task_id: 'TOWER-DOT-001',
+      phase: 2,
+      agent: 'dot',
+      execution_mode: 'manual_github',
+      trigger: 'direct_user_request_in_dot_chat',
+      observed_at: '2026-12-30T04:14:49Z',
+      observed_at_taipei: '2026-12-30T12:14:49+08:00',
+      submitted_at: '2026-12-30T04:27:43Z',
+      scope: 'momentxd-byte/ai-team-tower issues #6, #7 and #8 only',
+      verdict,
+      verdict_scope: 'phase_1_read_only_monitoring_only',
+      status: 'DELIVERED',
+      reviewer: 'chatgpt',
+      review_status: reviewStatus,
+      monitoring_results: [
+        { item: 'GitHub read access', verdict: 'PASS', evidence: ['https://github.com/momentxd-byte/ai-team-tower/issues/8'], details: 'ok' }
+      ],
+      anomalies: [],
+      blockers: [],
+      guardrails: {
+        github_write_scope: 'one new comment to issue #8 only',
+        code_modified: false, task_dispatched: false, schedule_created: false,
+        additional_paid_resources: false, other_projects_accessed: false
+      }
+    };
+    return {
+      id: 8209866393,
+      html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/8#issuecomment-8209866393',
+      created_at: '2026-12-30T04:28:00Z',
+      user: TRUSTED_USER,
+      author_association: 'OWNER',
+      body: `<!-- TOWER-MONITOR-V1 -->\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\`\n<!-- /TOWER-MONITOR-V1 -->`
+    };
+  }
+
+  function runDotCombo(verdict, reviewStatus) {
+    const snap = mergeLiveGitHubIntoRealSnapshot(
+      emptyBase,
+      { liveConnected: true, commits: [], tags: [], issues: [ISSUE_8], commentsByIssue: { 8: [makeDotComment(reviewStatus, verdict)] } },
+      '2026-12-30T05:00:00Z'
+    );
+    const task = snap.tasks.find((t) => t.id === 'TOWER-DOT-001');
+    const wbTask = snap.workbench.pipelineTasks.find((t) => t.id === 'TOWER-DOT-001');
+    const f6 = snap.floors.find((f) => f.floor === 6);
+    const html = renderTasksView({ snapshot: snap, taskFilter: 'all', nowMs: Date.parse('2026-12-30T05:00:00Z') });
+    return { snap, task, wbTask, f6, html };
+  }
+
+  // 1. ONLY verdict=PASS + reviewStatus=PASS may become completed / formal workbench pass
+  const bothPass = runDotCombo('PASS', 'PASS');
+  assert.equal(bothPass.task.state, 'completed');
+  assert.equal(bothPass.task.businessVerdict, 'PASS');
+  assert.equal(bothPass.task.independentReviewStatus, 'PASS');
+  assert.equal(bothPass.task.nextTaskReady, true);
+  assert.equal(bothPass.wbTask.stage, 'pass');
+  assert.equal(bothPass.wbTask.nextTaskReady, true);
+  assert.equal(bothPass.snap.workbench.stageCounts.pass, 1);
+  assert.equal(bothPass.f6.reviewPending, false);
+  assert.ok(bothPass.html.includes('業務 Verdict：<strong>PASS</strong>') && bothPass.html.includes('獨立審查 Review：<strong>PASS</strong>'));
+
+  // 2. verdict=PASS + reviewStatus=CONDITIONAL_PASS MUST NOT become completed or formal PASS!
+  const condPass = runDotCombo('PASS', 'CONDITIONAL_PASS');
+  assert.equal(condPass.task.state, 'awaiting_review');
+  assert.equal(condPass.task.businessVerdict, 'PASS');
+  assert.equal(condPass.task.independentReviewStatus, 'CONDITIONAL_PASS');
+  assert.equal(condPass.task.nextTaskReady, false);
+  assert.equal(condPass.wbTask.stage, 'awaiting_review');
+  assert.equal(condPass.wbTask.nextTaskReady, false);
+  assert.equal(condPass.snap.workbench.stageCounts.pass, 0);
+  assert.equal(condPass.f6.reviewPending, true);
+  assert.ok(condPass.html.includes('業務 Verdict：<strong>PASS</strong>'));
+  assert.ok(condPass.html.includes('獨立審查 Review：<strong>CONDITIONAL_PASS</strong>（非正式 PASS）'));
+
+  // 3. verdict=PASS + reviewStatus=FAIL MUST block release -> error / workbench fail, pass count 0!
+  const reviewFail = runDotCombo('PASS', 'FAIL');
+  assert.equal(reviewFail.task.state, 'error');
+  assert.equal(reviewFail.task.businessVerdict, 'PASS');
+  assert.equal(reviewFail.task.independentReviewStatus, 'FAIL');
+  assert.equal(reviewFail.task.nextTaskReady, false);
+  assert.equal(reviewFail.wbTask.stage, 'fail');
+  assert.equal(reviewFail.wbTask.nextTaskReady, false);
+  assert.equal(reviewFail.snap.workbench.stageCounts.pass, 0);
+  assert.equal(reviewFail.snap.workbench.stageCounts.fail, 1);
+  assert.equal(reviewFail.f6.status, 'error');
+  assert.ok(reviewFail.html.includes('業務 Verdict：<strong>PASS</strong>') && reviewFail.html.includes('獨立審查 Review：<strong>FAIL</strong>'));
+
+  // 4. verdict=PASS + reviewStatus=NOT RUN (real Issue #8) -> awaiting_review, pass count 0, preserves #8 acceptance text
+  const reviewNotRun = runDotCombo('PASS', 'NOT RUN');
+  assert.equal(reviewNotRun.task.state, 'awaiting_review');
+  assert.equal(reviewNotRun.task.businessVerdict, 'PASS');
+  assert.equal(reviewNotRun.task.independentReviewStatus, 'NOT RUN');
+  assert.equal(reviewNotRun.task.nextTaskReady, false);
+  assert.equal(reviewNotRun.task.acceptance, '單次唯讀監控 PASS（獨立審查 NOT RUN）');
+  assert.equal(reviewNotRun.wbTask.stage, 'awaiting_review');
+  assert.equal(reviewNotRun.snap.workbench.stageCounts.pass, 0);
+
+  // 5. verdict=NOT RUN + reviewStatus=PASS MUST NOT pass!
+  const verdictNotRun = runDotCombo('NOT RUN', 'PASS');
+  assert.equal(verdictNotRun.task.state, 'awaiting_review');
+  assert.equal(verdictNotRun.task.businessVerdict, 'NOT RUN');
+  assert.equal(verdictNotRun.task.independentReviewStatus, 'PASS');
+  assert.equal(verdictNotRun.task.nextTaskReady, false);
+  assert.equal(verdictNotRun.wbTask.stage, 'awaiting_review');
+  assert.equal(verdictNotRun.snap.workbench.stageCounts.pass, 0);
+
+  // 6. verdict=FAIL + reviewStatus=PASS MUST fail!
+  const verdictFail = runDotCombo('FAIL', 'PASS');
+  assert.equal(verdictFail.task.state, 'error');
+  assert.equal(verdictFail.wbTask.stage, 'fail');
+  assert.equal(verdictFail.snap.workbench.stageCounts.pass, 0);
+  assert.equal(verdictFail.snap.workbench.stageCounts.fail, 1);
+
+  // 7. invalid Dot report -> blocked / expired_or_blocked, pass count 0 (never green!)
+  const invalidSnap = mergeLiveGitHubIntoRealSnapshot(
+    emptyBase,
+    {
+      liveConnected: true, commits: [], tags: [], issues: [ISSUE_8],
+      commentsByIssue: {
+        8: [{
+          id: 999999,
+          html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/8#issuecomment-999999',
+          created_at: '2026-12-30T04:28:00Z',
+          user: { login: 'untrusted-stranger' },
+          author_association: 'NONE',
+          body: makeDotComment('PASS', 'PASS').body
+        }]
+      }
+    },
+    '2026-12-30T05:00:00Z'
+  );
+  const invalidTask = invalidSnap.tasks.find((t) => t.id === 'TOWER-DOT-001');
+  assert.equal(invalidTask.state, 'blocked');
+  assert.equal(invalidSnap.workbench.stageCounts.pass, 0);
+  assert.equal(invalidSnap.workbench.pipelineTasks.find((t) => t.id === 'TOWER-DOT-001').stage, 'expired_or_blocked');
+
+  // 8. missing Dot report (0 comments on #8) -> blocked / expired_or_blocked, pass count 0 (never green!)
+  const missingSnap = mergeLiveGitHubIntoRealSnapshot(
+    emptyBase,
+    { liveConnected: true, commits: [], tags: [], issues: [{ ...ISSUE_8, comments: 0 }], commentsByIssue: { 8: [] } },
+    '2026-12-30T05:00:00Z'
+  );
+  const missingTask = missingSnap.tasks.find((t) => t.id === 'TOWER-DOT-001');
+  assert.equal(missingTask.state, 'blocked');
+  assert.equal(missingSnap.workbench.stageCounts.pass, 0);
+  assert.equal(missingSnap.workbench.pipelineTasks.find((t) => t.id === 'TOWER-DOT-001').stage, 'expired_or_blocked');
+
+  // 9. Historical completed tasks without dual PASS (including real-snapshot.json conditional & legacy records) NEVER inflate workbench formal pass!
+  const legacyWb = buildWorkbenchSummary(base.tasks, base.floors, '2026-12-30T10:30:00Z');
+  assert.equal(legacyWb.stageCounts.pass, 0);
+  const condHist = resolveWorkbenchTaskStage({ id: 'TOWER-V031-REV', state: 'completed', acceptance: '有條件通過' });
+  assert.equal(condHist.stage, 'awaiting_review');
+  assert.equal(condHist.nextTaskReady, false);
+  const unverifiedCompleted = resolveWorkbenchTaskStage({ id: 'OLD-LEGACY-1', state: 'completed', acceptance: 'PASS' });
+  assert.equal(unverifiedCompleted.nextTaskReady, false);
+  assert.equal(unverifiedCompleted.excludeFromFormalPass, true);
+
+  // 10. Real data/real-snapshot.json Issue #8 history preserved intact with reviewStatus === 'NOT RUN'
+  const f6Real = base.floors.find((f) => f.floor === 6);
+  assert.equal(f6Real.dotMonitor.reviewStatus, 'NOT RUN');
+});
+
