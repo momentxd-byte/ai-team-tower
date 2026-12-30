@@ -22,6 +22,7 @@ const TASK_STATE_BADGE = {
   in_progress: { label: '執行中', tone: 'ok' },
   blocked: { label: '阻塞中', tone: 'warn' },
   error: { label: '異常', tone: 'danger' },
+  closed_unverified: { label: '已關閉（未驗證）', tone: 'warn' },
   completed: { label: '已完成', tone: 'idle' }
 };
 
@@ -228,9 +229,12 @@ export function renderMonitorView({
               <p class="source-meta" style="margin:3px 0 0;">
                 ${escapeHtml(
                   handoff.blockerReason ||
+                    handoff.scheduleEvidenceNote ||
                     (handoff.receptionMode === 'auto_scheduled'
-                      ? '已通過純自動排程雙向接收驗證，阻塞已解除並同步更新任務與績效。'
-                      : '已通過人工觸發 GitHub 回寫驗證（與純自動喚醒分開驗收），阻塞已解除並更新任務與績效。')
+                      ? '已通過可信排程證據雙向接收驗證，阻塞已解除並同步更新任務與績效。'
+                      : handoff.receptionMode === 'auto_claimed_unverified'
+                        ? '回覆自稱自動排程，但缺少平台可信排程證據，未通過純自動驗收。'
+                        : '已通過人工觸發 GitHub 回寫驗證（與純自動喚醒分開驗收），阻塞已解除並更新任務與績效。')
                 )}
               </p>
               ${

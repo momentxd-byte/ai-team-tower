@@ -129,18 +129,27 @@ test('P0/P2/P4 Relay Lifecycle: separates auto_scheduled vs manual_github vs unr
   // 2. Echo comment from sender -> must be ignored!
   const echoComment = {
     created_at: '2026-12-30T01:01:00Z',
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V03-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"COMPLETED","nonce":"nonce-v03","result":{"verdict":"PASS"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V03-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"COMPLETED","nonce":"nonce-v03","result":{"verdict":"PASS"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
-  const afterEcho = evaluateRelayIssue(issue, [echoComment]);
+  const afterEcho = evaluateRelayIssue(issue, [echoComment], Date.parse('2026-12-30T01:05:00Z'));
   assert.equal(afterEcho.ackStatus, 'PENDING_ACK');
   assert.equal(afterEcho.verifiedVerdict, null);
 
-  // 3. Verified auto_scheduled reply from chatgpt-external
+  // 3. Verified auto_scheduled reply from trusted author with host-attested schedule_evidence
   const realReply = {
     created_at: '2026-12-30T01:12:05Z',
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V03-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"nonce-v03","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:12:01Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V03-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"nonce-v03","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:12:01Z","schedule_evidence":{"trigger_id":"trig-v03-001","scheduled_run_time":"2026-12-30T01:12:00Z","actual_wakeup_time":"2026-12-30T01:12:01Z","zero_human_relay":true,"attestation_type":"platform_trigger_audit","attestation_ref":"audit-run-20261230-0112"}}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
-  const verified = evaluateRelayIssue({ ...issue, comments: 1 }, [realReply]);
+  const verified = evaluateRelayIssue(
+    { ...issue, comments: 1 },
+    [realReply],
+    Date.parse('2026-12-30T01:15:00Z'),
+    { verifiedScheduleRefs: new Set(['audit-run-20261230-0112']) }
+  );
   assert.equal(verified.ackStatus, 'ACKED');
   assert.equal(verified.receptionMode, 'auto_scheduled');
   assert.equal(verified.verifiedVerdict, 'PASS');
@@ -177,6 +186,7 @@ test('P2 ChatGPT Consistency: Antigravity dispatch never overwrites ChatGPT gith
       }
     ],
     tags: [
+      { name: 'v0.3.0', commit: { sha: '710da5700496a2de13428eee443aa6454f6e8f81' } },
       { name: 'v0.2.0', commit: { sha: 'abcaf3ed101d4bd2aa76f321385242f19136f8c3' } },
       { name: 'v0.1.0', commit: { sha: '5997dfbcaf99fc53402b228dda01d10ae2b91b49' } }
     ],
@@ -189,7 +199,7 @@ test('P2 ChatGPT Consistency: Antigravity dispatch never overwrites ChatGPT gith
         html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/2',
         created_at: '2026-12-30T01:04:00Z',
         updated_at: '2026-12-30T01:04:00Z',
-        body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V03-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"n-v03","created_at":"2026-12-30T01:04:00Z","expires_at":"2026-12-30T02:34:00Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+        body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V03-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"n-v03","created_at":"2026-12-30T01:04:00Z","expires_at":"2026-12-30T02:34:00Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
       },
       {
         number: 1,
@@ -199,7 +209,7 @@ test('P2 ChatGPT Consistency: Antigravity dispatch never overwrites ChatGPT gith
         html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/1',
         created_at: '2026-12-30T00:39:46Z',
         updated_at: '2026-12-30T00:39:46Z',
-        body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V02-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"n-v02","created_at":"2026-12-30T00:39:46Z","expires_at":"2026-12-30T02:09:46Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+        body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V02-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"n-v02","created_at":"2026-12-30T00:39:46Z","expires_at":"2026-12-30T02:09:46Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
       }
     ],
     commentsByIssue: {}
@@ -243,15 +253,19 @@ test('P0 Handoff Repair (Req 6/7/8): Verified ChatGPT reply unblocks 3F, updates
     html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/2',
     created_at: '2026-12-30T01:09:16Z',
     updated_at: '2026-12-30T01:20:05Z',
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V03-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"df2140cf-4f51-41bb-82d6-d096c715de8b","created_at":"2026-12-30T01:09:16Z","expires_at":"2026-12-30T02:39:16Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V03-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"df2140cf-4f51-41bb-82d6-d096c715de8b","created_at":"2026-12-30T01:09:16Z","expires_at":"2026-12-30T02:39:16Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
   const firstAutoReply = {
     created_at: '2026-12-30T01:20:02Z',
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V03-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"df2140cf-4f51-41bb-82d6-d096c715de8b","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:20:00Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V03-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"df2140cf-4f51-41bb-82d6-d096c715de8b","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:20:00Z","schedule_evidence":{"trigger_id":"trig-002","scheduled_run_time":"2026-12-30T01:20:00Z","actual_wakeup_time":"2026-12-30T01:20:00Z","zero_human_relay":true,"attestation_type":"platform_trigger_audit","attestation_ref":"audit-002"}}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
   const duplicateReply = {
     created_at: '2026-12-30T01:20:05Z',
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V03-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"df2140cf-4f51-41bb-82d6-d096c715de8b","result":{"verdict":"FAIL","execution_mode":"manual_github","executed_at":"2026-12-30T01:20:04Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V03-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"df2140cf-4f51-41bb-82d6-d096c715de8b","result":{"verdict":"FAIL","execution_mode":"manual_github","executed_at":"2026-12-30T01:20:04Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
 
   const merged = mergeLiveGitHubIntoRealSnapshot(
@@ -264,7 +278,8 @@ test('P0 Handoff Repair (Req 6/7/8): Verified ChatGPT reply unblocks 3F, updates
       issues: [issue2],
       commentsByIssue: { 2: [duplicateReply, firstAutoReply] } // reversed input order tests chronological sorting!
     },
-    '2026-12-30T01:21:00Z'
+    '2026-12-30T01:21:00Z',
+    { verifiedScheduleRefs: new Set(['audit-002']) }
   );
 
   // 3F automatically unblocked + updated outcome + performance incremented strictly once (n=2 -> n=3)
@@ -305,11 +320,13 @@ test('P0 Handoff Expiry Guard: Rejects replies posted after expires_at and forbi
     html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/1',
     created_at: '2026-12-30T00:39:46Z',
     updated_at: '2026-12-30T02:15:00Z',
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V02-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"old-expired-nonce","created_at":"2026-12-30T00:39:46Z","expires_at":"2026-12-30T02:09:46Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V02-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"old-expired-nonce","created_at":"2026-12-30T00:39:46Z","expires_at":"2026-12-30T02:09:46Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
   const lateReply = {
     created_at: '2026-12-30T02:15:00Z', // 5+ minutes AFTER expires_at!
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V02-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"old-expired-nonce","result":{"verdict":"PASS","execution_mode":"manual_github","executed_at":"2026-12-30T02:14:58Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    user: { login: 'momentxd-byte' },
+    author_association: 'OWNER',
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V02-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"old-expired-nonce","result":{"verdict":"PASS","execution_mode":"manual_github","executed_at":"2026-12-30T02:14:58Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
 
   const res = evaluateRelayIssue(expiredIssue, [lateReply], Date.parse('2026-12-30T02:20:00Z'));

@@ -1,11 +1,29 @@
 import { assertPublicSafePayload } from './sanitizer.js';
 
 /**
- * P2 Security: Positive Field Allowlist for Public PWA Telemetry.
- * Only explicitly approved non-sensitive public fields may pass through into
- * `data/real-snapshot.json` or live browser rendering state.
- * Any unlisted keys (tokens, private URLs, raw headers, private comments) are dropped.
+ * V0.3.1 Recursive Schema-Enforced Positive Allowlist & Strict Field-Type Validator.
+ * Security guarantees:
+ * - Recursively validates EVERY nesting level against explicit key & type schemas.
+ * - Drops ANY unlisted keys at root, nested objects, and array elements.
+ * - Rejects object/array coercion into strings, strips control chars, caps lengths.
+ * - Enforces strict formats for `iso`, `sha`, `url` (restricted to momentxd-byte/ai-team-tower public origins),
+ *   numeric bounds, and closed enum sets.
+ * - Scrubs unexpected external URLs or email patterns from free-text fields.
+ * - Runs `assertPublicSafePayload` as a second defense-in-depth layer.
  */
+
+const MAX_SCHEMA_DEPTH = 6;
+
+export const ALLOWED_PUBLIC_URL_PREFIXES = Object.freeze([
+  'https://github.com/momentxd-byte/ai-team-tower',
+  'https://momentxd-byte.github.io/ai-team-tower'
+]);
+
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+const SHA_RE = /^[0-9a-f]{7,40}$/i;
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
+const ANY_URL_RE = /https?:\/\/[^\s"'<>()]+/gi;
+const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 
 export const ALLOWED_FLOOR_KEYS = Object.freeze([
   'floor',
@@ -54,179 +72,315 @@ export const ALLOWED_TASK_KEYS = Object.freeze([
   'sourceUpdatedAt'
 ]);
 
-function pickKeys(obj, keys) {
-  if (!obj || typeof obj !== 'object') return null;
-  const out = {};
-  for (const k of keys) {
-    if (Object.prototype.hasOwnProperty.call(obj, k) && obj[k] !== undefined) {
-      out[k] = obj[k];
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isAllowedPublicUrl(url) {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  return ALLOWED_PUBLIC_URL_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+function sanitizeSafeText(val, maxLen = 240, fallback = null) {
+  if (typeof val !== 'string') return fallback;
+  let cleaned = val.replace(CONTROL_CHARS_RE, ' ').trim();
+  if (!cleaned) return fallback;
+
+  // Scrub any email addresses and unauthorized external URLs inside free text
+  cleaned = cleaned.replace(EMAIL_RE, '[redacted-email]');
+  cleaned = cleaned.replace(ANY_URL_RE, (match) =>
+    isAllowedPublicUrl(match) ? match : '[redacted-url]'
+  );
+
+  if (cleaned.length > maxLen) {
+    cleaned = `${cleaned.slice(0, maxLen - 1)}…`;
+  }
+  return cleaned;
+}
+
+function sanitizeScalar(val, spec) {
+  switch (spec.kind) {
+    case 'string':
+      return sanitizeSafeText(val, spec.maxLen ?? 240, spec.fallback ?? null);
+    case 'url':
+      return isAllowedPublicUrl(val) ? val.trim().slice(0, spec.maxLen ?? 300) : spec.fallback ?? null;
+    case 'sha':
+      return typeof val === 'string' && SHA_RE.test(val.trim()) ? val.trim() : spec.fallback ?? null;
+    case 'iso': {
+      if (typeof val !== 'string') return spec.fallback ?? null;
+      const t = val.trim();
+      if (!ISO_RE.test(t) || !Number.isFinite(Date.parse(t))) return spec.fallback ?? null;
+      return t;
     }
+    case 'enum':
+      return typeof val === 'string' && spec.values.includes(val) ? val : spec.fallback;
+    case 'number': {
+      if (typeof val !== 'number' || !Number.isFinite(val)) return spec.fallback ?? null;
+      if (spec.min !== undefined && val < spec.min) return spec.fallback ?? null;
+      if (spec.max !== undefined && val > spec.max) return spec.fallback ?? null;
+      return val;
+    }
+    case 'boolean':
+      return typeof val === 'boolean' ? val : Boolean(spec.fallback ?? false);
+    default:
+      return null;
   }
-  return out;
-}
-
-function sanitizeTask(raw) {
-  const clean = pickKeys(raw, ALLOWED_TASK_KEYS);
-  if (!clean) return null;
-  // P2 invariant: unknown progress must remain null (never guessed)
-  if (typeof clean.progress !== 'number' || !Number.isFinite(clean.progress)) {
-    clean.progress = null;
-  }
-  return clean;
-}
-
-function sanitizeCurrentTask(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  return {
-    id: raw.id ?? null,
-    title: raw.title ?? '',
-    progress: typeof raw.progress === 'number' && Number.isFinite(raw.progress) ? raw.progress : null,
-    sha: raw.sha ?? null,
-    startedAt: raw.startedAt ?? null,
-    lastActivityAt: raw.lastActivityAt ?? null,
-    lastProgressAt: raw.lastProgressAt ?? null,
-    source: raw.source ?? null,
-    updatedAt: raw.updatedAt ?? null
-  };
-}
-
-function sanitizeQuota(raw) {
-  if (!raw || typeof raw !== 'object') {
-    return { status: 'unknown', isAvailable: false, usedPercent: null, remainingLabel: '未知', display: '未知' };
-  }
-  return {
-    status: raw.status || 'unknown',
-    isAvailable: Boolean(raw.isAvailable),
-    usedPercent: typeof raw.usedPercent === 'number' && Number.isFinite(raw.usedPercent) ? raw.usedPercent : null,
-    remainingLabel: raw.remainingLabel || '未知',
-    display: raw.display || '未知',
-    legalNote: raw.legalNote || undefined,
-    source: raw.source || undefined,
-    updatedAt: raw.updatedAt || null
-  };
-}
-
-function sanitizeDataSource(raw) {
-  if (!raw || typeof raw !== 'object') {
-    return { label: '未串接外部來源', type: 'unconnected', updatedAt: null };
-  }
-  return {
-    label: String(raw.label || '未標示來源'),
-    type: String(raw.type || 'unknown'),
-    updatedAt: raw.updatedAt || null
-  };
-}
-
-function sanitizeFloor(raw) {
-  const clean = pickKeys(raw, ALLOWED_FLOOR_KEYS);
-  if (!clean) return null;
-  clean.currentTask = sanitizeCurrentTask(clean.currentTask);
-  clean.quota = sanitizeQuota(clean.quota);
-  clean.dataSource = sanitizeDataSource(clean.dataSource);
-  // Keep strict numeric or null invariants (zero guessed values)
-  if (typeof clean.workMinutesToday !== 'number' || !Number.isFinite(clean.workMinutesToday)) {
-    clean.workMinutesToday = null;
-  }
-  if (typeof clean.passRatePercent !== 'number' || !Number.isFinite(clean.passRatePercent)) {
-    clean.passRatePercent = null;
-  }
-  if (typeof clean.passSampleCount !== 'number' || !Number.isFinite(clean.passSampleCount)) {
-    clean.passSampleCount = 0;
-  }
-  return clean;
 }
 
 /**
- * Strictly whitelist-filter an entire public snapshot and verify via sanitizer blocklist as defense-in-depth.
+ * Recursive schema-driven object/array sanitizer.
+ * Strips any key not explicitly listed in `schema.fields` at every depth.
  */
-export function sanitizePublicSnapshot(raw) {
-  if (!raw || typeof raw !== 'object') {
-    throw new Error('INVALID_SNAPSHOT: Snapshot must be an object');
+export function sanitizeBySchema(raw, schema, depth = 0) {
+  if (depth > MAX_SCHEMA_DEPTH) {
+    throw new Error('WHITELIST_DEPTH_EXCEEDED: Nested payload depth exceeds safe limit');
   }
 
-  const sanitized = {
-    schemaVersion: String(raw.schemaVersion || 'tower-telemetry/v3'),
-    isMock: Boolean(raw.isMock),
-    dataMode: raw.isMock ? 'mock' : 'real',
-    sourceLabel: String(raw.sourceLabel || ''),
-    syncedAt: raw.syncedAt || raw.generatedAt || null,
-    generatedAt: raw.generatedAt || null,
-    preservedReleases: Array.isArray(raw.preservedReleases)
-      ? raw.preservedReleases.map((r) => ({
-          tag: String(r.tag || ''),
-          sha: r.sha ? String(r.sha) : null,
-          branch: r.branch ? String(r.branch) : null,
-          updatedAt: r.updatedAt || null
-        }))
-      : [],
-    preservedRelease: raw.preservedRelease
-      ? {
-          tag: String(raw.preservedRelease.tag || ''),
-          sha: raw.preservedRelease.sha ? String(raw.preservedRelease.sha) : null,
-          branch: raw.preservedRelease.branch ? String(raw.preservedRelease.branch) : null,
-          source: raw.preservedRelease.source ? String(raw.preservedRelease.source) : null,
-          updatedAt: raw.preservedRelease.updatedAt || null
-        }
-      : null,
-    connection: raw.connection
-      ? {
-          liveConnected: Boolean(raw.connection.liveConnected),
-          liveError: raw.connection.liveError ? String(raw.connection.liveError) : null,
-          sourceLabel: String(raw.connection.sourceLabel || ''),
-          fetchedAt: raw.connection.fetchedAt || null,
-          syncedAt: raw.connection.syncedAt || null,
-          notModifiedCount: Number(raw.connection.notModifiedCount || 0),
-          rateLimit: raw.connection.rateLimit
-            ? {
-                status: String(raw.connection.rateLimit.status || 'unknown'),
-                remainingLabel: String(raw.connection.rateLimit.remainingLabel || '未知'),
-                usedPercent:
-                  typeof raw.connection.rateLimit.usedPercent === 'number'
-                    ? raw.connection.rateLimit.usedPercent
-                    : null,
-                limit:
-                  typeof raw.connection.rateLimit.limit === 'number'
-                    ? raw.connection.rateLimit.limit
-                    : null,
-                remaining:
-                  typeof raw.connection.rateLimit.remaining === 'number'
-                    ? raw.connection.rateLimit.remaining
-                    : null,
-                resetAt:
-                  typeof raw.connection.rateLimit.resetAt === 'number'
-                    ? raw.connection.rateLimit.resetAt
-                    : null,
-                display: String(raw.connection.rateLimit.display || '未知'),
-                source: String(raw.connection.rateLimit.source || 'GitHub REST API'),
-                updatedAt: raw.connection.rateLimit.updatedAt || null
-              }
-            : null
-        }
-      : null,
-    reviewHandoff: raw.reviewHandoff
-      ? {
-          protocol: String(raw.reviewHandoff.protocol || 'ai-relay/v1'),
-          issueNumber: raw.reviewHandoff.issueNumber ?? null,
-          issueUrl: raw.reviewHandoff.issueUrl ? String(raw.reviewHandoff.issueUrl) : null,
-          issueState: raw.reviewHandoff.issueState ? String(raw.reviewHandoff.issueState) : null,
-          taskId: raw.reviewHandoff.taskId ? String(raw.reviewHandoff.taskId) : null,
-          dispatchedAt: raw.reviewHandoff.dispatchedAt || null,
-          expiresAt: raw.reviewHandoff.expiresAt || null,
-          isExpired: Boolean(raw.reviewHandoff.isExpired),
-          commentsCount: Number(raw.reviewHandoff.commentsCount || 0),
-          duplicateRepliesIgnored: Number(raw.reviewHandoff.duplicateRepliesIgnored || 0),
-          expiredRepliesRejected: Number(raw.reviewHandoff.expiredRepliesRejected || 0),
-          ackStatus: String(raw.reviewHandoff.ackStatus || 'PENDING_ACK'),
-          receptionMode: String(raw.reviewHandoff.receptionMode || 'unreceived'),
-          verifiedVerdict: raw.reviewHandoff.verifiedVerdict || null,
-          blockerReason: raw.reviewHandoff.blockerReason ? String(raw.reviewHandoff.blockerReason) : null,
-          source: raw.reviewHandoff.source ? String(raw.reviewHandoff.source) : null,
-          updatedAt: raw.reviewHandoff.updatedAt || null
-        }
-      : null,
-    floors: Array.isArray(raw.floors) ? raw.floors.map(sanitizeFloor).filter(Boolean) : [],
-    tasks: Array.isArray(raw.tasks) ? raw.tasks.map(sanitizeTask).filter(Boolean) : []
-  };
+  if (schema.kind === 'object') {
+    if (!isPlainObject(raw)) {
+      return schema.nullable ? null : schema.defaultValue ? sanitizeBySchema(schema.defaultValue, schema, depth + 1) : null;
+    }
+    const out = {};
+    for (const [key, fieldSpec] of Object.entries(schema.fields)) {
+      const val = Object.prototype.hasOwnProperty.call(raw, key) ? raw[key] : undefined;
+      if (fieldSpec.kind === 'object' || fieldSpec.kind === 'array') {
+        out[key] = sanitizeBySchema(val, fieldSpec, depth + 1);
+      } else {
+        out[key] = sanitizeScalar(val, fieldSpec);
+      }
+    }
+    return out;
+  }
+
+  if (schema.kind === 'array') {
+    if (!Array.isArray(raw)) return [];
+    const maxItems = schema.maxItems ?? 100;
+    const out = [];
+    for (const item of raw.slice(0, maxItems)) {
+      const cleanItem = sanitizeBySchema(item, schema.itemSchema, depth + 1);
+      if (cleanItem !== null) out.push(cleanItem);
+    }
+    return out;
+  }
+
+  return sanitizeScalar(raw, schema);
+}
+
+const RELEASE_SCHEMA = {
+  kind: 'object',
+  nullable: true,
+  fields: {
+    tag: { kind: 'string', maxLen: 32, fallback: '' },
+    sha: { kind: 'sha', fallback: null },
+    branch: { kind: 'string', maxLen: 64, fallback: null },
+    source: { kind: 'string', maxLen: 120, fallback: null },
+    updatedAt: { kind: 'iso', fallback: null }
+  }
+};
+
+const RATE_LIMIT_SCHEMA = {
+  kind: 'object',
+  nullable: true,
+  fields: {
+    status: { kind: 'enum', values: ['known', 'unknown', 'not_applicable'], fallback: 'unknown' },
+    remainingLabel: { kind: 'string', maxLen: 48, fallback: '未知' },
+    usedPercent: { kind: 'number', min: 0, max: 100, fallback: null },
+    limit: { kind: 'number', min: 0, max: 1000000, fallback: null },
+    remaining: { kind: 'number', min: 0, max: 1000000, fallback: null },
+    resetAt: { kind: 'number', min: 0, fallback: null },
+    display: { kind: 'string', maxLen: 160, fallback: '未知' },
+    source: { kind: 'string', maxLen: 120, fallback: 'GitHub REST API' },
+    updatedAt: { kind: 'iso', fallback: null }
+  }
+};
+
+const CONNECTION_SCHEMA = {
+  kind: 'object',
+  nullable: true,
+  fields: {
+    liveConnected: { kind: 'boolean', fallback: false },
+    liveError: { kind: 'string', maxLen: 180, fallback: null },
+    sourceLabel: { kind: 'string', maxLen: 140, fallback: '' },
+    fetchedAt: { kind: 'iso', fallback: null },
+    syncedAt: { kind: 'iso', fallback: null },
+    notModifiedCount: { kind: 'number', min: 0, max: 100000, fallback: 0 },
+    rateLimit: RATE_LIMIT_SCHEMA
+  }
+};
+
+const RECEPTION_MODES = [
+  'auto_scheduled',
+  'auto_claimed_unverified',
+  'manual_github',
+  'manual_external',
+  'unreceived',
+  'expired_unreceived',
+  'closed_unverified',
+  'not_applicable'
+];
+
+const ACK_STATES = ['ACKED', 'PENDING_ACK', 'EXPIRED', 'UNVERIFIED', 'NONE'];
+
+const REVIEW_HANDOFF_SCHEMA = {
+  kind: 'object',
+  nullable: true,
+  fields: {
+    protocol: { kind: 'string', maxLen: 32, fallback: 'ai-relay/v1' },
+    issueNumber: { kind: 'number', min: 1, max: 1000000, fallback: null },
+    issueUrl: { kind: 'url', maxLen: 260, fallback: null },
+    issueState: { kind: 'enum', values: ['open', 'closed'], fallback: 'open' },
+    taskId: { kind: 'string', maxLen: 64, fallback: null },
+    dispatchedAt: { kind: 'iso', fallback: null },
+    expiresAt: { kind: 'iso', fallback: null },
+    isExpired: { kind: 'boolean', fallback: false },
+    commentsCount: { kind: 'number', min: 0, max: 10000, fallback: 0 },
+    duplicateRepliesIgnored: { kind: 'number', min: 0, max: 10000, fallback: 0 },
+    expiredRepliesRejected: { kind: 'number', min: 0, max: 10000, fallback: 0 },
+    untrustedRepliesRejected: { kind: 'number', min: 0, max: 10000, fallback: 0 },
+    invalidRepliesRejected: { kind: 'number', min: 0, max: 10000, fallback: 0 },
+    ackStatus: { kind: 'enum', values: ACK_STATES, fallback: 'PENDING_ACK' },
+    receptionMode: { kind: 'enum', values: RECEPTION_MODES, fallback: 'unreceived' },
+    scheduleEvidenceNote: { kind: 'string', maxLen: 220, fallback: null },
+    verifiedVerdict: { kind: 'enum', values: ['PASS', '有條件通過', 'FAIL'], fallback: null },
+    blockerReason: { kind: 'string', maxLen: 260, fallback: null },
+    source: { kind: 'string', maxLen: 140, fallback: null },
+    updatedAt: { kind: 'iso', fallback: null }
+  }
+};
+
+const CURRENT_TASK_SCHEMA = {
+  kind: 'object',
+  nullable: true,
+  fields: {
+    id: { kind: 'string', maxLen: 64, fallback: null },
+    title: { kind: 'string', maxLen: 180, fallback: '' },
+    progress: { kind: 'number', min: 0, max: 100, fallback: null },
+    sha: { kind: 'sha', fallback: null },
+    startedAt: { kind: 'iso', fallback: null },
+    lastActivityAt: { kind: 'iso', fallback: null },
+    lastProgressAt: { kind: 'iso', fallback: null },
+    source: { kind: 'string', maxLen: 140, fallback: null },
+    updatedAt: { kind: 'iso', fallback: null }
+  }
+};
+
+const QUOTA_SCHEMA = {
+  kind: 'object',
+  nullable: false,
+  defaultValue: { status: 'unknown', isAvailable: false, usedPercent: null, remainingLabel: '未知', display: '未知' },
+  fields: {
+    status: { kind: 'enum', values: ['known', 'unknown', 'not_applicable'], fallback: 'unknown' },
+    isAvailable: { kind: 'boolean', fallback: false },
+    usedPercent: { kind: 'number', min: 0, max: 100, fallback: null },
+    remainingLabel: { kind: 'string', maxLen: 48, fallback: '未知' },
+    display: { kind: 'string', maxLen: 180, fallback: '未知' },
+    legalNote: { kind: 'string', maxLen: 200, fallback: null },
+    source: { kind: 'string', maxLen: 120, fallback: null },
+    updatedAt: { kind: 'iso', fallback: null }
+  }
+};
+
+const DATA_SOURCE_SCHEMA = {
+  kind: 'object',
+  nullable: false,
+  defaultValue: { label: '未串接外部來源', type: 'unconnected', updatedAt: null },
+  fields: {
+    label: { kind: 'string', maxLen: 140, fallback: '未標示來源' },
+    type: { kind: 'string', maxLen: 48, fallback: 'unknown' },
+    updatedAt: { kind: 'iso', fallback: null }
+  }
+};
+
+const FLOOR_SCHEMA = {
+  kind: 'object',
+  nullable: true,
+  fields: {
+    floor: { kind: 'number', min: 1, max: 7, fallback: 1 },
+    id: { kind: 'string', maxLen: 32, fallback: 'unknown' },
+    name: { kind: 'string', maxLen: 48, fallback: '未知' },
+    roomTitle: { kind: 'string', maxLen: 64, fallback: '辦公室' },
+    role: { kind: 'string', maxLen: 80, fallback: '' },
+    status: { kind: 'enum', values: ['working', 'idle', 'blocked', 'error', 'no_data'], fallback: 'no_data' },
+    avatarTheme: { kind: 'string', maxLen: 32, fallback: 'grok' },
+    roomTheme: { kind: 'string', maxLen: 32, fallback: 'bunker' },
+    dataMode: { kind: 'enum', values: ['real', 'mock'], fallback: 'real' },
+    ackStatus: { kind: 'enum', values: ACK_STATES, fallback: 'NONE' },
+    commitSha: { kind: 'sha', fallback: null },
+    currentTask: CURRENT_TASK_SCHEMA,
+    workMinutesToday: { kind: 'number', min: 0, max: 1440, fallback: null },
+    githubLastActivityAt: { kind: 'iso', fallback: null },
+    aiHeartbeatAt: { kind: 'iso', fallback: null },
+    lastHeartbeat: { kind: 'iso', fallback: null },
+    lastActivityAt: { kind: 'iso', fallback: null },
+    latestOutcome: { kind: 'string', maxLen: 220, fallback: null },
+    blockerReason: { kind: 'string', maxLen: 260, fallback: null },
+    acceptanceResult: { kind: 'string', maxLen: 48, fallback: '未知' },
+    quota: QUOTA_SCHEMA,
+    completedTodayCount: { kind: 'number', min: 0, max: 10000, fallback: null },
+    passRatePercent: { kind: 'number', min: 0, max: 100, fallback: null },
+    passSampleCount: { kind: 'number', min: 0, max: 10000, fallback: 0 },
+    passScopeLabel: { kind: 'string', maxLen: 180, fallback: null },
+    dataSource: DATA_SOURCE_SCHEMA
+  }
+};
+
+const TASK_SCHEMA = {
+  kind: 'object',
+  nullable: true,
+  fields: {
+    id: { kind: 'string', maxLen: 64, fallback: null },
+    title: { kind: 'string', maxLen: 180, fallback: '' },
+    ownerFloor: { kind: 'number', min: 1, max: 7, fallback: 5 },
+    ownerName: { kind: 'string', maxLen: 48, fallback: '' },
+    state: {
+      kind: 'enum',
+      values: ['in_progress', 'completed', 'blocked', 'error', 'closed_unverified'],
+      fallback: 'blocked'
+    },
+    ack: { kind: 'enum', values: ACK_STATES, fallback: 'NONE' },
+    receptionMode: { kind: 'enum', values: RECEPTION_MODES, fallback: 'not_applicable' },
+    progress: { kind: 'number', min: 0, max: 100, fallback: null },
+    sha: { kind: 'sha', fallback: null },
+    deliverable: { kind: 'string', maxLen: 260, fallback: null },
+    blocker: { kind: 'string', maxLen: 260, fallback: null },
+    acceptance: { kind: 'string', maxLen: 48, fallback: '待驗收' },
+    updatedAt: { kind: 'iso', fallback: null },
+    source: { kind: 'string', maxLen: 160, fallback: null },
+    sourceUpdatedAt: { kind: 'iso', fallback: null }
+  }
+};
+
+const SNAPSHOT_SCHEMA = {
+  kind: 'object',
+  nullable: false,
+  fields: {
+    schemaVersion: { kind: 'string', maxLen: 32, fallback: 'tower-telemetry/v3.1' },
+    isMock: { kind: 'boolean', fallback: false },
+    dataMode: { kind: 'enum', values: ['real', 'mock'], fallback: 'real' },
+    sourceLabel: { kind: 'string', maxLen: 160, fallback: '' },
+    syncedAt: { kind: 'iso', fallback: null },
+    generatedAt: { kind: 'iso', fallback: null },
+    preservedReleases: { kind: 'array', maxItems: 10, itemSchema: RELEASE_SCHEMA },
+    preservedRelease: RELEASE_SCHEMA,
+    connection: CONNECTION_SCHEMA,
+    reviewHandoff: REVIEW_HANDOFF_SCHEMA,
+    floors: { kind: 'array', maxItems: 7, itemSchema: FLOOR_SCHEMA },
+    tasks: { kind: 'array', maxItems: 50, itemSchema: TASK_SCHEMA }
+  }
+};
+
+/**
+ * Recursively whitelist-filter & type-validate an entire public snapshot,
+ * then verify via sanitizer blocklist as defense-in-depth.
+ */
+export function sanitizePublicSnapshot(raw) {
+  if (!isPlainObject(raw)) {
+    throw new Error('INVALID_SNAPSHOT: Snapshot must be a plain object');
+  }
+
+  const sanitized = sanitizeBySchema(raw, SNAPSHOT_SCHEMA, 0);
+  sanitized.dataMode = sanitized.isMock ? 'mock' : 'real';
 
   assertPublicSafePayload(sanitized);
   return sanitized;

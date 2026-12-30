@@ -39,15 +39,22 @@ for (const iss of issues) {
 const latestCommit = commits[0] || null;
 const v01Tag = tags.find((t) => t.name === 'v0.1.0') || null;
 const v02Tag = tags.find((t) => t.name === 'v0.2.0') || null;
+const v03Tag = tags.find((t) => t.name === 'v0.3.0') || null;
 
 const baseSnapshot = {
-  schemaVersion: 'tower-telemetry/v3',
+  schemaVersion: 'tower-telemetry/v3.1',
   isMock: false,
   dataMode: 'real',
   sourceLabel: `真實資料同步快照（${REPO}）`,
   syncedAt,
   generatedAt: syncedAt,
   preservedReleases: [
+    {
+      tag: 'v0.3.0',
+      sha: v03Tag?.commit?.sha || '710da5700496a2de13428eee443aa6454f6e8f81',
+      branch: 'release/v0.3',
+      updatedAt: syncedAt
+    },
     {
       tag: 'v0.2.0',
       sha: v02Tag?.commit?.sha || 'abcaf3ed101d4bd2aa76f321385242f19136f8c3',

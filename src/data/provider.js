@@ -20,9 +20,9 @@ export const GITHUB_API_BASE = `https://api.github.com/repos/${GITHUB_REPO}`;
  * - Zero duplicate task counting (`deduplicateTasks`).
  * - Zero mock data mixing.
  */
-export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetchedAtIso) {
+export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetchedAtIso, options = {}) {
   const snapshot = structuredClone(baseSnapshot);
-  snapshot.schemaVersion = 'tower-telemetry/v3';
+  snapshot.schemaVersion = 'tower-telemetry/v3.1';
   snapshot.isMock = false;
   snapshot.dataMode = 'real';
   snapshot.generatedAt = fetchedAtIso;
@@ -50,16 +50,18 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     rateLimit: formatGitHubRateQuota(rateLimit)
   };
 
-  // Preserve V0.1 & V0.2 release tags
+  // Preserve V0.3, V0.2 & V0.1 release tags
   const preservedList = [];
-  for (const tagName of ['v0.2.0', 'v0.1.0']) {
+  for (const tagName of ['v0.3.0', 'v0.2.0', 'v0.1.0']) {
     const liveTag = tags.find((t) => t.name === tagName);
     const baseTag = (baseSnapshot.preservedReleases || []).find((r) => r.tag === tagName);
     if (liveTag || baseTag) {
+      const branchName =
+        tagName === 'v0.3.0' ? 'release/v0.3' : tagName === 'v0.2.0' ? 'release/v0.2' : 'release/v0.1';
       preservedList.push({
         tag: tagName,
         sha: liveTag?.commit?.sha || baseTag?.sha || null,
-        branch: tagName === 'v0.2.0' ? 'release/v0.2' : 'release/v0.1',
+        branch: branchName,
         updatedAt: fetchedAtIso
       });
     }
@@ -95,7 +97,7 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     }
   }
 
-  // Evaluate real GitHub Issues + Comments via unified ai-relay/v1 lifecycle engine
+  // Evaluate real GitHub Issues + Comments via hardened ai-relay/v1 lifecycle engine
   const fetchedMs = Date.parse(fetchedAtIso) || Date.now();
   const realIssues = issues
     .filter((item) => !item.pull_request)
@@ -108,7 +110,7 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
 
   for (const iss of realIssues) {
     const issueComments = commentsByIssue[iss.number] || [];
-    const evalInfo = evaluateRelayIssue(iss, issueComments, fetchedMs);
+    const evalInfo = evaluateRelayIssue(iss, issueComments, fetchedMs, options);
 
     dynamicTasks.push({
       id: evalInfo.taskId,
@@ -118,7 +120,8 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       state: evalInfo.taskState,
       ack: evalInfo.ackStatus,
       receptionMode: evalInfo.receptionMode,
-      progress: evalInfo.taskState === 'completed' ? 100 : null, // P2: unknown progress remains null
+      // STRICT: only genuinely verified completed tasks get progress=100; closed_unverified stays null!
+      progress: evalInfo.taskState === 'completed' ? 100 : null,
       sha: latestCommit?.sha || snapshot.preservedRelease?.sha || null,
       deliverable: evalInfo.issueUrl,
       blocker: evalInfo.blockerReason,
@@ -196,6 +199,10 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
           lastActivityAt: latestRelay.updatedAt,
           lastProgressAt: null
         };
+      } else if (latestRelay.taskState === 'closed_unverified') {
+        floor.status = 'blocked';
+        floor.blockerReason = latestRelay.blockerReason;
+        floor.currentTask = null;
       } else {
         floor.status = 'blocked';
         floor.blockerReason = latestRelay.blockerReason;
@@ -225,8 +232,11 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       commentsCount: latestReviewHandoff.commentsCount,
       duplicateRepliesIgnored: latestReviewHandoff.duplicateRepliesIgnored,
       expiredRepliesRejected: latestReviewHandoff.expiredRepliesRejected,
+      untrustedRepliesRejected: latestReviewHandoff.untrustedRepliesRejected,
+      invalidRepliesRejected: latestReviewHandoff.invalidRepliesRejected,
       ackStatus: latestReviewHandoff.ackStatus,
       receptionMode: latestReviewHandoff.receptionMode,
+      scheduleEvidenceNote: latestReviewHandoff.scheduleEvidenceNote,
       verifiedVerdict: latestReviewHandoff.verifiedVerdict,
       blockerReason: latestReviewHandoff.blockerReason,
       source: `GitHub Issues API (${GITHUB_REPO} #${latestReviewHandoff.issueNumber})`,
