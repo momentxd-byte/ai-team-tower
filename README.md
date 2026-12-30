@@ -1,2 +1,35 @@
-# ai-team-tower
-AI Team Tower — 2.5D architectural cutaway PWA command headquarters for managing your AI team (Traditional Chinese, mobile-first, mock data v1 with pluggable data adapter).
+# AI Team Tower
+
+**AI Team Tower** 是一款專為手機優先打造的 **2.5D 科技辦公大樓剖面式 AI 團隊戰情 PWA**，支援 Android（Chrome / Edge）與 iOS（Safari）加入手機主畫面，以獨立 App 模式啟動與離線快取更新。
+
+## 樓層配置（7F–1F）
+
+| 樓層 | 辦公室名稱 | 角色職責 |
+| :--- | :--- | :--- |
+| **7F** | 老闆專屬辦公室（使用者） | 總決策與最終驗收 |
+| **6F** | Dot 總控室 | 中央調度與跨專案監控 |
+| **5F** | Antigravity 自主開發室 | 雲端全端自主開發與測試 |
+| **4F** | Muse（Karina）產品開發室 | 產品介面設計與體驗打磨 |
+| **3F** | ChatGPT 審查室 | 獨立技術審查與品質稽核 |
+| **2F** | Gemini Helium 技術顧問室 | 系統架構顧問與效能診斷 |
+| **1F** | Grok Build 備援室 | 快速備援建置與緊急支援 |
+
+## 核心功能與誠實原則
+
+- **2.5D 模擬經營剖面與 5 種角色動畫**：
+  - `working`（工作中）：操作電腦打字與螢幕程式流動
+  - `idle`（待命中）：休息走動與咖啡熱氣（**待命不等於偷懶**）
+  - `blocked`（阻塞中）：橘色警示標誌與待命姿態
+  - `error`（異常）：紅色警示燈與檢修反應
+  - `no_data`（無資料）：低飽和灰色離線態（**絕不偽造進度、心跳或額度**）
+- **疑似停滯判定**：僅在「存在進行中任務且逾 30 分鐘無進展」時標記 `疑似停滯`。
+- **頂樓總覽 + 4 大底部導覽**：總部、任務、監控（內建本機動畫預覽器）、績效。
+- **深淺色模式 & PWA 更新機制**：支援手動切換與系統偏好、離線快取、版本更新提示條與一鍵套用（`SKIP_WAITING`）。
+- **資料串接介面**：第一版明確標示使用 `MockTowerProvider`（模擬資料 v1），已於 `src/data/provider.js` 預留 `RemoteJsonProvider` 串接介面（`tower-telemetry/v1`）。
+
+## 本機執行與測試
+
+```bash
+npm test          # 執行資料規則與停滯判定單元測試
+npm run serve     # 啟動本機預覽伺服器 (http://127.0.0.1:4173)
+```

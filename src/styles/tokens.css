@@ -1,0 +1,117 @@
+/* AI Team Tower — Curated Architectural Design Tokens (Light & Dark) */
+/* Strictly avoids purple-on-dark, grid overlays, and harsh neon borders */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Sky & Canvas */
+  --bg-sky-top: #dce8f4;
+  --bg-sky-bottom: #f3f6fa;
+  --surface-page: #f4f6f9;
+  --surface-card: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-subtle: #edf2f7;
+  --surface-sheet: #ffffff;
+
+  /* Ink & Typography */
+  --ink-primary: #142030;
+  --ink-secondary: #42546a;
+  --ink-muted: #697b90;
+  --ink-on-accent: #ffffff;
+
+  /* Borders & Dividers */
+  --border-subtle: rgba(20, 32, 48, 0.09);
+  --border-strong: rgba(20, 32, 48, 0.16);
+
+  /* Architectural Building Frame */
+  --tower-shell: #2c3a4d;
+  --tower-shell-inner: #3a4a60;
+  --tower-beam: #222f40;
+  --tower-roof-cap: #1d2939;
+  --tower-elevator-track: #d9e3ee;
+  --tower-elevator-car: #ffffff;
+  --tower-shadow: 0 18px 40px -16px rgba(17, 30, 48, 0.24);
+
+  /* Semantic Status Palette (Harmonious HSL) */
+  --accent-primary: #0f766e;
+  --accent-primary-soft: rgba(15, 118, 110, 0.12);
+  --accent-sky: #0284c7;
+
+  --status-ok: #0d9468;
+  --status-ok-bg: rgba(13, 148, 104, 0.12);
+  --status-idle: #2563eb;
+  --status-idle-bg: rgba(37, 99, 235, 0.11);
+  --status-warn: #d97706;
+  --status-warn-bg: rgba(217, 119, 6, 0.14);
+  --status-danger: #dc2626;
+  --status-danger-bg: rgba(220, 38, 38, 0.13);
+  --status-muted: #64748b;
+  --status-muted-bg: rgba(100, 116, 139, 0.13);
+
+  /* Glass Chrome */
+  --chrome-bg: rgba(247, 250, 253, 0.88);
+  --backdrop: rgba(12, 21, 34, 0.48);
+
+  /* Typography & Radii */
+  --font-sans: "Noto Sans TC", -apple-system, BlinkMacSystemFont, "PingFang TC", "Microsoft JhengHei", sans-serif;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-xl: 24px;
+  --nav-height: 64px;
+  --header-height: 58px;
+  --max-app-width: 460px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Twilight Studio Sky & Surfaces (Steel Blue / Slate — NO Purple) */
+  --bg-sky-top: #09111c;
+  --bg-sky-bottom: #111d2e;
+  --surface-page: #0d1624;
+  --surface-card: #152234;
+  --surface-elevated: #1a2a40;
+  --surface-subtle: #1d2d44;
+  --surface-sheet: #132032;
+
+  /* Ink */
+  --ink-primary: #ecf2f9;
+  --ink-secondary: #a8bbd1;
+  --ink-muted: #7890aa;
+  --ink-on-accent: #07151a;
+
+  /* Borders */
+  --border-subtle: rgba(196, 219, 245, 0.10);
+  --border-strong: rgba(196, 219, 245, 0.18);
+
+  /* Architectural Building Frame */
+  --tower-shell: #101b2a;
+  --tower-shell-inner: #1d2c42;
+  --tower-beam: #0b131e;
+  --tower-roof-cap: #162437;
+  --tower-elevator-track: #0f1a29;
+  --tower-elevator-car: #243751;
+  --tower-shadow: 0 22px 48px -14px rgba(0, 0, 0, 0.62);
+
+  /* Semantic Status Palette */
+  --accent-primary: #2dd4bf;
+  --accent-primary-soft: rgba(45, 212, 191, 0.15);
+  --accent-sky: #38bdf8;
+
+  --status-ok: #34d399;
+  --status-ok-bg: rgba(52, 211, 153, 0.16);
+  --status-idle: #60a5fa;
+  --status-idle-bg: rgba(96, 165, 250, 0.16);
+  --status-warn: #f59e0b;
+  --status-warn-bg: rgba(245, 158, 11, 0.18);
+  --status-danger: #f87171;
+  --status-danger-bg: rgba(248, 113, 113, 0.18);
+  --status-muted: #94a3b8;
+  --status-muted-bg: rgba(148, 163, 184, 0.16);
+
+  /* Glass Chrome */
+  --chrome-bg: rgba(13, 22, 36, 0.90);
+  --backdrop: rgba(3, 8, 16, 0.68);
+}
