@@ -36,8 +36,8 @@ export const QUOTA_POLICY_MATRIX = Object.freeze([
     name: 'Dot',
     floor: 6,
     officialApiAvailable: false,
-    method: '尚未串接合法配額來源',
-    legalNote: '目前未配置可授權存取之總控端點，不偽造額度。'
+    method: '僅 Issue #8 單次唯讀監控報告（無配額查詢 API）',
+    legalNote: '無公開配額端點，不偽造額度；且未開放 Dot 派工或 24 小時持續監控。'
   },
   {
     id: 'muse',
@@ -96,6 +96,9 @@ export function formatGitHubRateQuota(rateInfo) {
     return {
       status: 'unknown',
       remainingLabel: '未知',
+      limit: null,
+      remaining: null,
+      resetAt: null,
       display: '尚未取得 GitHub API Rate Limit',
       source: 'GitHub REST API',
       updatedAt: null
@@ -103,11 +106,17 @@ export function formatGitHubRateQuota(rateInfo) {
   }
 
   const pct = rateInfo.limit > 0 ? Math.round((rateInfo.remaining / rateInfo.limit) * 100) : 0;
-  const resetStr = rateInfo.resetAt ? new Date(rateInfo.resetAt).toLocaleTimeString('zh-TW', { hour12: false }) : '—';
+  const resetAt = typeof rateInfo.resetAt === 'number' && Number.isFinite(rateInfo.resetAt) ? rateInfo.resetAt : null;
+  const resetStr = resetAt
+    ? new Date(resetAt).toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false })
+    : '—';
   return {
     status: 'known',
     remainingLabel: `${rateInfo.remaining}/${rateInfo.limit}`,
     usedPercent: 100 - pct,
+    limit: rateInfo.limit,
+    remaining: rateInfo.remaining,
+    resetAt,
     display: `剩餘 ${rateInfo.remaining} / ${rateInfo.limit}（${pct}%，重置 ${resetStr}）`,
     source: rateInfo.source || 'GitHub REST API 回應標頭',
     updatedAt: rateInfo.updatedAt || null

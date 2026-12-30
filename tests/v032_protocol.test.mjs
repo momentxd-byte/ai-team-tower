@@ -549,7 +549,8 @@ test('V0.3.2 Review Fix 1: Non-relay issue validates direction & executed_at bou
   assert.equal(afterAuthor.authorDeliveryReceived, true);
   assert.equal(afterAuthor.nonRelayReviewReceived, false);
   assert.equal(afterAuthor.verifiedVerdict, null);
-  assert.equal(afterAuthor.taskState, 'in_progress');
+  // V0.3.3 Requirement 3: Delivered candidate awaiting review MUST be awaiting_review, NEVER in_progress!
+  assert.equal(afterAuthor.taskState, 'awaiting_review');
   assert.equal(afterAuthor.acceptance, '作者已交付（待獨立審查）');
 
   // Independent reviewer reply without nonce (`chatgpt-external -> antigravity-remote`) is separated & NEVER strict relay PASS

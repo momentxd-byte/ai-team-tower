@@ -96,6 +96,15 @@ export function evaluateStallStatus(agent, nowMs = Date.now()) {
     };
   }
 
+  // V0.3.3: Delivered candidate awaiting independent review is NOT running and NOT stalled
+  if (agent.currentTask?.state === 'awaiting_review' || agent.reviewPending === true) {
+    return {
+      isStalled: false,
+      code: 'AWAITING_REVIEW',
+      reason: '作者已交付最新候選版本，目前等待獨立審查（非執行中、不計入執行停滯）'
+    };
+  }
+
   if (agent.status === 'blocked') {
     return {
       isStalled: false,
@@ -273,14 +282,23 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
       });
     } else if (floor.status === 'blocked') {
       const isWaiting = floor.ackStatus === 'PENDING_ACK';
+      const isAwaitingReview = floor.currentTask?.state === 'awaiting_review' || floor.reviewPending === true;
       alerts.push({
         severity: 'blocked',
         floorNumber: floor.floor,
         agentName: floor.name,
         title: isWaiting
           ? `${floor.floor}F ${floor.name} 等待接收（未 ACK）`
-          : `${floor.floor}F ${floor.name} 阻塞中`,
-        detail: floor.blockerReason || (isWaiting ? '已派工，等待可信 ACK 回覆' : '等待依賴解除')
+          : isAwaitingReview
+            ? `${floor.floor}F ${floor.name} 待獨立審查`
+            : `${floor.floor}F ${floor.name} 阻塞中`,
+        detail:
+          floor.blockerReason ||
+          (isWaiting
+            ? '已派工，等待可信 ACK 回覆'
+            : isAwaitingReview
+              ? '作者已交付候選版本，待獨立審查驗收（非執行中）'
+              : '等待依賴解除')
       });
     }
     if (stall.isStalled) {
@@ -299,6 +317,7 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
     (t) =>
       t.state === 'in_progress' ||
       t.state === 'pending_ack' ||
+      t.state === 'awaiting_review' ||
       t.state === 'blocked' ||
       t.state === 'error'
   ).length;

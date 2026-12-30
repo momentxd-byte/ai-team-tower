@@ -7,6 +7,7 @@ import {
   formatTimestampTpe,
   formatShortSha
 } from '../data/statusRules.js';
+import { isAllowedPublicUrl } from '../data/whitelist.js';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -19,8 +20,150 @@ function escapeHtml(str) {
 function acceptanceTone(result) {
   if (result === 'PASS') return 'ok';
   if (result === 'FAIL' || result === 'BLOCKED') return 'danger';
-  if (result === '待驗收' || result === '有條件通過') return 'warn';
+  if (
+    result === '待驗收' ||
+    result === '有條件通過' ||
+    String(result || '').includes('NOT RUN') ||
+    String(result || '').includes('待獨立審查')
+  ) {
+    return 'warn';
+  }
   return '';
+}
+
+function verdictTone(verdict) {
+  if (verdict === 'PASS') return 'ok';
+  if (verdict === 'FAIL') return 'danger';
+  return 'warn';
+}
+
+function formatEvidenceLinkLabel(url) {
+  const mComment = String(url).match(/\/issues\/(\d+)#issuecomment-(\d+)$/);
+  if (mComment) return `Issue #${mComment[1]} 留言 ${mComment[2]}`;
+  const mIssue = String(url).match(/\/issues\/(\d+)$/);
+  if (mIssue) return `Issue #${mIssue[1]}`;
+  return '公開證據連結';
+}
+
+function renderDotMonitorSection(dot, nowMs) {
+  if (!dot) return '';
+  const isOk = dot.state === 'valid' || dot.state === 'stale';
+  const freshnessTone =
+    dot.freshnessState === 'fresh'
+      ? 'ok'
+      : dot.freshnessState === 'aging'
+        ? 'idle'
+        : dot.freshnessState === 'stale'
+          ? 'warn'
+          : 'danger';
+
+  const safeCommentLink =
+    dot.commentUrl && isAllowedPublicUrl(dot.commentUrl)
+      ? `<a href="${escapeHtml(dot.commentUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);text-decoration:underline;word-break:break-all;">Issue #${dot.issueNumber} Comment ${dot.commentId}</a>`
+      : `Issue #${dot.issueNumber}${dot.commentId ? ` Comment ${dot.commentId}` : ''}`;
+
+  return `
+    <div id="dot-monitor-panel" style="margin-top:12px;">
+      <div class="section-head" style="margin-bottom:8px;">
+        <h3 class="section-title" style="font-size:14.5px;">6F Dot 唯讀監控報告（${escapeHtml(dot.schema)}）</h3>
+        <span class="status-pill" data-tone="${freshnessTone}">${escapeHtml(dot.state === 'valid' ? '單次查核' : dot.state === 'stale' ? '已過期' : dot.state === 'invalid' ? '無效拒收' : '缺資料')}</span>
+      </div>
+
+      <div class="honesty-note" style="margin-bottom:10px;">
+        <strong>誠實標示：</strong>${escapeHtml(dot.executionLabel)} · <strong>持續監控：${escapeHtml(dot.continuousMonitoringStatus || 'NOT RUN')}</strong> · 不宣稱 24 小時在線，亦不得把查核時間或 GitHub 寫入時間當作即時心跳；未開放 Dot 派工。
+      </div>
+
+      <div class="detail-list">
+        <div class="detail-cell">
+          <p class="detail-key">實際查核時間（observed_at）</p>
+          <p class="detail-val tabular">${dot.observedAt ? formatTimestampTpe(dot.observedAt) : '缺資料'}</p>
+          <p class="source-meta tabular" style="margin:2px 0 0;">${dot.observedAt ? `${formatRelativeTime(dot.observedAt, nowMs)} · ${escapeHtml(dot.observedAt)}` : '無合法查核時間'}</p>
+        </div>
+
+        <div class="detail-cell">
+          <p class="detail-key">GitHub 寫入時間（非心跳）</p>
+          <p class="detail-val tabular">${dot.githubWrittenAt ? formatTimestampTpe(dot.githubWrittenAt) : '缺資料'}</p>
+          <p class="source-meta tabular" style="margin:2px 0 0;">${dot.githubWrittenAt ? `${formatRelativeTime(dot.githubWrittenAt, nowMs)} · ${escapeHtml(dot.githubWrittenAt)}` : '尚未寫入'}</p>
+        </div>
+
+        <div class="detail-cell full">
+          <p class="detail-key">資料新鮮度與連線型態</p>
+          <p class="detail-val ${dot.state === 'stale' || dot.state === 'invalid' ? 'warn' : ''}">${escapeHtml(dot.freshnessLabel)}</p>
+          <p class="source-meta" style="margin:2px 0 0;">
+            來源：${safeCommentLink} · 持續監控：<strong>${escapeHtml(dot.continuousMonitoringStatus || 'NOT RUN')}</strong>${dot.isOfflineSnapshot ? ' · 目前為離線／快取快照' : ''}
+          </p>
+        </div>
+
+        <div class="detail-cell full">
+          <p class="detail-key">監控範圍與總判定</p>
+          <p class="detail-val">${escapeHtml(dot.scope || '缺資料')}</p>
+          <p class="source-meta tabular" style="margin:3px 0 0;">
+            報告判定：<strong>${escapeHtml(dot.verdict || '無')}</strong>${dot.verdictScope ? `（${escapeHtml(dot.verdictScope)}）` : ''} · 獨立審查：<strong>${escapeHtml(dot.reviewStatus || 'NOT RUN')}</strong> · 明細：PASS ${dot.counts?.pass ?? 0} / FAIL ${dot.counts?.fail ?? 0} / NOT RUN ${dot.counts?.notRun ?? 0}
+          </p>
+        </div>
+
+        ${
+          !isOk && dot.validationErrors && dot.validationErrors.length > 0
+            ? `<div class="detail-cell full">
+                <p class="detail-key">驗證拒絕／缺資料原因</p>
+                <ul class="install-steps" style="margin:4px 0 0;">
+                  ${dot.validationErrors.map((e) => `<li style="color:var(--status-danger);">${escapeHtml(e)}</li>`).join('')}
+                </ul>
+              </div>`
+            : ''
+        }
+
+        ${
+          isOk && Array.isArray(dot.results) && dot.results.length > 0
+            ? `<div class="detail-cell full">
+                <p class="detail-key">逐項查核結果（PASS / FAIL / NOT RUN 與公開證據連結）</p>
+                <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;">
+                  ${dot.results
+                    .map((r) => {
+                      const links = (r.evidence || [])
+                        .filter((u) => isAllowedPublicUrl(u))
+                        .map(
+                          (u) =>
+                            `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer" class="sha-chip" style="color:var(--accent-primary);text-decoration:none;">${escapeHtml(formatEvidenceLinkLabel(u))} ↗</a>`
+                        )
+                        .join(' ');
+                      return `
+                        <div style="padding:7px 8px;border-radius:8px;background:var(--surface-page);border:1px solid var(--border-subtle);">
+                          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                            <span style="font-size:12px;font-weight:700;color:var(--ink-primary);">${escapeHtml(r.item)}</span>
+                            <span class="status-pill" data-tone="${verdictTone(r.verdict)}">${escapeHtml(r.verdict)}</span>
+                          </div>
+                          <p class="source-meta" style="margin:4px 0 0;color:var(--ink-secondary);">${escapeHtml(r.details)}</p>
+                          ${links ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:5px;">${links}</div>` : ''}
+                        </div>
+                      `;
+                    })
+                    .join('')}
+                </div>
+              </div>`
+            : ''
+        }
+
+        <div class="detail-cell full">
+          <p class="detail-key">異常回報（Anomalies）</p>
+          ${
+            Array.isArray(dot.anomalies) && dot.anomalies.length > 0
+              ? `<ul class="install-steps" style="margin:4px 0 0;">${dot.anomalies.map((a) => `<li>${escapeHtml(a)}</li>`).join('')}</ul>`
+              : `<p class="detail-val">目前無異常紀錄</p>`
+          }
+        </div>
+
+        <div class="detail-cell full">
+          <p class="detail-key">阻礙回報（Blockers）</p>
+          ${
+            Array.isArray(dot.blockers) && dot.blockers.length > 0
+              ? `<ul class="install-steps" style="margin:4px 0 0;">${dot.blockers.map((b) => `<li style="color:var(--status-warn);">${escapeHtml(b)}</li>`).join('')}</ul>`
+              : `<p class="detail-val">目前無阻礙紀錄</p>`
+          }
+        </div>
+      </div>
+    </div>
+  `;
 }
 
 /**
@@ -41,19 +184,39 @@ function renderBossTeamOverview(allFloors, nowMs) {
           .map((f) => {
             const meta = STATUS_META[f.status] || STATUS_META.no_data;
             const ack = ACK_META[f.ackStatus] || ACK_META.NONE;
-            const taskLabel = f.currentTask
-              ? `[${f.currentTask.id}] ${f.currentTask.title}`
-              : f.status === 'idle'
-                ? '目前無指派任務（正常待命）'
-                : '未知（尚無回報任務）';
-            const lastReport = f.aiHeartbeatAt || f.githubLastActivityAt;
+            const isAwaitingReview =
+              f.status === 'blocked' &&
+              (f.currentTask?.state === 'awaiting_review' || f.reviewPending === true);
+            const dotMon = f.floor === 6 && f.dotMonitor ? f.dotMonitor : null;
+            const pillLabel = dotMon
+              ? dotMon.state === 'valid'
+                ? '單次查核'
+                : dotMon.state === 'stale'
+                  ? '已過期'
+                  : dotMon.state === 'invalid'
+                    ? '無效'
+                    : '缺資料'
+              : isAwaitingReview
+                ? '待審查'
+                : f.status === 'blocked' && f.ackStatus === 'PENDING_ACK'
+                  ? '待接收'
+                  : meta.shortLabel;
+            const taskLabel = dotMon
+              ? `${dotMon.executionLabel} · 持續監控 NOT RUN`
+              : f.currentTask
+                ? `[${f.currentTask.id}] ${f.currentTask.title}`
+                : f.status === 'idle'
+                  ? '目前無指派任務（正常待命）'
+                  : '未知（尚無回報任務）';
+            const lastReport = dotMon ? dotMon.observedAt : f.aiHeartbeatAt || f.githubLastActivityAt;
+            const lastReportPrefix = dotMon ? '實際查核' : '最後回報';
             return `
               <button type="button" class="task-item" data-floor="${f.floor}" id="boss-overview-row-${f.floor}f">
                 <div class="task-top">
                   <span class="task-id tabular">${f.floor}F ${escapeHtml(f.name)}</span>
                   <div style="display:flex;gap:4px;align-items:center;">
                     ${f.ackStatus && f.ackStatus !== 'NONE' ? `<span class="status-pill" data-tone="${ack.tone}">${ack.label}</span>` : ''}
-                    <span class="status-pill" data-tone="${meta.tone}"><span class="dot"></span>${meta.shortLabel}</span>
+                    <span class="status-pill" data-tone="${meta.tone}"><span class="dot"></span>${escapeHtml(pillLabel)}</span>
                   </div>
                 </div>
                 <p class="task-title" style="font-size:13px;">${escapeHtml(taskLabel)}</p>
@@ -61,12 +224,12 @@ function renderBossTeamOverview(allFloors, nowMs) {
                 ${
                   f.blockerReason
                     ? `<div class="task-blocker-note ${f.status === 'error' ? 'is-error' : ''}" style="font-size:11.5px;">
-                        阻塞：${escapeHtml(f.blockerReason)}
+                        阻塞／說明：${escapeHtml(f.blockerReason)}
                       </div>`
                     : ''
                 }
                 <div class="source-meta tabular" style="display:flex;justify-content:space-between;gap:6px;">
-                  <span>最後回報：${lastReport ? formatRelativeTime(lastReport, nowMs) : '未知'}</span>
+                  <span>${lastReportPrefix}：${lastReport ? formatRelativeTime(lastReport, nowMs) : '未知'}</span>
                   <span>驗收：${escapeHtml(f.acceptanceResult || '未知')}</span>
                 </div>
               </button>
@@ -79,7 +242,7 @@ function renderBossTeamOverview(allFloors, nowMs) {
 }
 
 /**
- * Render Floor Detail Bottom Sheet content with all P2/P3 fields strictly separated.
+ * Render Floor Detail Bottom Sheet content with all P2/P3/V0.3.3 fields strictly separated.
  */
 export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()) {
   const meta = STATUS_META[floor.status] || STATUS_META.no_data;
@@ -91,6 +254,24 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
   const sha = task?.sha || floor.commitSha || null;
   const ghActivity = floor.githubLastActivityAt || null;
   const aiHeartbeat = floor.aiHeartbeatAt || null;
+  const dotMon = !isMock && floor.floor === 6 && floor.dotMonitor ? floor.dotMonitor : null;
+  const isAwaitingReview =
+    floor.status === 'blocked' &&
+    (task?.state === 'awaiting_review' || floor.reviewPending === true);
+
+  const topStatusText = dotMon
+    ? dotMon.state === 'valid'
+      ? '人工單次查核完成（持續監控 NOT RUN）'
+      : dotMon.state === 'stale'
+        ? '單次查核已過期（非即時）'
+        : dotMon.state === 'invalid'
+          ? '報告驗證失敗（已拒收）'
+          : '缺資料（無合法監控報告）'
+    : floor.status === 'blocked' && floor.ackStatus === 'PENDING_ACK'
+      ? '等待接收（未 ACK）'
+      : isAwaitingReview
+        ? '待獨立審查（非執行中）'
+        : `${meta.label} · ${meta.activityDesc}`;
 
   return `
     <div class="sheet-handle"></div>
@@ -105,28 +286,46 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
 
     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
       <span class="status-pill" data-tone="${meta.tone}">
-        <span class="dot"></span>${floor.status === 'blocked' && floor.ackStatus === 'PENDING_ACK' ? '等待接收（未 ACK）' : `${meta.label} · ${meta.activityDesc}`}
+        <span class="dot"></span>${escapeHtml(topStatusText)}
       </span>
       <span class="status-pill" data-tone="${ack.tone}">${ack.label}</span>
+      ${dotMon ? `<span class="status-pill" data-tone="warn">持續監控 NOT RUN</span>` : ''}
       ${stall.isStalled ? `<span class="stall-chip">⚠ 疑似停滯</span>` : ''}
       ${isMock ? `<span class="mock-tag">模擬展示</span>` : `<span class="real-tag">真實資料</span>`}
     </div>
 
-    <div class="detail-list">
+    ${dotMon ? renderDotMonitorSection(dotMon, nowMs) : ''}
+
+    <div class="detail-list" style="${dotMon ? 'margin-top:10px;' : ''}">
       <div class="detail-cell full">
         <p class="detail-key">目前任務</p>
         <p class="detail-val">
           ${
-            task
-              ? `[${escapeHtml(task.id)}] ${escapeHtml(task.title)}`
-              : floor.status === 'idle'
-                ? '目前無指派任務（正常待命）'
-                : '未知／尚無任務回報資料'
+            dotMon
+              ? `[${escapeHtml(dotMon.taskId)}] 6F Dot 唯讀監控接入驗證（單次查核，非派工）`
+              : task
+                ? `[${escapeHtml(task.id)}] ${escapeHtml(task.title)}`
+                : floor.status === 'idle'
+                  ? '目前無指派任務（正常待命）'
+                  : '未知／尚無任務回報資料'
           }
         </p>
         ${
           task?.ackedAt
             ? `<p class="source-meta tabular" style="margin:4px 0 0;">本任務已接收（ACK）：${formatTimestampTpe(task.ackedAt)} (+08:00)</p>`
+            : ''
+        }
+        ${
+          task?.deliveryHistory && task.deliveryHistory.length > 0
+            ? `<div class="source-meta tabular" style="margin:5px 0 0;">
+                多輪作者交付歷程（共 ${task.deliveryHistory.length} 輪，最新 ${task.latestDeliveredAt ? formatTimestampTpe(task.latestDeliveredAt) : '—'}）：
+                ${task.deliveryHistory
+                  .map(
+                    (d) =>
+                      `第 ${d.round} 輪 <code>${escapeHtml(formatShortSha(d.sha))}</code> (${formatTimestampTpe(d.deliveredAt)})`
+                  )
+                  .join(' → ')}
+              </div>`
             : ''
         }
         ${
@@ -144,7 +343,7 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
       </div>
 
       <div class="detail-cell">
-        <p class="detail-key">GitHub 最後活動</p>
+        <p class="detail-key">${dotMon ? 'GitHub 寫入活動' : 'GitHub 最後活動'}</p>
         <p class="detail-val tabular">${ghActivity ? formatRelativeTime(ghActivity, nowMs) : '未知'}</p>
         <p class="source-meta tabular" style="margin:2px 0 0;">${ghActivity ? formatTimestampTpe(ghActivity) : '無 GitHub 事件'}</p>
       </div>
@@ -152,7 +351,7 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
       <div class="detail-cell">
         <p class="detail-key">AI 真實工作心跳</p>
         <p class="detail-val tabular">${aiHeartbeat ? formatRelativeTime(aiHeartbeat, nowMs) : '未回報心跳'}</p>
-        <p class="source-meta tabular" style="margin:2px 0 0;">${aiHeartbeat ? formatTimestampTpe(aiHeartbeat) : '與 GitHub 活動分開統計'}</p>
+        <p class="source-meta tabular" style="margin:2px 0 0;">${aiHeartbeat ? formatTimestampTpe(aiHeartbeat) : dotMon ? '查核／寫入時間絕不當作即時心跳' : '與 GitHub 活動分開統計'}</p>
       </div>
 
       <div class="detail-cell">

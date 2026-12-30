@@ -21,6 +21,7 @@ function escapeHtml(str) {
 const TASK_STATE_BADGE = {
   pending_ack: { label: '等待接收', tone: 'warn' },
   in_progress: { label: '執行中', tone: 'ok' },
+  awaiting_review: { label: '待審查', tone: 'warn' },
   blocked: { label: '阻塞中', tone: 'warn' },
   error: { label: '異常', tone: 'danger' },
   expired: { label: '已逾期', tone: 'danger' },
@@ -30,17 +31,17 @@ const TASK_STATE_BADGE = {
   completed: { label: '已完成', tone: 'idle' }
 };
 
-const ACTIVE_TASK_STATES = new Set(['pending_ack', 'in_progress', 'blocked', 'error']);
+const ACTIVE_TASK_STATES = new Set(['pending_ack', 'in_progress', 'awaiting_review', 'blocked', 'error']);
 const HISTORICAL_TASK_STATES = new Set(['superseded', 'expired', 'incompatible_legacy', 'closed_unverified']);
 
 /**
- * Tab 2: 任務 (Tasks View — Deduplicated, explicit receptionMode, superseding & legacy incompatibility tags)
+ * Tab 2: 任務 (Tasks View — Deduplicated, multi-round delivery history, awaiting_review, superseding & legacy tags)
  */
 export function renderTasksView({ snapshot, taskFilter, nowMs }) {
   const isMock = Boolean(snapshot.isMock);
   const filters = [
     { key: 'all', label: `全部 (${snapshot.tasks.length})` },
-    { key: 'active', label: '進行／待接收' },
+    { key: 'active', label: '進行／待審' },
     { key: 'completed', label: '已完成' },
     { key: 'historical', label: '歷史／取代' }
   ];
@@ -89,6 +90,7 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                   const stall = ownerFloor ? evaluateStallStatus(ownerFloor, nowMs) : { isStalled: false };
                   const isMatchingActive = ownerFloor?.currentTask?.id === t.id && t.state === 'in_progress';
                   const hasProgress = typeof t.progress === 'number';
+                  const deliveryHist = Array.isArray(t.deliveryHistory) ? t.deliveryHistory : [];
 
                   return `
                     <button
@@ -111,6 +113,15 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                       ${
                         rec && t.receptionMode !== 'not_applicable'
                           ? `<div class="source-meta">接收／核驗：<strong>${escapeHtml(rec.label)}</strong></div>`
+                          : ''
+                      }
+                      ${
+                        deliveryHist.length > 0
+                          ? `<div class="source-meta tabular">
+                              交付歷程（共 ${deliveryHist.length} 輪，最新 ${formatTimestampTpe(t.latestDeliveredAt || t.updatedAt)}）：${deliveryHist
+                                .map((d) => `R${d.round} ${escapeHtml(formatShortSha(d.sha))}`)
+                                .join(' → ')}
+                            </div>`
                           : ''
                       }
                       ${
@@ -174,7 +185,7 @@ export function renderMonitorView({
   swStatus,
   pollPlan,
   sceneAdapter,
-  appVersion = '0.3.2'
+  appVersion = '0.3.3'
 }) {
   const { alerts, counts } = summary;
   const isMock = Boolean(snapshot.isMock);
@@ -182,6 +193,8 @@ export function renderMonitorView({
   const ghRate = conn.rateLimit || { remainingLabel: '未知', display: '未取得' };
   const handoff = snapshot.reviewHandoff || null;
   const recMeta = handoff ? RECEPTION_MODE_META[handoff.receptionMode] || RECEPTION_MODE_META.unreceived : null;
+  const f6 = snapshot.floors.find((f) => f.floor === 6);
+  const dotMon = !isMock && f6?.dotMonitor ? f6.dotMonitor : null;
 
   return `
     <section class="view-section" aria-label="監控與異常警示">
@@ -199,16 +212,16 @@ export function renderMonitorView({
         <div class="kpi-tile">
           <p class="kpi-label">GitHub API 額度</p>
           <p class="kpi-value" style="font-size:17px;">${escapeHtml(ghRate.remainingLabel || '未知')}</p>
-          <p class="kpi-sub">${conn.liveConnected ? `即時 API${conn.notModifiedCount ? ` · 304 省額度×${conn.notModifiedCount}` : ''}` : '已驗證靜態快照'}</p>
+          <p class="kpi-sub">${conn.liveConnected ? `即時 API${conn.notModifiedCount ? ` · 304 省額度×${conn.notModifiedCount}` : ''}` : conn.cacheFallback ? '快取降級（省額度）' : '已驗證靜態快照'}</p>
         </div>
       </div>
 
       <!-- P1 Adaptive Polling & Connection Status -->
       <div class="card" id="p1-polling-card">
         <div class="section-head" style="margin-bottom:6px;">
-          <h3 class="section-title" style="font-size:14.5px;">自動同步與資料來源狀態</h3>
-          <span class="status-pill" data-tone="${isMock ? 'warn' : conn.liveConnected ? 'ok' : 'idle'}">
-            <span class="dot"></span>${isMock ? '隔離模擬' : conn.liveConnected ? '即時連線' : '驗證快照'}
+          <h3 class="section-title" style="font-size:14.5px;">自動同步、節流與資料來源狀態</h3>
+          <span class="status-pill" data-tone="${isMock ? 'warn' : conn.liveConnected ? 'ok' : conn.backoffUntil ? 'danger' : 'idle'}">
+            <span class="dot"></span>${isMock ? '隔離模擬' : conn.liveConnected ? '即時連線' : conn.backoffUntil ? '403/429 退避' : conn.cacheFallback ? '快取降級' : '驗證快照'}
           </span>
         </div>
         <p style="margin:0;font-size:12.5px;color:var(--ink-primary);font-weight:600;">
@@ -218,9 +231,19 @@ export function renderMonitorView({
           輪詢排程：<strong>${escapeHtml(pollPlan?.label || '前景自動同步（每 60 秒）')}</strong> · 背景切離自動停止
         </p>
         <p class="source-meta tabular" style="margin:3px 0 0;">
-          最後同步：${formatTimestampTpe(conn.fetchedAt || snapshot.generatedAt)} (+08:00)
+          最後同步：${formatTimestampTpe(conn.fetchedAt || snapshot.generatedAt)} (+08:00)${conn.dedupedRequestsCount ? ` · 請求去重×${conn.dedupedRequestsCount}` : ''}
           ${conn.liveError ? ` · ${escapeHtml(conn.liveError)}` : ''}
         </p>
+        ${
+          conn.throttleNote && conn.throttleNote !== conn.liveError
+            ? `<p class="source-meta" style="margin:3px 0 0;">節流備註：${escapeHtml(conn.throttleNote)}</p>`
+            : ''
+        }
+        ${
+          conn.manualRefreshBlockedReason
+            ? `<div class="task-blocker-note" id="manual-refresh-guard-note" style="margin-top:6px;">${escapeHtml(conn.manualRefreshBlockedReason)}</div>`
+            : ''
+        }
         ${
           Array.isArray(snapshot.preservedReleases) && snapshot.preservedReleases.length > 0
             ? `<p class="source-meta tabular" style="margin:4px 0 0;">
@@ -231,6 +254,28 @@ export function renderMonitorView({
             : ''
         }
       </div>
+
+      <!-- V0.3.3 6F Dot Read-Only Monitor Summary Card (Real Mode) -->
+      ${
+        dotMon
+          ? `<button type="button" class="task-item" data-floor="6" id="dot-monitor-summary-card" style="width:100%;text-align:left;">
+              <div class="task-top">
+                <span class="task-id tabular">6F Dot 唯讀監控 · ${escapeHtml(dotMon.schema)}</span>
+                <span class="status-pill" data-tone="${dotMon.state === 'valid' ? 'ok' : dotMon.state === 'stale' ? 'warn' : 'danger'}">
+                  <span class="dot"></span>${dotMon.state === 'valid' ? '單次查核' : dotMon.state === 'stale' ? '已過期' : dotMon.state === 'invalid' ? '無效拒收' : '缺資料'}
+                </span>
+              </div>
+              <p class="task-title" style="font-size:13px;">${escapeHtml(dotMon.executionLabel)} · 持續監控：NOT RUN</p>
+              <div class="source-meta tabular">
+                實際查核（observed_at）：${dotMon.observedAt ? formatTimestampTpe(dotMon.observedAt) : '缺資料'} · GitHub 寫入（非心跳）：${dotMon.githubWrittenAt ? formatTimestampTpe(dotMon.githubWrittenAt) : '缺資料'}
+              </div>
+              <div class="source-meta tabular">
+                新鮮度：${escapeHtml(dotMon.freshnessLabel)} · PASS ${dotMon.counts?.pass ?? 0} / FAIL ${dotMon.counts?.fail ?? 0} / NOT RUN ${dotMon.counts?.notRun ?? 0} · 審查：${escapeHtml(dotMon.reviewStatus || 'NOT RUN')}
+              </div>
+              <div class="source-meta">身分註記：${escapeHtml(dotMon.identityNote || '共用帳號不得當作獨立代理身分證明')}</div>
+            </button>`
+          : ''
+      }
 
       <!-- P4 Cross-AI Review Handoff Status (Real Mode) -->
       ${
@@ -409,7 +454,7 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
       </div>
 
       <div class="honesty-note">
-        <strong>P2 統計正確性原則：</strong>所有通過率皆明確標示<strong>樣本數（n）與統計範圍</strong>；同任務 ID 嚴格去重不重複計數；「正常待命」不等於偷懶；未回報工時與進度一律顯示「未知／—」。
+        <strong>P2 統計正確性原則：</strong>所有通過率皆明確標示<strong>樣本數（n）與統計範圍</strong>；同任務 ID 嚴格去重不重複計數；「正常待命」不等於偷懶；「待審查」不計為執行中或通過；未回報工時與進度一律顯示「未知／—」。
       </div>
 
       <div class="card">
@@ -425,6 +470,10 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
             const hasRate = typeof f.passRatePercent === 'number' && n > 0;
             const rateLabel = hasRate ? `通過率 ${f.passRatePercent}%（n=${n}）` : `未知（n=${n}）`;
             const scopeLabel = f.passScopeLabel || (n > 0 ? '已結案任務紀錄' : '尚無已結案紀錄');
+            const isAwaitingReview =
+              f.status === 'blocked' &&
+              (f.currentTask?.state === 'awaiting_review' || f.reviewPending === true);
+            const dotMon = !isMock && f.floor === 6 && f.dotMonitor ? f.dotMonitor : null;
 
             return `
               <div class="perf-row">
@@ -432,11 +481,15 @@ export function renderPerformanceView({ snapshot, summary, nowMs }) {
                   <span class="perf-name tabular">${f.floor}F ${escapeHtml(f.name)}</span>
                   <div style="display:flex;gap:5px;align-items:center;">
                     ${
-                      f.status === 'idle'
-                        ? `<span class="status-pill" data-tone="idle">正常待命</span>`
-                        : stall.isStalled
-                          ? `<span class="stall-chip">疑似停滯</span>`
-                          : `<span class="status-pill" data-tone="${meta.tone}">${meta.shortLabel}</span>`
+                      dotMon
+                        ? `<span class="status-pill" data-tone="${dotMon.state === 'valid' ? 'idle' : 'warn'}">${dotMon.state === 'valid' ? '單次查核' : dotMon.state === 'stale' ? '查核已過期' : '缺／無效'}</span>`
+                        : isAwaitingReview
+                          ? `<span class="status-pill" data-tone="warn">待審查</span>`
+                          : f.status === 'idle'
+                            ? `<span class="status-pill" data-tone="idle">正常待命</span>`
+                            : stall.isStalled
+                              ? `<span class="stall-chip">疑似停滯</span>`
+                              : `<span class="status-pill" data-tone="${meta.tone}">${meta.shortLabel}</span>`
                     }
                     <span class="section-meta tabular">${rateLabel}</span>
                   </div>

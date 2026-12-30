@@ -5,7 +5,7 @@ import { createTowerSceneAdapter } from './renderers/sceneAdapter.js';
 import { renderFloorDetailSheet, renderPwaInfoSheet } from './components/floorModal.js';
 import { renderTasksView, renderMonitorView, renderPerformanceView } from './components/views.js';
 
-const APP_VERSION = '0.3.2';
+const APP_VERSION = '0.3.3';
 const THEME_KEY = 'ai-team-tower-theme';
 const MODE_KEY = 'ai-team-tower-data-mode';
 const SW_UPDATE_MIN_INTERVAL_MS = 5 * 60_000;
@@ -43,7 +43,7 @@ const state = {
 const poller = new ForegroundPollingController({
   onTick: async () => {
     if (!document.hidden && state.dataMode === 'real') {
-      await refreshData({ silent: true });
+      await refreshData({ silent: true, manual: false });
     }
   },
   onPlanChange: (plan) => {
@@ -119,22 +119,30 @@ function syncModeChrome() {
     if (state.loading) {
       bannerText.textContent = isMock ? '載入隔離模擬展示資料…' : '正在自動同步 GitHub 真實資料…';
     } else if (state.snapshot) {
-      const updatedStr = formatTimestampTpe(state.snapshot.connection?.fetchedAt || state.snapshot.generatedAt);
+      const conn = state.snapshot.connection || {};
+      const updatedStr = formatTimestampTpe(conn.fetchedAt || state.snapshot.generatedAt);
       if (isMock) {
         bannerText.textContent = `模擬展示模式（完全隔離）· ${updatedStr}`;
       } else {
-        const syncKind = state.snapshot.connection?.liveConnected ? '即時同步' : '驗證快照';
+        const syncKind = conn.liveConnected
+          ? '即時同步'
+          : conn.cacheFallback
+            ? '快取降級'
+            : '驗證快照';
         const cadence =
           state.pollPlan?.reason === 'normal_60s'
             ? '60s 自動'
             : state.pollPlan?.reason === 'throttled_medium'
               ? '180s 節流'
-              : state.pollPlan?.reason === 'throttled_low'
-                ? '300s 節流'
-                : state.pollPlan?.reason === 'rate_limit_guard'
-                  ? '額度暫停'
-                  : '背景暫停';
-        bannerText.textContent = `${syncKind} · ${cadence} · ${updatedStr}`;
+              : state.pollPlan?.reason === 'throttled_low' || state.pollPlan?.reason === 'throttled_reset_paced'
+                ? '低額度節流'
+                : state.pollPlan?.reason === 'backoff_403_429'
+                  ? '403/429 退避'
+                  : state.pollPlan?.reason === 'rate_limit_guard'
+                    ? '額度暫停'
+                    : '背景暫停';
+        const guardSuffix = conn.manualRefreshBlockedReason ? ' · 節流保護' : '';
+        bannerText.textContent = `${syncKind} · ${cadence}${guardSuffix} · ${updatedStr}`;
       }
     }
   }
@@ -144,7 +152,8 @@ function reschedulePolling() {
   poller.schedule({
     rateLimit: state.snapshot?.connection?.rateLimit || null,
     isVisible: !document.hidden,
-    dataMode: state.dataMode
+    dataMode: state.dataMode,
+    backoffUntilMs: state.dataMode === 'real' ? providers.real.getBackoffUntilMs() : 0
   });
 }
 
@@ -159,10 +168,10 @@ async function setDataMode(mode) {
   } catch {
     // ignore
   }
-  await refreshData();
+  await refreshData({ silent: false, manual: false });
 }
 
-async function refreshData({ silent = false } = {}) {
+async function refreshData({ silent = false, manual = false } = {}) {
   if (state.loading) return;
   state.loading = true;
   if (!silent) syncModeChrome();
@@ -170,7 +179,7 @@ async function refreshData({ silent = false } = {}) {
   const activeProvider = state.dataMode === 'mock' ? providers.mock : providers.real;
   const nowMs = Date.now();
   try {
-    state.snapshot = await activeProvider.fetchSnapshot(nowMs);
+    state.snapshot = await activeProvider.fetchSnapshot(nowMs, { manual });
     state.summary = computeTowerSummary(state.snapshot.floors, state.snapshot.tasks, nowMs);
     poller.markSynced(nowMs);
   } catch (err) {
@@ -377,7 +386,7 @@ document.addEventListener('click', async (e) => {
       applyTheme(state.theme === 'dark' ? 'light' : 'dark');
       render();
     } else if (action === 'refresh-data') {
-      await refreshData({ silent: false });
+      await refreshData({ silent: false, manual: true });
     } else if (action === 'open-pwa-sheet') {
       openPwaSheet();
     } else if (action === 'apply-sim' && state.dataMode === 'mock') {

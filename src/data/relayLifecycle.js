@@ -516,6 +516,26 @@ function extractTitleTaskId(title, issueNumber) {
   return `GH-#${issueNumber}`;
 }
 
+function extractNonRelayTargetReceiver(issue) {
+  const title = typeof issue?.title === 'string' ? issue.title : '';
+  const body = typeof issue?.body === 'string' ? issue.body : '';
+  if (
+    issue?.number === 8 ||
+    /\[TOWER-DOT-\d+\]/i.test(title) ||
+    /主力\s*Dot/i.test(body) ||
+    /派工[:：]\s*ChatGPT\s*(?:→|->)\s*Dot/i.test(body)
+  ) {
+    return 'dot';
+  }
+  if (/\[TOWER-MUSE-\d+\]/i.test(title) || /Muse\s*為唯一執行者/i.test(body)) {
+    return 'muse';
+  }
+  if (/派工[:：]\s*Antigravity\s*(?:→|->)\s*ChatGPT/i.test(body)) {
+    return 'chatgpt-external';
+  }
+  return 'antigravity-remote';
+}
+
 function extractNonRelayExpectedDispatcher(issueBody, targetReceiver) {
   if (typeof issueBody === 'string') {
     if (/派工[:：]\s*ChatGPT\s*(?:→|->)\s*Antigravity/i.test(issueBody)) {
@@ -524,8 +544,24 @@ function extractNonRelayExpectedDispatcher(issueBody, targetReceiver) {
     if (/派工[:：]\s*Antigravity\s*(?:→|->)\s*ChatGPT/i.test(issueBody)) {
       return 'antigravity-remote';
     }
+    if (/ChatGPT\s*審查/i.test(issueBody) && targetReceiver === 'dot') {
+      return 'chatgpt-external';
+    }
   }
-  return targetReceiver === 'antigravity-remote' ? 'chatgpt-external' : 'antigravity-remote';
+  return targetReceiver === 'antigravity-remote' || targetReceiver === 'dot'
+    ? 'chatgpt-external'
+    : 'antigravity-remote';
+}
+
+function extractAuthorDeliverySha(payload) {
+  const res = payload?.result;
+  return (
+    sanitizeSha(res?.final_deployed_sha) ||
+    sanitizeSha(res?.candidate_sha) ||
+    sanitizeSha(res?.commit_sha) ||
+    sanitizeSha(res?.sha) ||
+    null
+  );
 }
 
 function resolveCredibleAckTimestamp(ackComment, dispatchMs) {
@@ -549,12 +585,12 @@ function resolveCredibleAckTimestamp(ackComment, dispatchMs) {
 }
 
 /**
- * Evaluate a single GitHub Issue + its comments under V0.3.2 hardened `ai-relay/v1` rules.
+ * Evaluate a single GitHub Issue + its comments under V0.3.3 hardened `ai-relay/v1` rules.
  */
 export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), options = {}) {
   const dispatch = parseRelayV1Block(issue.body || '');
   const isClosed = issue.state === 'closed';
-  const targetReceiver = dispatch?.receiver || 'antigravity-remote';
+  const targetReceiver = dispatch?.receiver || extractNonRelayTargetReceiver(issue);
   const expectedNonRelayDispatcher = extractNonRelayExpectedDispatcher(issue.body || '', targetReceiver);
   const targetFloorInfo = resolveFloorForAgent(targetReceiver) || { floor: 5, name: 'Antigravity' };
   const dispatchedAt = dispatch?.created_at || issue.created_at || null;
@@ -587,6 +623,7 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
   let ackComment = null;
   let completionComment = null;
   let authorDeliveryComment = null;
+  const authorDeliveries = [];
   let nonRelayReviewComment = null;
   let verifiedReplyPayload = null;
   let verifiedVerdict = null;
@@ -618,9 +655,11 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
       continue;
     }
 
-    // Non-relay prose issue (e.g. Issue #6 [TOWER-V032]) with structured ACK / delivery / review comment.
-    // STRICT V0.3.2: Validate reply direction & executed_at window, distinguish author delivery vs
-    // independent review, and NEVER count a non-relay no-nonce reply as a strict relay PASS!
+    // Non-relay prose issue (e.g. Issue #6 [TOWER-V032], Issue #9 [TOWER-V033]) with structured ACK / delivery / review comment.
+    // STRICT V0.3.3:
+    // - Validate reply direction & executed_at window; reject invalid rounds without overwriting prior valid rounds.
+    // - Support multi-round author deliveries: preserve full deliveryHistory, select latest valid delivery SHA & time.
+    // - NEVER count author delivery as independent review PASS, and NEVER mark awaiting_review as in_progress!
     if (!dispatch) {
       const cStatus = typeof payload.status === 'string' ? payload.status.trim().toUpperCase() : '';
       const taskMatches = canonicalTaskKey(payload.task_id) === canonicalTaskKey(derivedTaskId);
@@ -689,21 +728,54 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
         }
 
         if (isAuthorToDispatcher) {
-          // Author self-delivery report: clearly separated from independent acceptance (NEVER strict relay PASS)
-          if (!authorDeliveryComment) {
-            authorDeliveryComment = { comment: c, payload, rawVerdict: rawV, executedAt: execAt.trim() };
+          // Multi-round author self-delivery: preserve history & advance to latest valid round (NEVER strict relay PASS)
+          const deliveredSha = extractAuthorDeliverySha(payload);
+          const commentId = Number.isFinite(Number(c.id)) ? Number(c.id) : null;
+          const isExactDuplicate = authorDeliveries.some(
+            (d) =>
+              (commentId !== null && d.commentId === commentId) ||
+              (d.deliveredAt === c.created_at && d.executedAt === execAt.trim() && d.sha === deliveredSha)
+          );
+          if (isExactDuplicate) {
+            duplicateRepliesIgnored += 1;
+          } else {
             const schedCheck = verifyScheduleExecutionEvidence(payload, c, options);
+            const idCheck = evaluateAgentIdentityAttestation(c, pSender);
+            const deliveryEntry = {
+              round: authorDeliveries.length + 1,
+              commentId,
+              commentUrl: typeof c.html_url === 'string' ? c.html_url.trim() : null,
+              sha: deliveredSha,
+              executedAt: execAt.trim(),
+              deliveredAt: c.created_at.trim(),
+              verdict: rawV,
+              executionMode: schedCheck.receptionMode
+            };
+            authorDeliveries.push(deliveryEntry);
+            authorDeliveryComment = {
+              comment: c,
+              payload,
+              rawVerdict: rawV,
+              executedAt: execAt.trim(),
+              sha: deliveredSha,
+              round: deliveryEntry.round
+            };
             receptionMode = schedCheck.receptionMode;
             scheduleEvidenceNote = schedCheck.reason;
-            const idCheck = evaluateAgentIdentityAttestation(c, pSender);
             identityAttestation = idCheck.attestation;
             identityNote = idCheck.note;
-          } else {
-            duplicateRepliesIgnored += 1;
           }
         } else {
           // Independent reviewer reply on a non-relay issue (no dispatch nonce -> NEVER counted as strict relay PASS)
-          if (!nonRelayReviewComment) {
+          const commentId = Number.isFinite(Number(c.id)) ? Number(c.id) : null;
+          const isSameReview =
+            nonRelayReviewComment &&
+            ((commentId !== null && Number(nonRelayReviewComment.comment?.id) === commentId) ||
+              (nonRelayReviewComment.comment?.created_at === c.created_at &&
+                nonRelayReviewComment.executedAt === execAt.trim()));
+          if (isSameReview) {
+            duplicateRepliesIgnored += 1;
+          } else {
             nonRelayReviewComment = { comment: c, payload, rawVerdict: rawV, executedAt: execAt.trim() };
             const schedCheck = verifyScheduleExecutionEvidence(payload, c, options);
             receptionMode = schedCheck.receptionMode;
@@ -711,8 +783,6 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
             const idCheck = evaluateAgentIdentityAttestation(c, pSender);
             identityAttestation = idCheck.attestation;
             identityNote = idCheck.note;
-          } else {
-            duplicateRepliesIgnored += 1;
           }
         }
       } else {
@@ -817,6 +887,9 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
 
   const hasLegacyIncompatibleOnly = !completionComment && legacyIncompatibleRepliesCount > 0;
   const hasNonRelayActivity = Boolean(ackComment || authorDeliveryComment || nonRelayReviewComment);
+  const authorDeliveryMs = authorDeliveryComment ? Date.parse(authorDeliveryComment.comment?.created_at || '') : -Infinity;
+  const nonRelayReviewMs = nonRelayReviewComment ? Date.parse(nonRelayReviewComment.comment?.created_at || '') : -Infinity;
+  const latestNonRelayIsReview = Boolean(nonRelayReviewComment && nonRelayReviewMs >= authorDeliveryMs);
 
   let ackStatus = 'PENDING_ACK';
   if (completionComment || hasNonRelayActivity) {
@@ -850,17 +923,17 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     receptionMode = 'not_applicable';
   }
 
-  // V0.3.2 Task State:
+  // V0.3.3 Task State:
   // - Un-ACKed open task is STRICTLY `pending_ack` ("等待接收"), NEVER `in_progress`.
-  // - Non-relay author delivery awaits independent review (stays `in_progress`, NEVER strict relay `completed`/`PASS`).
-  // - Non-relay independent review without nonce marks FAIL as `error`, otherwise `in_progress`/`blocked` (not strict relay PASS).
+  // - Non-relay author delivery (single or multi-round) is `awaiting_review` ("待審查"), NEVER `in_progress` and NEVER strict `completed`/`PASS`!
+  // - Non-relay independent review without nonce marks FAIL as `error`, otherwise `awaiting_review` (not strict relay PASS).
   let taskState = 'pending_ack';
   if (completionComment) {
     taskState = verifiedVerdict === 'FAIL' ? 'error' : 'completed';
-  } else if (nonRelayReviewComment) {
-    taskState = nonRelayReviewComment.rawVerdict === 'FAIL' ? 'error' : 'in_progress';
+  } else if (latestNonRelayIsReview) {
+    taskState = nonRelayReviewComment.rawVerdict === 'FAIL' ? 'error' : 'awaiting_review';
   } else if (authorDeliveryComment) {
-    taskState = authorDeliveryComment.rawVerdict === 'FAIL' ? 'error' : 'in_progress';
+    taskState = authorDeliveryComment.rawVerdict === 'FAIL' ? 'error' : 'awaiting_review';
   } else if (hasLegacyIncompatibleOnly) {
     taskState = 'incompatible_legacy';
   } else if (isExpired) {
@@ -876,9 +949,11 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
   // Credible ACK timestamp strictly for THIS task:
   // Self-reported ACK time MUST be within [dispatchMs - 60s, commentMs]; otherwise fall back to GitHub comment.created_at!
   const ackTs = resolveCredibleAckTimestamp(ackComment, dispatchMs);
+  const firstDeliveryAt = authorDeliveries.length > 0 ? authorDeliveries[0].deliveredAt : null;
+  const latestDeliveredAt = authorDeliveryComment?.comment?.created_at || null;
   const ackedAt =
     ackTs.ackedAt ||
-    authorDeliveryComment?.comment?.created_at ||
+    firstDeliveryAt ||
     completionComment?.comment?.created_at ||
     null;
 
@@ -896,8 +971,7 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     null;
 
   const deliveredCommitSha =
-    sanitizeSha(authorDeliveryComment?.payload?.result?.candidate_sha) ||
-    sanitizeSha(authorDeliveryComment?.payload?.result?.commit_sha) ||
+    authorDeliveryComment?.sha ||
     sanitizeSha(verifiedReplyPayload?.result?.reviewed_sha) ||
     sanitizeSha(verifiedReplyPayload?.result?.commit_sha) ||
     null;
@@ -910,6 +984,9 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     ? `偵測到 ${legacyIncompatibleRepliesCount} 則不相容舊格式歷史回覆（${legacyIncompatibilityReasons.join('；')}）；已保留原始留言且不默認 PASS`
     : null;
 
+  const shortDeliveredSha = deliveredCommitSha ? deliveredCommitSha.slice(0, 7) : null;
+  const roundLabel = authorDeliveries.length > 1 ? `第 ${authorDeliveries.length} 輪` : '候選版本';
+
   let blockerReason = null;
   if (hasLegacyIncompatibleOnly) {
     blockerReason = compatibilityNote;
@@ -917,6 +994,10 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     blockerReason = `任務 Issue #${issue.number}（${derivedTaskId}）已逾有效期限，已保留歷史紀錄且禁止沿用過期 nonce；請依協議建立新任務與新 nonce`;
   } else if (isClosed && !completionComment) {
     blockerReason = `任務 Issue #${issue.number} 已關閉但缺少合法審查回覆與明確 verdict，禁止自動判為 PASS`;
+  } else if (taskState === 'awaiting_review' && latestNonRelayIsReview) {
+    blockerReason = `Issue #${issue.number}（${derivedTaskId}）已收到一般任務獨立審查回覆（無 nonce，不計為嚴格 relay PASS）`;
+  } else if (taskState === 'awaiting_review') {
+    blockerReason = `Issue #${issue.number}（${derivedTaskId}）已完成作者交付${authorDeliveries.length > 1 ? `（共 ${authorDeliveries.length} 輪，最新 ${shortDeliveredSha || '無 SHA'}）` : shortDeliveredSha ? `（${shortDeliveredSha}）` : ''}，目前「待獨立審查」（非執行中、非獨立審查 PASS）`;
   } else if (taskState === 'pending_ack' && targetFloorInfo.floor === 3) {
     blockerReason = `已依 ai-relay/v1 建立審查 Issue #${issue.number}，目前「等待接收」尚未收到可信 ChatGPT 留言 ACK（絕不假設已接收或顯示執行中）`;
   } else if (taskState === 'pending_ack') {
@@ -926,15 +1007,20 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
   const receptionLabel = RECEPTION_MODE_META[receptionMode]?.label || receptionMode;
   const replySummary = completionComment
     ? `已於 Issue #${issue.number} 驗證 ${derivedTaskId} 回覆（判定：${verifiedVerdict}｜${receptionLabel}）`
-    : nonRelayReviewComment
+    : latestNonRelayIsReview
       ? `Issue #${issue.number}（${derivedTaskId}）已收到一般任務獨立審查回覆（無 nonce，不計為嚴格 relay PASS）`
       : authorDeliveryComment
-        ? `Issue #${issue.number}（${derivedTaskId}）作者已交付候選版本，待獨立審查驗收（非嚴格 relay PASS）`
+        ? `Issue #${issue.number}（${derivedTaskId}）作者已交付${roundLabel}${shortDeliveredSha ? `（${shortDeliveredSha}）` : ''}，待獨立審查驗收（非執行中、非獨立審查 PASS）`
         : hasLegacyIncompatibleOnly
           ? `Issue #${issue.number}（${derivedTaskId}）含不相容舊格式歷史回覆，已標註未驗證且不默認 PASS`
           : null;
 
   const supersedingDecl = extractSupersedingDeclarations(dispatch);
+
+  const latestNonRelayTime = latestIsoTimestamp(
+    nonRelayReviewComment?.comment?.created_at,
+    authorDeliveryComment?.comment?.created_at
+  );
 
   return {
     issueNumber: issue.number,
@@ -952,21 +1038,23 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     compatibilityNote,
     taskId: derivedTaskId,
     nonce: dispatch?.nonce || null,
-    sender: dispatch?.sender || (targetFloorInfo.floor === 5 ? 'chatgpt-external' : 'antigravity-remote'),
+    sender: dispatch?.sender || (targetFloorInfo.floor === 5 || targetFloorInfo.floor === 6 ? 'chatgpt-external' : 'antigravity-remote'),
     receiver: targetReceiver,
     ownerFloor: targetFloorInfo.floor,
     ownerName: targetFloorInfo.name,
     commitSha,
     deliveredCommitSha,
-    authorDeliveryReceived: Boolean(authorDeliveryComment),
+    deliveryCount: authorDeliveries.length,
+    latestDeliveredAt,
+    deliveryHistory: authorDeliveries,
+    authorDeliveryReceived: authorDeliveries.length > 0,
     nonRelayReviewReceived: Boolean(nonRelayReviewComment),
     dispatchedAt,
     expiresAt,
     ackedAt,
     updatedAt:
       completionComment?.comment?.created_at ||
-      nonRelayReviewComment?.comment?.created_at ||
-      authorDeliveryComment?.comment?.created_at ||
+      latestNonRelayTime ||
       ackComment?.comment?.created_at ||
       issue.updated_at ||
       issue.created_at,
@@ -977,17 +1065,19 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     identityAttestation,
     identityNote,
     verifiedVerdict,
-    // STRICT: NEVER auto-PASS on issue closure, missing verdict, legacy format, or non-relay no-nonce replies!
+    // STRICT: NEVER auto-PASS on issue closure, missing verdict, legacy format, or non-relay author deliveries/no-nonce replies!
     acceptance:
       verifiedVerdict ||
-      (nonRelayReviewComment
+      (latestNonRelayIsReview
         ? nonRelayReviewComment.rawVerdict === 'FAIL'
           ? 'FAIL'
           : '獨立審查回覆（無 nonce 非嚴格 PASS）'
         : authorDeliveryComment
           ? authorDeliveryComment.rawVerdict === 'FAIL'
             ? '作者回報失敗'
-            : '作者已交付（待獨立審查）'
+            : authorDeliveries.length > 1
+              ? `作者已交付第 ${authorDeliveries.length} 輪（待獨立審查）`
+              : '作者已交付（待獨立審查）'
           : hasLegacyIncompatibleOnly
             ? '不相容舊格式（未驗證）'
             : isExpired

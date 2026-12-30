@@ -471,12 +471,42 @@ export function renderTowerView({
             const progress = floor.currentTask?.progress;
             const hasProgress = typeof progress === 'number';
             const sha = floor.currentTask?.sha || floor.commitSha || null;
-            const lastActivity = floor.lastActivityAt || floor.lastHeartbeat || null;
-            const taskLine = floor.currentTask
-              ? floor.currentTask.title
-              : floor.status === 'idle'
-                ? floor.latestOutcome || '正常待命中（無指派任務）'
-                : '尚未串接外部來源（未知）';
+            const dotMon = floor.floor === 6 && floor.dotMonitor ? floor.dotMonitor : null;
+            const isAwaitingReview =
+              floor.status === 'blocked' &&
+              (floor.currentTask?.state === 'awaiting_review' || floor.reviewPending === true);
+            const lastActivity = dotMon
+              ? dotMon.observedAt || dotMon.githubWrittenAt || null
+              : floor.lastActivityAt || floor.lastHeartbeat || null;
+            const floorAlertLabel = dotMon
+              ? dotMon.state === 'valid'
+                ? '單次查核'
+                : dotMon.state === 'stale'
+                  ? '查核已過期'
+                  : dotMon.state === 'invalid'
+                    ? '報告無效'
+                    : '缺資料'
+              : floor.status === 'blocked' && floor.ackStatus === 'PENDING_ACK'
+                ? '等待接收'
+                : isAwaitingReview
+                  ? '待審查'
+                  : meta.label;
+            const taskLine = dotMon
+              ? dotMon.state === 'valid' || dotMon.state === 'stale'
+                ? `${dotMon.freshnessLabel} · 持續監控 NOT RUN`
+                : floor.latestOutcome || '缺資料／報告無效'
+              : floor.currentTask
+                ? floor.currentTask.title
+                : floor.status === 'idle'
+                  ? floor.latestOutcome || '正常待命中（無指派任務）'
+                  : '尚未串接外部來源（未知）';
+            const rightTimeLabel = dotMon
+              ? dotMon.observedAt
+                ? `查核 ${formatRelativeTime(dotMon.observedAt, nowMs)}`
+                : '缺資料'
+              : lastActivity
+                ? formatRelativeTime(lastActivity, nowMs)
+                : '未知';
 
             return `
               <button
@@ -485,12 +515,12 @@ export function renderTowerView({
                 data-floor="${floor.floor}"
                 data-status="${floor.status}"
                 id="floor-btn-${floor.floor}f"
-                aria-label="${floor.floor}F ${escapeHtml(floor.roomTitle)}，狀態${meta.label}，點擊檢視詳情"
+                aria-label="${floor.floor}F ${escapeHtml(floor.roomTitle)}，狀態${escapeHtml(floorAlertLabel)}，點擊檢視詳情"
               >
                 <div class="floor-scene">
                   <span class="floor-plaque tabular">${floor.floor}F</span>
                   <span class="floor-alert-tag" data-status="${floor.status}">
-                    ${floor.status === 'blocked' && floor.ackStatus === 'PENDING_ACK' ? '等待接收' : meta.label}${stall.isStalled ? ' · 停滯' : ''}
+                    ${escapeHtml(floorAlertLabel)}${stall.isStalled ? ' · 停滯' : ''}
                   </span>
                   ${renderFloorSvg(floor, theme)}
                 </div>
@@ -501,7 +531,7 @@ export function renderTowerView({
                       ${sha ? `<span class="sha-chip">${escapeHtml(formatShortSha(sha))}</span>` : ''}
                     </div>
                     <span class="section-meta tabular">
-                      ${lastActivity ? formatRelativeTime(lastActivity, nowMs) : '未知'}
+                      ${escapeHtml(rightTimeLabel)}
                     </span>
                   </div>
                   <div class="floor-task-line">${escapeHtml(taskLine)}</div>
@@ -517,7 +547,7 @@ export function renderTowerView({
                   }
                   <div class="source-meta tabular" style="display:flex;justify-content:space-between;gap:6px;">
                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">來源：${escapeHtml(floor.dataSource?.label || '未串接')}</span>
-                    <span style="flex-shrink:0;">${floor.ackStatus && floor.ackStatus !== 'NONE' ? ack.label : ''}</span>
+                    <span style="flex-shrink:0;">${dotMon ? '非即時心跳' : floor.ackStatus && floor.ackStatus !== 'NONE' ? ack.label : ''}</span>
                   </div>
                 </div>
               </button>

@@ -40,9 +40,11 @@ const latestCommit = commits[0] || null;
 const v01Tag = tags.find((t) => t.name === 'v0.1.0') || null;
 const v02Tag = tags.find((t) => t.name === 'v0.2.0') || null;
 const v03Tag = tags.find((t) => t.name === 'v0.3.0') || null;
+const v031Tag = tags.find((t) => t.name === 'v0.3.1') || null;
+const v032Tag = tags.find((t) => t.name === 'v0.3.2') || null;
 
 const baseSnapshot = {
-  schemaVersion: 'tower-telemetry/v3.2',
+  schemaVersion: 'tower-telemetry/v3.3',
   isMock: false,
   dataMode: 'real',
   sourceLabel: `真實資料同步快照（${REPO}）`,
@@ -50,9 +52,15 @@ const baseSnapshot = {
   generatedAt: syncedAt,
   preservedReleases: [
     {
+      tag: 'v0.3.2',
+      sha: v032Tag?.commit?.sha || 'bab70c30379e449b138926c3a2f0dfb1fab7a303',
+      branch: 'release/v0.3.2',
+      updatedAt: syncedAt
+    },
+    {
       tag: 'v0.3.1',
-      sha: 'd4bdd8ab6c916f1500fe04ec0922f99b4289328d',
-      branch: 'main',
+      sha: v031Tag?.commit?.sha || 'd4bdd8ab6c916f1500fe04ec0922f99b4289328d',
+      branch: 'release/v0.3.1',
       updatedAt: syncedAt
     },
     {
