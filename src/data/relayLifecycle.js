@@ -653,26 +653,31 @@ export function validateTowerAgentReportV1(
     return { valid: false, errors: [`偵測到禁止公開敏感資料（${leaks.join(', ')}）`] };
   }
 
-  // 1. Source verification (strict public repo issue & comment URL boundary)
-  if (!issue || !Number.isInteger(issue.number) || issue.number < 1) {
-    errors.push('來源 Issue 編號無效');
-  } else {
+  // 1. Strict required source verification (positive integer comment ID + exact canonical public repo issue & comment URLs)
+  const hasValidIssueNum = Boolean(issue && Number.isSafeInteger(issue.number) && issue.number >= 1);
+  const hasValidCommentId = Boolean(
+    typeof comment?.id === 'number' && Number.isSafeInteger(comment.id) && comment.id >= 1
+  );
+  if (!hasValidIssueNum) {
+    errors.push('來源 Issue 編號缺失或無效');
+  }
+  if (!hasValidCommentId) {
+    errors.push('來源 Comment ID 缺失或非正整數');
+  }
+  if (hasValidIssueNum) {
     const expectedIssueUrl = `https://github.com/${GITHUB_REPO_SLUG}/issues/${issue.number}`;
-    if (issue.html_url) {
-      if (!isAllowedPublicUrl(issue.html_url) || issue.html_url.trim() !== expectedIssueUrl) {
-        errors.push('來源 Issue URL 不在允許公開倉庫範圍內');
-      }
+    const rawIssueUrl = typeof issue.html_url === 'string' ? issue.html_url.trim() : '';
+    if (!rawIssueUrl || !isAllowedPublicUrl(rawIssueUrl) || rawIssueUrl !== expectedIssueUrl) {
+      errors.push('來源 Issue URL 缺失或不在允許公開倉庫範圍內');
     }
-    if (comment?.html_url) {
-      const expectedPrefix = `${expectedIssueUrl}#issuecomment-`;
-      const trimmedUrl = comment.html_url.trim();
-      if (!isAllowedPublicUrl(trimmedUrl) || !trimmedUrl.startsWith(expectedPrefix)) {
-        errors.push('來源 Comment URL 與所屬 Issue 路徑不符');
-      } else if (Number.isFinite(Number(comment?.id))) {
-        const expectedCommentUrl = `${expectedPrefix}${Number(comment.id)}`;
-        if (trimmedUrl !== expectedCommentUrl) {
-          errors.push('來源 Comment URL 與 Comment ID 不一致');
-        }
+
+    const rawCommentUrl = typeof comment?.html_url === 'string' ? comment.html_url.trim() : '';
+    if (!rawCommentUrl || !isAllowedPublicUrl(rawCommentUrl)) {
+      errors.push('來源 Comment URL 缺失或不在允許公開倉庫範圍內');
+    } else if (hasValidCommentId) {
+      const expectedCommentUrl = `${expectedIssueUrl}#issuecomment-${comment.id}`;
+      if (rawCommentUrl !== expectedCommentUrl) {
+        errors.push('來源 Comment URL 與所屬 Issue / Comment ID 不一致');
       }
     }
   }
@@ -725,12 +730,24 @@ export function validateTowerAgentReportV1(
     }
   }
 
-  // 4. Strict UTC ISO format & chronological ordering:
+  // 4. Strict required UTC ISO timestamps & exact chronological ordering:
   //    issue.created_at <= observed_at <= executed_at <= comment.created_at <= nowMs
+  const issueCreatedRaw = typeof issue?.created_at === 'string' ? issue.created_at.trim() : '';
+  const commentCreatedRaw = typeof comment?.created_at === 'string' ? comment.created_at.trim() : '';
   const observedRaw = typeof fields.observed_at === 'string' ? fields.observed_at.trim() : '';
   const executedRaw = typeof fields.executed_at === 'string' ? fields.executed_at.trim() : '';
+
+  const issueCreatedValid = ISO_UTC_RE.test(issueCreatedRaw) && Number.isFinite(Date.parse(issueCreatedRaw));
+  const commentCreatedValid = ISO_UTC_RE.test(commentCreatedRaw) && Number.isFinite(Date.parse(commentCreatedRaw));
   const observedValid = ISO_UTC_RE.test(observedRaw) && Number.isFinite(Date.parse(observedRaw));
   const executedValid = ISO_UTC_RE.test(executedRaw) && Number.isFinite(Date.parse(executedRaw));
+
+  if (!issueCreatedValid) {
+    errors.push('GitHub issue.created_at 缺失或非有效 UTC ISO-8601 時間');
+  }
+  if (!commentCreatedValid) {
+    errors.push('GitHub comment.created_at 缺失或非有效 UTC ISO-8601 時間');
+  }
   if (!observedValid) {
     errors.push('observed_at 必須為有效 UTC ISO-8601 時間');
   }
@@ -738,39 +755,36 @@ export function validateTowerAgentReportV1(
     errors.push('executed_at 必須為有效 UTC ISO-8601 時間');
   }
 
-  const issueCreatedMs = isValidIso(issue?.created_at) ? Date.parse(issue.created_at) : NaN;
-  const commentMs = isValidIso(comment?.created_at) ? Date.parse(comment.created_at) : NaN;
+  const issueCreatedMs = issueCreatedValid ? Date.parse(issueCreatedRaw) : NaN;
+  const commentMs = commentCreatedValid ? Date.parse(commentCreatedRaw) : NaN;
   const observedMs = observedValid ? Date.parse(observedRaw) : NaN;
   const executedMs = executedValid ? Date.parse(executedRaw) : NaN;
 
-  if (!Number.isFinite(commentMs)) {
-    errors.push('GitHub comment.created_at 缺失或無效');
-  }
-  if (Number.isFinite(issueCreatedMs) && Number.isFinite(commentMs) && commentMs < issueCreatedMs - 60_000) {
+  if (Number.isFinite(issueCreatedMs) && Number.isFinite(commentMs) && commentMs < issueCreatedMs) {
     errors.push('UTC 時間順序錯誤：留言時間早於 Issue 建立時間');
   }
-  if (Number.isFinite(issueCreatedMs) && Number.isFinite(observedMs) && observedMs < issueCreatedMs - 60_000) {
+  if (Number.isFinite(issueCreatedMs) && Number.isFinite(observedMs) && observedMs < issueCreatedMs) {
     errors.push('UTC 時間順序錯誤：observed_at 早於 Issue 建立時間');
   }
-  if (Number.isFinite(issueCreatedMs) && Number.isFinite(executedMs) && executedMs < issueCreatedMs - 60_000) {
+  if (Number.isFinite(issueCreatedMs) && Number.isFinite(executedMs) && executedMs < issueCreatedMs) {
     errors.push('UTC 時間順序錯誤：executed_at 早於 Issue 建立時間');
   }
-  if (Number.isFinite(observedMs) && Number.isFinite(executedMs) && executedMs < observedMs - 5_000) {
+  if (Number.isFinite(observedMs) && Number.isFinite(executedMs) && executedMs < observedMs) {
     errors.push('UTC 時間順序錯誤：executed_at 早於 observed_at');
   }
-  if (Number.isFinite(observedMs) && Number.isFinite(commentMs) && observedMs > commentMs + 60_000) {
+  if (Number.isFinite(observedMs) && Number.isFinite(commentMs) && observedMs > commentMs) {
     errors.push('UTC 時間順序錯誤：observed_at 晚於 GitHub 留言時間');
   }
-  if (Number.isFinite(executedMs) && Number.isFinite(commentMs) && executedMs > commentMs + 60_000) {
+  if (Number.isFinite(executedMs) && Number.isFinite(commentMs) && executedMs > commentMs) {
     errors.push('UTC 時間順序錯誤：executed_at 晚於 GitHub 留言時間');
   }
-  if (Number.isFinite(observedMs) && observedMs > nowMs + 60_000) {
+  if (Number.isFinite(observedMs) && observedMs > nowMs) {
     errors.push('UTC 時間順序錯誤：observed_at 為未來時間');
   }
-  if (Number.isFinite(executedMs) && executedMs > nowMs + 60_000) {
+  if (Number.isFinite(executedMs) && executedMs > nowMs) {
     errors.push('UTC 時間順序錯誤：executed_at 為未來時間');
   }
-  if (Number.isFinite(commentMs) && commentMs > nowMs + 60_000) {
+  if (Number.isFinite(commentMs) && commentMs > nowMs) {
     errors.push('UTC 時間順序錯誤：GitHub 留言時間為未來時間');
   }
 
@@ -801,12 +815,9 @@ export function validateTowerAgentReportV1(
       limitations: fields.limitations,
       observedAt: observedRaw,
       executedAt: executedRaw,
-      githubWrittenAt: comment.created_at.trim(),
-      commentId: Number.isFinite(Number(comment?.id)) ? Number(comment.id) : null,
-      commentUrl:
-        typeof comment?.html_url === 'string' && isAllowedPublicUrl(comment.html_url)
-          ? comment.html_url.trim()
-          : null,
+      githubWrittenAt: commentCreatedRaw,
+      commentId: comment.id,
+      commentUrl: comment.html_url.trim(),
       receptionMode: schedCheck.receptionMode,
       scheduleEvidenceNote: schedCheck.reason
     }

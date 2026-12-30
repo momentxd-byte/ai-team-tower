@@ -1152,3 +1152,89 @@ test('V0.3.3 Dot Fix 3: Per-request quota budget (5->2 fires 0 comments, 3 prese
     assert.equal(fl.lastHeartbeat, null, `Real floor ${fl.floor}F must NOT claim lastHeartbeat`);
   }
 });
+
+test('V0.3.3 Dot Round 2 Gate: tower-agent-report/v1 rejects missing issue/comment URL, missing/invalid comment ID, missing issue.created_at, and strict boundary timestamp violations (6 probes)', () => {
+  const nowMs = Date.parse('2026-12-30T06:25:00Z');
+
+  // Probe (1): missing issue.html_url -> MUST reject
+  const issueNoUrl = { ...ISSUE_10_MUSE };
+  delete issueNoUrl.html_url;
+
+  // Probe (2): missing comment.html_url -> MUST reject (never fall back deliverable to issue URL)
+  const commentNoUrl = { ...VALID_MUSE_COMMENT };
+  delete commentNoUrl.html_url;
+
+  // Probe (3): missing both comment.id and comment.html_url (plus non-positive / non-integer ID) -> MUST reject
+  const commentNoIdAndUrl = { ...VALID_MUSE_COMMENT };
+  delete commentNoIdAndUrl.id;
+  delete commentNoIdAndUrl.html_url;
+  const commentZeroId = { ...VALID_MUSE_COMMENT, id: 0 };
+
+  // Probe (4): missing issue.created_at -> MUST reject
+  const issueNoCreatedAt = { ...ISSUE_10_MUSE };
+  delete issueNoCreatedAt.created_at;
+
+  // Probe (5): observed_at 40s BEFORE issue.created_at (04:44:44Z vs 04:45:24Z) -> MUST reject (no 60s grace)
+  const commentObservedBeforeIssue40s = {
+    ...VALID_MUSE_COMMENT,
+    body: VALID_MUSE_COMMENT_BODY.replace(
+      'observed_at=2026-12-30T04:49:10Z',
+      'observed_at=2026-12-30T04:44:44Z'
+    )
+  };
+
+  // Probe (6): executed_at 30s AFTER comment.created_at (04:49:46Z vs 04:49:16Z) -> MUST reject (no 60s grace)
+  const commentExecutedAfterComment30s = {
+    ...VALID_MUSE_COMMENT,
+    body: VALID_MUSE_COMMENT_BODY.replace(
+      'executed_at=2026-12-30T04:49:10Z',
+      'executed_at=2026-12-30T04:49:46Z'
+    )
+  };
+
+  // Extra boundary checks: executed_at 1s before observed_at, and comment.created_at 1s in future relative to nowMs
+  const commentExecutedBeforeObserved1s = {
+    ...VALID_MUSE_COMMENT,
+    body: VALID_MUSE_COMMENT_BODY.replace(
+      'executed_at=2026-12-30T04:49:10Z',
+      'executed_at=2026-12-30T04:49:09Z'
+    )
+  };
+
+  const probes = [
+    { name: '1. missing issue.html_url', issue: issueNoUrl, comment: VALID_MUSE_COMMENT, evalNow: nowMs },
+    { name: '2. missing comment.html_url', issue: ISSUE_10_MUSE, comment: commentNoUrl, evalNow: nowMs },
+    { name: '3a. missing comment.id + comment.html_url', issue: ISSUE_10_MUSE, comment: commentNoIdAndUrl, evalNow: nowMs },
+    { name: '3b. non-positive comment.id=0', issue: ISSUE_10_MUSE, comment: commentZeroId, evalNow: nowMs },
+    { name: '4. missing issue.created_at', issue: issueNoCreatedAt, comment: VALID_MUSE_COMMENT, evalNow: nowMs },
+    { name: '5. observed_at 40s before issue.created_at', issue: ISSUE_10_MUSE, comment: commentObservedBeforeIssue40s, evalNow: nowMs },
+    { name: '6. executed_at 30s after comment.created_at', issue: ISSUE_10_MUSE, comment: commentExecutedAfterComment30s, evalNow: nowMs },
+    { name: '7. executed_at 1s before observed_at', issue: ISSUE_10_MUSE, comment: commentExecutedBeforeObserved1s, evalNow: nowMs },
+    { name: '8. comment.created_at 1s after nowMs', issue: ISSUE_10_MUSE, comment: VALID_MUSE_COMMENT, evalNow: Date.parse('2026-12-30T04:49:15Z') }
+  ];
+
+  for (const probe of probes) {
+    const res = evaluateRelayIssue(probe.issue, [probe.comment], probe.evalNow);
+    assert.equal(res.ackStatus, 'PENDING_ACK', `${probe.name}: expected PENDING_ACK`);
+    assert.equal(res.taskState, 'pending_ack', `${probe.name}: expected pending_ack`);
+    assert.equal(res.deliveryCount, 0, `${probe.name}: expected deliveryCount === 0`);
+    assert.equal(res.invalidRepliesRejected, 1, `${probe.name}: expected invalidRepliesRejected === 1`);
+    assert.equal(res.agentReport, null, `${probe.name}: expected agentReport === null`);
+  }
+
+  // Exact equality boundary (issue.created_at == observed_at == executed_at == comment.created_at == nowMs) MUST still PASS
+  const exactEqTime = '2026-12-30T04:49:16Z';
+  const exactIssue = { ...ISSUE_10_MUSE, created_at: exactEqTime };
+  const exactComment = {
+    ...VALID_MUSE_COMMENT,
+    created_at: exactEqTime,
+    body: VALID_MUSE_COMMENT_BODY
+      .replace('observed_at=2026-12-30T04:49:10Z', `observed_at=${exactEqTime}`)
+      .replace('executed_at=2026-12-30T04:49:10Z', `executed_at=${exactEqTime}`)
+  };
+  const exactRes = evaluateRelayIssue(exactIssue, [exactComment], Date.parse(exactEqTime));
+  assert.equal(exactRes.ackStatus, 'ACKED');
+  assert.equal(exactRes.taskState, 'awaiting_review');
+  assert.equal(exactRes.deliveryCount, 1);
+  assert.equal(exactRes.invalidRepliesRejected, 0);
+});
