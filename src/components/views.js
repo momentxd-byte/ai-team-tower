@@ -19,27 +19,36 @@ function escapeHtml(str) {
 }
 
 const TASK_STATE_BADGE = {
+  pending_ack: { label: '等待接收', tone: 'warn' },
   in_progress: { label: '執行中', tone: 'ok' },
   blocked: { label: '阻塞中', tone: 'warn' },
   error: { label: '異常', tone: 'danger' },
+  expired: { label: '已逾期', tone: 'danger' },
+  superseded: { label: '已取代', tone: 'muted' },
+  incompatible_legacy: { label: '格式不相容', tone: 'warn' },
   closed_unverified: { label: '已關閉（未驗證）', tone: 'warn' },
   completed: { label: '已完成', tone: 'idle' }
 };
 
+const ACTIVE_TASK_STATES = new Set(['pending_ack', 'in_progress', 'blocked', 'error']);
+const HISTORICAL_TASK_STATES = new Set(['superseded', 'expired', 'incompatible_legacy', 'closed_unverified']);
+
 /**
- * Tab 2: 任務 (Tasks View — Deduplicated, explicit receptionMode, never guesses unknown progress)
+ * Tab 2: 任務 (Tasks View — Deduplicated, explicit receptionMode, superseding & legacy incompatibility tags)
  */
 export function renderTasksView({ snapshot, taskFilter, nowMs }) {
   const isMock = Boolean(snapshot.isMock);
   const filters = [
     { key: 'all', label: `全部 (${snapshot.tasks.length})` },
-    { key: 'active', label: '進行／阻塞' },
-    { key: 'completed', label: '已完成' }
+    { key: 'active', label: '進行／待接收' },
+    { key: 'completed', label: '已完成' },
+    { key: 'historical', label: '歷史／取代' }
   ];
 
   const items = snapshot.tasks.filter((t) => {
-    if (taskFilter === 'active') return t.state !== 'completed';
+    if (taskFilter === 'active') return ACTIVE_TASK_STATES.has(t.state);
     if (taskFilter === 'completed') return t.state === 'completed';
+    if (taskFilter === 'historical') return HISTORICAL_TASK_STATES.has(t.state);
     return true;
   });
 
@@ -73,12 +82,12 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
             ? `<div class="card card-compact" style="text-align:center;color:var(--ink-muted);font-size:13px;">此篩選條件目前無任務</div>`
             : items
                 .map((t) => {
-                  const badge = TASK_STATE_BADGE[t.state] || TASK_STATE_BADGE.in_progress;
+                  const badge = TASK_STATE_BADGE[t.state] || TASK_STATE_BADGE.pending_ack;
                   const ack = ACK_META[t.ack] || ACK_META.NONE;
                   const rec = RECEPTION_MODE_META[t.receptionMode] || null;
                   const ownerFloor = floorByNum.get(t.ownerFloor);
                   const stall = ownerFloor ? evaluateStallStatus(ownerFloor, nowMs) : { isStalled: false };
-                  const isMatchingActive = ownerFloor?.currentTask?.id === t.id;
+                  const isMatchingActive = ownerFloor?.currentTask?.id === t.id && t.state === 'in_progress';
                   const hasProgress = typeof t.progress === 'number';
 
                   return `
@@ -101,14 +110,26 @@ export function renderTasksView({ snapshot, taskFilter, nowMs }) {
                       <p class="task-title">${escapeHtml(t.title)}</p>
                       ${
                         rec && t.receptionMode !== 'not_applicable'
-                          ? `<div class="source-meta">接收方式：<strong>${escapeHtml(rec.label)}</strong></div>`
+                          ? `<div class="source-meta">接收／核驗：<strong>${escapeHtml(rec.label)}</strong></div>`
                           : ''
                       }
                       ${
-                        t.blocker
-                          ? `<div class="task-blocker-note ${t.state === 'error' ? 'is-error' : ''}">
-                              ${escapeHtml(t.blocker)}
-                            </div>`
+                        t.supersededBy
+                          ? `<div class="source-meta">取代關係：已由 <strong>${escapeHtml(t.supersededBy)}</strong> 可驗證取代</div>`
+                          : ''
+                      }
+                      ${
+                        t.compatibilityNote
+                          ? `<div class="task-blocker-note">${escapeHtml(t.compatibilityNote)}</div>`
+                          : t.blocker
+                            ? `<div class="task-blocker-note ${t.state === 'error' || t.state === 'expired' ? 'is-error' : ''}">
+                                ${escapeHtml(t.blocker)}
+                              </div>`
+                            : ''
+                      }
+                      ${
+                        t.identityNote
+                          ? `<div class="source-meta">身分註記：${escapeHtml(t.identityNote)}</div>`
                           : ''
                       }
                       ${
@@ -152,7 +173,8 @@ export function renderMonitorView({
   simStatus,
   swStatus,
   pollPlan,
-  sceneAdapter
+  sceneAdapter,
+  appVersion = '0.3.2'
 }) {
   const { alerts, counts } = summary;
   const isMock = Boolean(snapshot.isMock);
@@ -222,6 +244,7 @@ export function renderMonitorView({
               </div>
               <p style="margin:0;font-size:12.5px;color:var(--ink-primary);font-weight:600;">
                 ${handoff.issueNumber ? `Issue #${handoff.issueNumber}（${escapeHtml(handoff.taskId || 'ai-relay/v1')}）` : '依 ai-relay/v1 模式 B 協議待機'}
+                ${handoff.commitSha ? `<span class="sha-chip" style="margin-left:4px;">${escapeHtml(formatShortSha(handoff.commitSha))}</span>` : ''}
               </p>
               <p class="source-meta" style="margin:4px 0 0;">
                 接收模式：<strong>${escapeHtml(recMeta?.label || '尚未接收')}</strong> · 驗收判定：<strong>${escapeHtml(handoff.verifiedVerdict || (handoff.isExpired ? '已逾期' : '待回覆'))}</strong>
@@ -231,12 +254,17 @@ export function renderMonitorView({
                   handoff.blockerReason ||
                     handoff.scheduleEvidenceNote ||
                     (handoff.receptionMode === 'auto_scheduled'
-                      ? '已通過可信排程證據雙向接收驗證，阻塞已解除並同步更新任務與績效。'
+                      ? '已通過獨立核驗平台排程證據雙向接收驗證，阻塞已解除並同步更新任務與績效。'
                       : handoff.receptionMode === 'auto_claimed_unverified'
-                        ? '回覆自稱自動排程，但缺少平台可信排程證據，未通過純自動驗收。'
-                        : '已通過人工觸發 GitHub 回寫驗證（與純自動喚醒分開驗收），阻塞已解除並更新任務與績效。')
+                        ? '回覆自稱排程執行，但缺少獨立平台排程核驗，不可宣稱無人值守。'
+                        : '已通過人工觸發 GitHub 回寫驗證（與自動排程分開標示），阻塞已解除並更新任務與績效。')
                 )}
               </p>
+              ${
+                handoff.identityNote
+                  ? `<p class="source-meta" style="margin:3px 0 0;">代理身分核驗：${escapeHtml(handoff.identityNote)}</p>`
+                  : ''
+              }
               ${
                 handoff.updatedAt
                   ? `<p class="source-meta tabular" style="margin:4px 0 0;">來源：${escapeHtml(handoff.source || 'GitHub')} · 更新：${formatTimestampTpe(handoff.updatedAt)}</p>`
@@ -345,7 +373,7 @@ export function renderMonitorView({
       </div>
 
       <div class="honesty-note">
-        <strong>系統與安全：</strong>${escapeHtml(swStatus)} · 渲染架構：${escapeHtml(sceneAdapter?.activeLabel || '2.5D')}（預留 3D 介面）· 公開資料採正面白名單過濾，不含憑證與私人內容。
+        <strong>系統與安全（V${escapeHtml(appVersion)}）：</strong>${escapeHtml(swStatus)} · 渲染架構：${escapeHtml(sceneAdapter?.activeLabel || '2.5D')}（預留 3D 介面）· 公開資料採正面白名單過濾，不含憑證與私人內容。
       </div>
     </section>
   `;

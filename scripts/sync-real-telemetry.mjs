@@ -42,13 +42,19 @@ const v02Tag = tags.find((t) => t.name === 'v0.2.0') || null;
 const v03Tag = tags.find((t) => t.name === 'v0.3.0') || null;
 
 const baseSnapshot = {
-  schemaVersion: 'tower-telemetry/v3.1',
+  schemaVersion: 'tower-telemetry/v3.2',
   isMock: false,
   dataMode: 'real',
   sourceLabel: `真實資料同步快照（${REPO}）`,
   syncedAt,
   generatedAt: syncedAt,
   preservedReleases: [
+    {
+      tag: 'v0.3.1',
+      sha: 'd4bdd8ab6c916f1500fe04ec0922f99b4289328d',
+      branch: 'main',
+      updatedAt: syncedAt
+    },
     {
       tag: 'v0.3.0',
       sha: v03Tag?.commit?.sha || '710da5700496a2de13428eee443aa6454f6e8f81',
@@ -139,29 +145,19 @@ const baseSnapshot = {
       name: 'Antigravity',
       roomTitle: 'Antigravity 自主開發室',
       role: '雲端全端自主開發與測試',
-      status: 'working',
+      status: 'idle',
       avatarTheme: 'antigravity',
       roomTheme: 'engineering',
       dataMode: 'real',
-      ackStatus: 'ACKED',
+      ackStatus: 'NONE',
       commitSha: latestCommit?.sha || null,
-      currentTask: {
-        id: 'TOWER-V03',
-        title: 'AI Team Tower V0.3 自動同步、白名單安全、老闆總覽與跨 AI 審查',
-        progress: null,
-        sha: latestCommit?.sha || null,
-        startedAt: '2026-12-30T00:53:39Z',
-        lastActivityAt: latestCommit?.commit?.committer?.date || syncedAt,
-        lastProgressAt: latestCommit?.commit?.committer?.date || syncedAt,
-        source: `GitHub Commits (${REPO})`,
-        updatedAt: syncedAt
-      },
+      currentTask: null,
       workMinutesToday: null,
       githubLastActivityAt: latestCommit?.commit?.committer?.date || null,
-      aiHeartbeatAt: syncedAt,
-      lastHeartbeat: syncedAt,
+      aiHeartbeatAt: null,
+      lastHeartbeat: null,
       lastActivityAt: latestCommit?.commit?.committer?.date || null,
-      latestOutcome: '已完成 V0.1 / V0.2 交付，正自主開發並驗證 V0.3',
+      latestOutcome: '基準版本 V0.3.1（d4bdd8a），依 GitHub Issue 實況同步中',
       blockerReason: null,
       acceptanceResult: '待驗收',
       quota: resolveRealAgentQuota('antigravity', syncedAt),

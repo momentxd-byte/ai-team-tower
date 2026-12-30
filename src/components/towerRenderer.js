@@ -490,7 +490,7 @@ export function renderTowerView({
                 <div class="floor-scene">
                   <span class="floor-plaque tabular">${floor.floor}F</span>
                   <span class="floor-alert-tag" data-status="${floor.status}">
-                    ${meta.label}${stall.isStalled ? ' · 停滯' : ''}
+                    ${floor.status === 'blocked' && floor.ackStatus === 'PENDING_ACK' ? '等待接收' : meta.label}${stall.isStalled ? ' · 停滯' : ''}
                   </span>
                   ${renderFloorSvg(floor, theme)}
                 </div>

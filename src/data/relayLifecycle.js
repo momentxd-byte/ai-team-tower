@@ -1,25 +1,44 @@
 import { parseRelayV1Block } from './statusRules.js';
 
 /**
- * V0.3.1 Hardened GitHub `ai-relay/v1` Lifecycle, Identity, Verdict & Schedule-Evidence Engine.
- * Strict security guarantees:
- * 1. Strict verification of `protocol`, `task_id`, `nonce`, `sender === dispatch.receiver`,
- *    `receiver === dispatch.sender`, `expires_at` window, AND trusted GitHub comment author (`user.login` + `author_association`).
- * 2. FORBIDS auto-PASS when an issue is closed without verified reply OR when `result.verdict` is missing/invalid.
- * 3. `auto_scheduled` requires BOTH timing cross-check (`comment.created_at >= scheduled_run_time`) AND
- *    independent platform attestation (`verifiedScheduleRefs`); JSON self-declaration alone is downgraded to `auto_claimed_unverified`.
- * 4. Strict duplicate-reply guard (first chronological valid reply wins) and canonical task_id deduplication.
+ * V0.3.2 Hardened GitHub `ai-relay/v1` Mode B Protocol, Identity, Superseding & Schedule-Evidence Engine.
+ * Guarantees:
+ * 1. Canonical Mode B reply requires explicit `protocol === "ai-relay/v1"`, `mode === "B"`,
+ *    `task_id`, `nonce`, reversed `sender`/`receiver`, `status`, AND inside `result`:
+ *    `result.verdict`, `result.executed_at`, `result.execution_mode`. Arithmetic/domain data goes inside `result`.
+ * 2. Incompatible legacy replies (e.g. top-level verdict/executed_at or non-standard execution_mode)
+ *    are explicitly tagged `legacy_incompatible` / `incompatible_legacy` and NEVER defaulted to PASS.
+ * 3. Strict trusted GitHub author check REQUIRES both allowed `user.login` AND explicit `author_association`.
+ * 4. Shared-account identity caveat is explicitly tracked (`performed_via_github_app` vs shared login);
+ *    sharing one GitHub account never equals verified independent agent identity.
+ * 5. Separates 3 execution proof tiers: `manual_github`, `auto_claimed_unverified`, `auto_scheduled`.
+ * 6. Un-ACKed open tasks are strictly `pending_ack` ("等待接收"), NEVER `in_progress` ("執行中").
+ * 7. Per-task commit SHA is extracted strictly from the issue/reply's own payload (never unrelated latest commits).
+ * 8. Older uncompleted tasks are marked `superseded` ONLY via verifiable machine-readable references.
  */
 
 export const ALLOWED_PROTOCOL = 'ai-relay/v1';
+export const ALLOWED_MODE = 'B';
 
 export const TRUSTED_GITHUB_LOGINS = Object.freeze(['momentxd-byte']);
 export const TRUSTED_AUTHOR_ASSOCIATIONS = Object.freeze(['OWNER', 'COLLABORATOR', 'MEMBER']);
 export const ALLOWED_VERDICTS = Object.freeze(['PASS', 'CONDITIONAL_PASS', 'FAIL']);
+export const ALLOWED_EXECUTION_MODES = Object.freeze(['manual_github', 'scheduled_unattended']);
 export const TRUSTED_SCHEDULE_ATTESTATIONS = Object.freeze([
   'github_actions_schedule',
   'platform_trigger_audit'
 ]);
+
+export const EXPECTED_GITHUB_APP_SLUGS = Object.freeze({
+  'chatgpt-external': 'chatgpt-codex-connector',
+  'chatgpt': 'chatgpt-codex-connector',
+  'antigravity-remote': 'antigravity-for-github',
+  'antigravity': 'antigravity-for-github'
+});
+
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+const SHA_RE = /^[0-9a-f]{7,40}$/i;
+const HEX_SHA_FINDER_RE = /\b[0-9a-f]{7,40}\b/gi;
 
 export const RECEIVER_TO_FLOOR = Object.freeze({
   'boss': { floor: 7, name: '老闆（使用者）' },
@@ -35,15 +54,31 @@ export const RECEIVER_TO_FLOOR = Object.freeze({
 });
 
 export const RECEPTION_MODE_META = Object.freeze({
-  auto_scheduled: { label: '自動排程接收（已核可信排程證據）', tone: 'ok' },
-  auto_claimed_unverified: { label: '自稱自動排程（缺平台排程證據，未通過純自動驗收）', tone: 'warn' },
-  manual_github: { label: '人工觸發 GitHub 回覆（僅通路驗證）', tone: 'idle' },
+  auto_scheduled: { label: '獨立核驗排程執行（已交叉核驗平台紀錄）', tone: 'ok' },
+  auto_claimed_unverified: { label: '自稱排程執行（缺獨立平台核驗，不可宣稱無人值守）', tone: 'warn' },
+  manual_github: { label: '人工觸發 GitHub 回覆（非自動排程）', tone: 'idle' },
   manual_external: { label: '站外人工轉達（無 GitHub 回覆）', tone: 'warn' },
-  unreceived: { label: '尚未接收（無 ACK）', tone: 'warn' },
+  unreceived: { label: '等待接收（尚未收到可信 ACK）', tone: 'warn' },
   expired_unreceived: { label: '已逾期未接收（禁沿用舊 nonce）', tone: 'danger' },
   closed_unverified: { label: 'Issue 已關閉（無有效回覆驗證，不判 PASS）', tone: 'warn' },
+  legacy_incompatible: { label: '不相容歷史格式（已標註，不默認 PASS）', tone: 'warn' },
+  superseded: { label: '歷史紀錄（已由新任務可驗證取代）', tone: 'muted' },
   not_applicable: { label: '不適用', tone: 'muted' }
 });
+
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isValidIso(val) {
+  return typeof val === 'string' && ISO_RE.test(val.trim()) && Number.isFinite(Date.parse(val.trim()));
+}
+
+function sanitizeSha(val) {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return SHA_RE.test(trimmed) ? trimmed : null;
+}
 
 export function canonicalTaskKey(taskId) {
   return String(taskId || '').trim().toUpperCase();
@@ -56,50 +91,285 @@ export function resolveFloorForAgent(agentId) {
 }
 
 /**
- * Verify that a GitHub comment was posted by a trusted GitHub account on this public repository.
- * Prevents arbitrary public GitHub users from spoofing `sender: "chatgpt-external"` in JSON.
+ * Construct and validate a canonical `ai-relay/v1` Mode B reply payload.
+ * Guarantees all arithmetic or domain outputs live inside `result` alongside required
+ * `result.verdict`, `result.executed_at`, and `result.execution_mode`.
+ */
+export function buildCanonicalRelayReply({
+  taskId,
+  nonce,
+  sender,
+  receiver,
+  status = 'COMPLETED',
+  verdict,
+  executedAt,
+  executionMode = 'manual_github',
+  extraResult = {}
+}) {
+  const normalizedStatus = String(status || '').trim().toUpperCase();
+  if (normalizedStatus !== 'COMPLETED' && normalizedStatus !== 'FAILED') {
+    throw new Error(`INVALID_RELAY_STATUS: ${status}`);
+  }
+  const normalizedVerdict = String(verdict || '').trim().toUpperCase();
+  if (!ALLOWED_VERDICTS.includes(normalizedVerdict)) {
+    throw new Error(`INVALID_RELAY_VERDICT: ${verdict}`);
+  }
+  if (normalizedStatus === 'FAILED' && normalizedVerdict !== 'FAIL') {
+    throw new Error('INVALID_RELAY_VERDICT: FAILED status requires verdict === "FAIL"');
+  }
+  if (!isValidIso(executedAt)) {
+    throw new Error(`INVALID_EXECUTED_AT: ${executedAt}`);
+  }
+  if (!ALLOWED_EXECUTION_MODES.includes(executionMode)) {
+    throw new Error(`INVALID_EXECUTION_MODE: ${executionMode}`);
+  }
+  if (!taskId || !sender || !receiver || sender === receiver) {
+    throw new Error('INVALID_RELAY_ENVELOPE: taskId, sender, receiver required and sender !== receiver');
+  }
+
+  return {
+    protocol: ALLOWED_PROTOCOL,
+    mode: ALLOWED_MODE,
+    task_id: String(taskId).trim(),
+    nonce: nonce === null || nonce === undefined ? null : String(nonce).trim(),
+    sender: String(sender).trim(),
+    receiver: String(receiver).trim(),
+    status: normalizedStatus,
+    result: {
+      ...extraResult,
+      verdict: normalizedVerdict,
+      executed_at: executedAt.trim(),
+      execution_mode: executionMode
+    }
+  };
+}
+
+/**
+ * Strict Trusted GitHub Comment Author verification (V0.3.2).
+ * REQUIRES BOTH an allowed `user.login` AND an explicit trusted `author_association`.
+ * Missing or null `author_association` is strictly rejected.
  */
 export function isTrustedCommentAuthor(comment, options = {}) {
   const allowedLogins = (options.trustedLogins || TRUSTED_GITHUB_LOGINS).map((s) =>
     String(s).toLowerCase()
   );
-  const allowedAssoc = options.trustedAssociations || TRUSTED_AUTHOR_ASSOCIATIONS;
+  const allowedAssoc = (options.trustedAssociations || TRUSTED_AUTHOR_ASSOCIATIONS).map((s) =>
+    String(s).toUpperCase()
+  );
 
   const login = typeof comment?.user?.login === 'string' ? comment.user.login.trim().toLowerCase() : '';
   if (!login || !allowedLogins.includes(login)) {
     return false;
   }
 
-  if (comment.author_association !== undefined && comment.author_association !== null) {
-    const assoc = String(comment.author_association).toUpperCase();
-    if (!allowedAssoc.includes(assoc)) {
-      return false;
-    }
+  if (typeof comment?.author_association !== 'string' || !comment.author_association.trim()) {
+    return false;
   }
 
-  return true;
+  const assoc = comment.author_association.trim().toUpperCase();
+  return allowedAssoc.includes(assoc);
 }
 
 /**
- * Validate verifiable schedule execution evidence.
- * Self-declared `"execution_mode": "scheduled_unattended"` alone NEVER qualifies as `auto_scheduled`.
+ * Distinguish agents sharing a single GitHub user account.
+ * Explicitly states that a shared GitHub login alone NEVER proves independent agent identity.
+ */
+export function evaluateAgentIdentityAttestation(comment, claimedSender) {
+  const login = typeof comment?.user?.login === 'string' ? comment.user.login.trim() : '未知帳號';
+  const appSlug =
+    typeof comment?.performed_via_github_app?.slug === 'string'
+      ? comment.performed_via_github_app.slug.trim().toLowerCase()
+      : null;
+  const expectedSlug = claimedSender
+    ? EXPECTED_GITHUB_APP_SLUGS[String(claimedSender).trim().toLowerCase()] || null
+    : null;
+
+  if (appSlug && expectedSlug && appSlug === expectedSlug) {
+    return {
+      attestation: 'app_attested_shared_account',
+      note: `帳號 ${login} 透過對應 GitHub App（${appSlug}）寫入；共用帳號仍不等於獨立使用者身分`
+    };
+  }
+  if (appSlug && expectedSlug && appSlug !== expectedSlug) {
+    return {
+      attestation: 'shared_account_unverified_agent',
+      note: `共用帳號（${login}）App 來源為 ${appSlug}（與宣告代理 ${claimedSender} 預期 ${expectedSlug} 不符），獨立代理身分未驗證`
+    };
+  }
+  return {
+    attestation: 'shared_account_unverified_agent',
+    note: `共用 GitHub 帳號（${login}）且無專屬 App 憑證綁定；共用帳號不等於獨立代理身分已驗證`
+  };
+}
+
+/**
+ * Validate canonical `ai-relay/v1` Mode B completion reply and explicitly diagnose legacy incompatibilities.
+ */
+export function validateCanonicalRelayReply(payload, dispatch, comment, options = {}) {
+  const reasons = [];
+  const legacyReasons = [];
+
+  if (!isPlainObject(payload)) {
+    return { valid: false, isLegacyIncompatible: false, reasons: ['回覆內容非 JSON 物件'] };
+  }
+
+  const expectedMode = String(dispatch?.mode || ALLOWED_MODE).trim().toUpperCase();
+  const payloadProto = typeof payload.protocol === 'string' ? payload.protocol.trim() : '';
+  const payloadMode = typeof payload.mode === 'string' ? payload.mode.trim().toUpperCase() : '';
+
+  const taskOk = payload.task_id === dispatch.task_id;
+  const nonceOk = typeof payload.nonce === 'string' && payload.nonce === dispatch.nonce;
+  const senderOk = payload.sender === dispatch.receiver && payload.sender !== dispatch.sender;
+  const receiverOk = payload.receiver === dispatch.sender;
+
+  if (!taskOk || !nonceOk || !senderOk || !receiverOk) {
+    if (!taskOk) reasons.push('task_id 不符');
+    if (!nonceOk) reasons.push('nonce 不符');
+    if (!senderOk || !receiverOk) reasons.push('sender/receiver 未正確反轉');
+    return { valid: false, isLegacyIncompatible: false, reasons };
+  }
+
+  // From here on, task_id + nonce + reversed sender/receiver match this dispatch.
+  // Check strict canonical Mode B fields; failures on schema/placement are classified clearly.
+  if (payloadProto !== ALLOWED_PROTOCOL) {
+    reasons.push(`缺少或錯誤 protocol（要求 "${ALLOWED_PROTOCOL}"）`);
+    if (!payloadProto) legacyReasons.push('缺少頂層 protocol 欄位');
+  }
+  if (payloadMode !== expectedMode) {
+    reasons.push(`缺少或錯誤 mode（要求 "${expectedMode}"）`);
+    if (!payloadMode) legacyReasons.push('缺少頂層 mode 欄位');
+  }
+
+  const status = typeof payload.status === 'string' ? payload.status.trim().toUpperCase() : '';
+  if (status !== 'COMPLETED' && status !== 'FAILED') {
+    reasons.push(`非合法結案 status（${status || '空值'}）`);
+    return { valid: false, isLegacyIncompatible: false, reasons };
+  }
+
+  const resObj = isPlainObject(payload.result) ? payload.result : null;
+  const hasTopLevelLegacyFields = Boolean(
+    payload.verdict !== undefined ||
+      payload.executed_at !== undefined ||
+      payload.execution_mode !== undefined ||
+      payload.schedule_evidence !== undefined
+  );
+
+  if (!resObj) {
+    reasons.push('缺少 result 物件');
+    if (hasTopLevelLegacyFields) {
+      legacyReasons.push('舊格式將 verdict/executed_at/execution_mode 置於頂層而非 result 內');
+    }
+  } else {
+    // 1. result.verdict REQUIRED
+    const rawV = typeof resObj.verdict === 'string' ? resObj.verdict.trim().toUpperCase() : '';
+    if (!ALLOWED_VERDICTS.includes(rawV)) {
+      reasons.push('缺少或無效 result.verdict');
+      if (typeof payload.verdict === 'string') {
+        legacyReasons.push('verdict 位於頂層而非 result.verdict');
+      }
+    } else if (status === 'FAILED' && rawV !== 'FAIL') {
+      reasons.push('FAILED 狀態必須搭配 result.verdict = "FAIL"');
+    }
+
+    // 2. result.executed_at REQUIRED & valid ISO
+    if (!isValidIso(resObj.executed_at)) {
+      reasons.push('缺少或無效 result.executed_at');
+      if (isValidIso(payload.executed_at)) {
+        legacyReasons.push('executed_at 位於頂層而非 result.executed_at');
+      }
+    }
+
+    // 3. result.execution_mode REQUIRED & closed enum
+    const rawExecMode = typeof resObj.execution_mode === 'string' ? resObj.execution_mode.trim() : '';
+    if (!ALLOWED_EXECUTION_MODES.includes(rawExecMode)) {
+      reasons.push(
+        `缺少或非標準 result.execution_mode（僅允許 ${ALLOWED_EXECUTION_MODES.join(' / ')}）`
+      );
+      if (typeof payload.execution_mode === 'string' && payload.execution_mode.trim()) {
+        legacyReasons.push(`非標準頂層 execution_mode: ${payload.execution_mode.trim()}`);
+      } else if (rawExecMode) {
+        legacyReasons.push(`非標準 execution_mode: ${rawExecMode}`);
+      }
+    }
+  }
+
+  if (reasons.length > 0) {
+    const hasAnyVerdict = Boolean(
+      (typeof resObj?.verdict === 'string' && ALLOWED_VERDICTS.includes(resObj.verdict.trim().toUpperCase())) ||
+        (typeof payload.verdict === 'string' && ALLOWED_VERDICTS.includes(payload.verdict.trim().toUpperCase()))
+    );
+    const isLegacyIncompatible = hasAnyVerdict && (hasTopLevelLegacyFields || legacyReasons.length > 0);
+    return {
+      valid: false,
+      isLegacyIncompatible,
+      reasons: legacyReasons.length > 0 ? legacyReasons : reasons
+    };
+  }
+
+  // 4. Validate executed_at against dispatch/expiry/comment time window
+  const dispatchMs = Date.parse(dispatch.created_at || '');
+  const expiresMs = Date.parse(dispatch.expires_at || '');
+  const commentMs = Date.parse(comment?.created_at || '');
+  const executedMs = Date.parse(resObj.executed_at);
+
+  if (Number.isFinite(expiresMs) && executedMs > expiresMs) {
+    return {
+      valid: false,
+      isLegacyIncompatible: false,
+      isExpiredTimestamp: true,
+      reasons: ['result.executed_at 晚於任務有效期限 expires_at']
+    };
+  }
+  if (Number.isFinite(dispatchMs) && executedMs < dispatchMs - 60_000) {
+    return {
+      valid: false,
+      isLegacyIncompatible: false,
+      reasons: ['result.executed_at 早於派工時間 created_at']
+    };
+  }
+  if (Number.isFinite(commentMs) && executedMs > commentMs + 60_000) {
+    return {
+      valid: false,
+      isLegacyIncompatible: false,
+      reasons: ['result.executed_at 晚於留言發布時間（不合法未來時間戳）']
+    };
+  }
+
+  const rawVerdict = resObj.verdict.trim().toUpperCase();
+  const normalizedVerdict = rawVerdict === 'CONDITIONAL_PASS' ? '有條件通過' : rawVerdict;
+
+  return {
+    valid: true,
+    isLegacyIncompatible: false,
+    verdict: normalizedVerdict,
+    executedAt: resObj.executed_at.trim(),
+    executionMode: resObj.execution_mode.trim(),
+    reasons: []
+  };
+}
+
+/**
+ * Validate verifiable schedule execution evidence (3 distinct tiers).
+ * Tier 1: `manual_github` — human/manual GitHub reply (never claims unattended).
+ * Tier 2: `auto_claimed_unverified` — JSON claims `scheduled_unattended` without independent host attestation.
+ * Tier 3: `auto_scheduled` — complete `result.schedule_evidence` + anti-premature check + `verifiedScheduleRefs`.
  */
 export function verifyScheduleExecutionEvidence(payload, comment, options = {}) {
-  const rawMode = String(payload?.result?.execution_mode || payload?.execution_mode || '').trim();
+  const rawMode = String(payload?.result?.execution_mode || '').trim();
   if (rawMode !== 'scheduled_unattended') {
     return {
       receptionMode: 'manual_github',
       scheduleVerified: false,
-      reason: '人工觸發 GitHub 回覆（與純自動排程分開驗收）'
+      reason: '人工觸發 GitHub 回覆（與自動排程分開標示，不宣稱無人值守）'
     };
   }
 
   const ev = payload?.result?.schedule_evidence;
-  if (!ev || typeof ev !== 'object' || Array.isArray(ev)) {
+  if (!isPlainObject(ev)) {
     return {
       receptionMode: 'auto_claimed_unverified',
       scheduleVerified: false,
-      reason: '僅於 JSON 自行宣告 scheduled_unattended，缺少 schedule_evidence，不得判為純自動接收'
+      reason: '僅於 JSON 自稱 scheduled_unattended，缺少 result.schedule_evidence，不得宣稱無人值守'
     };
   }
 
@@ -120,20 +390,18 @@ export function verifyScheduleExecutionEvidence(payload, comment, options = {}) 
     return {
       receptionMode: 'auto_claimed_unverified',
       scheduleVerified: false,
-      reason: '排程證據欄位不完整（缺少有效 trigger_id、時間戳或 zero_human_relay=true）'
+      reason: '自稱排程但證據欄位不完整（缺少有效 trigger_id、時間戳或 zero_human_relay=true）'
     };
   }
 
-  // Anti-premature check: comment and actual wakeup must NOT precede scheduled_run_time
   if (wakeupMs < scheduledMs - 5_000 || commentMs < scheduledMs || commentMs < wakeupMs - 5_000) {
     return {
       receptionMode: 'auto_claimed_unverified',
       scheduleVerified: false,
-      reason: '留言時間或喚醒時間早於排程預定時間，疑似提前寫入，不得判為純自動接收'
+      reason: '留言或喚醒時間早於排程預定時間，疑似提前寫入，降級為未核驗自稱排程'
     };
   }
 
-  // Require independent platform attestation cross-checked outside the comment JSON
   const verifiedRefs = options.verifiedScheduleRefs;
   const hasHostAttestation =
     TRUSTED_SCHEDULE_ATTESTATIONS.includes(attestationType) &&
@@ -145,19 +413,111 @@ export function verifyScheduleExecutionEvidence(payload, comment, options = {}) 
     return {
       receptionMode: 'auto_claimed_unverified',
       scheduleVerified: false,
-      reason: '僅具留言內自述時間戳，尚未經獨立平台排程紀錄（verifiedScheduleRefs）交叉核驗'
+      reason: '僅具留言內自述排程欄位，尚未經獨立平台排程紀錄（verifiedScheduleRefs）核驗，不可宣稱無人值守'
     };
   }
 
   return {
     receptionMode: 'auto_scheduled',
     scheduleVerified: true,
-    reason: `已交叉核驗平台排程證據（${attestationType}:${attestationRef}）`
+    reason: `已交叉核驗獨立平台排程證據（${attestationType}:${attestationRef}）`
   };
 }
 
 /**
- * Evaluate a single GitHub Issue + its comments under hardened `ai-relay/v1` rules.
+ * Extract commit SHA strictly from THIS issue or its verified replies.
+ * NEVER falls back to an unrelated latest repository commit.
+ */
+function extractOwnCommitSha(dispatch, verifiedReplyPayload, ackPayload) {
+  const candidates = [
+    verifiedReplyPayload?.result?.reviewed_sha,
+    verifiedReplyPayload?.result?.commit_sha,
+    verifiedReplyPayload?.result?.sha,
+    dispatch?.task?.commit_sha,
+    dispatch?.task?.sha,
+    dispatch?.commit_sha,
+    dispatch?.base_sha,
+    ackPayload?.commit_sha,
+    ackPayload?.base_sha
+  ];
+  for (const c of candidates) {
+    const valid = sanitizeSha(c);
+    if (valid) return valid;
+  }
+  return null;
+}
+
+/**
+ * Extract verifiable superseding references declared inside a dispatch JSON block.
+ */
+function extractSupersedingDeclarations(dispatch) {
+  const supersedesTaskIds = new Set();
+  const supersedesIssueNumbers = new Set();
+  const preservedReleaseShas = new Set();
+
+  if (!isPlainObject(dispatch)) {
+    return { supersedesTaskIds, supersedesIssueNumbers, preservedReleaseShas };
+  }
+
+  if (typeof dispatch.supersedes_task_id === 'string' && dispatch.supersedes_task_id.trim()) {
+    supersedesTaskIds.add(canonicalTaskKey(dispatch.supersedes_task_id));
+  }
+  if (Array.isArray(dispatch.supersedes_task_ids)) {
+    for (const id of dispatch.supersedes_task_ids) {
+      if (typeof id === 'string' && id.trim()) supersedesTaskIds.add(canonicalTaskKey(id));
+    }
+  }
+  if (typeof dispatch.supersedes_issue_number === 'number' && Number.isInteger(dispatch.supersedes_issue_number)) {
+    supersedesIssueNumbers.add(dispatch.supersedes_issue_number);
+  }
+  if (isPlainObject(dispatch.prior_round_reference)) {
+    if (typeof dispatch.prior_round_reference.task_id === 'string' && dispatch.prior_round_reference.task_id.trim()) {
+      supersedesTaskIds.add(canonicalTaskKey(dispatch.prior_round_reference.task_id));
+    }
+    if (
+      typeof dispatch.prior_round_reference.issue_number === 'number' &&
+      Number.isInteger(dispatch.prior_round_reference.issue_number)
+    ) {
+      supersedesIssueNumbers.add(dispatch.prior_round_reference.issue_number);
+    }
+  }
+
+  // Extract SHAs explicitly declared under task.preserved_releases / preserved_v*_tag
+  const taskObj = isPlainObject(dispatch.task) ? dispatch.task : null;
+  if (taskObj) {
+    const scanValue = (val) => {
+      if (typeof val === 'string') {
+        const matches = val.match(HEX_SHA_FINDER_RE) || [];
+        for (const m of matches) {
+          if (m.length >= 7) preservedReleaseShas.add(m.toLowerCase());
+        }
+      } else if (isPlainObject(val)) {
+        for (const v of Object.values(val)) scanValue(v);
+      } else if (Array.isArray(val)) {
+        for (const v of val) scanValue(v);
+      }
+    };
+    if (taskObj.preserved_releases) scanValue(taskObj.preserved_releases);
+    if (taskObj.preserved_v03_tag) scanValue(taskObj.preserved_v03_tag);
+    if (taskObj.preserved_v02_tag) scanValue(taskObj.preserved_v02_tag);
+    if (taskObj.preserved_v01_tag) scanValue(taskObj.preserved_v01_tag);
+  }
+
+  return { supersedesTaskIds, supersedesIssueNumbers, preservedReleaseShas };
+}
+
+function extractTitleTaskId(title, issueNumber) {
+  if (typeof title === 'string') {
+    const relayMatch = title.match(/\[RELAY\]\[([A-Za-z0-9._-]+)\]/);
+    if (relayMatch) return relayMatch[1];
+    const bracketMatch = title.match(/^\[([A-Za-z0-9._-]+)\]/);
+    if (bracketMatch) return bracketMatch[1];
+  }
+  return `GH-#${issueNumber}`;
+}
+
+/**
+ * Evaluate a single GitHub Issue + its comments under V0.3.2 hardened `ai-relay/v1` rules.
  */
 export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), options = {}) {
   const dispatch = parseRelayV1Block(issue.body || '');
@@ -168,6 +528,7 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
   const dispatchMs = dispatchedAt ? Date.parse(dispatchedAt) : NaN;
   const expiresAt = dispatch?.expires_at || null;
   const expiresMs = expiresAt ? Date.parse(expiresAt) : NaN;
+  const derivedTaskId = dispatch?.task_id || extractTitleTaskId(issue.title, issue.number);
 
   // Validate dispatch envelope completeness when it is a relay issue
   const hasValidDispatchEnvelope = Boolean(
@@ -194,45 +555,100 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
   let completionComment = null;
   let verifiedReplyPayload = null;
   let verifiedVerdict = null;
+  let verifiedExecutedAt = null;
   let receptionMode = 'unreceived';
   let scheduleEvidenceNote = null;
+  let identityAttestation = 'unverified';
+  let identityNote = null;
   let duplicateRepliesIgnored = 0;
   let expiredRepliesRejected = 0;
   let untrustedRepliesRejected = 0;
   let invalidRepliesRejected = 0;
+  let legacyIncompatibleRepliesCount = 0;
+  const legacyIncompatibilityReasons = [];
 
   for (const c of sortedComments) {
     const payload = parseRelayV1Block(c.body || '');
     if (!payload) continue;
-    if (!hasValidDispatchEnvelope) {
-      invalidRepliesRejected += 1;
-      continue;
-    }
 
-    // 1. Strict Trusted GitHub Author Check (blocks third-party spoofing on public repos)
+    // 1. Strict Trusted GitHub Author Check (login + explicit author_association REQUIRED)
     if (!isTrustedCommentAuthor(c, options)) {
       untrustedRepliesRejected += 1;
       continue;
     }
 
-    // 2. Strict protocol, task_id, nonce, sender, receiver match
-    const protoOk = !payload.protocol || payload.protocol === ALLOWED_PROTOCOL;
-    const taskOk = payload.task_id === dispatch.task_id;
-    const nonceOk = typeof payload.nonce === 'string' && payload.nonce === dispatch.nonce;
-    const senderOk = payload.sender === dispatch.receiver && payload.sender !== dispatch.sender;
-    const receiverOk = payload.receiver === dispatch.sender;
-
-    if (!protoOk || !taskOk || !nonceOk || !senderOk || !receiverOk) {
-      invalidRepliesRejected += 1;
-      continue;
-    }
-
-    // 3. Strict Time Window Check (cannot pre-date dispatch or post after expires_at)
     const commentMs = Date.parse(c.created_at || '');
     if (!Number.isFinite(commentMs)) {
       invalidRepliesRejected += 1;
       continue;
     }
+
+    // Non-relay prose issue (e.g. Issue #6 [TOWER-V032]) with structured ACK / COMPLETED comment
+    if (!dispatch) {
+      const cStatus = typeof payload.status === 'string' ? payload.status.trim().toUpperCase() : '';
+      const taskMatches = canonicalTaskKey(payload.task_id) === canonicalTaskKey(derivedTaskId);
+      const protoMatches = payload.protocol === ALLOWED_PROTOCOL;
+      const modeMatches = String(payload.mode || '').trim().toUpperCase() === ALLOWED_MODE;
+      if (!taskMatches || !protoMatches || !modeMatches) {
+        invalidRepliesRejected += 1;
+        continue;
+      }
+      if (Number.isFinite(dispatchMs) && commentMs < dispatchMs - 60_000) {
+        invalidRepliesRejected += 1;
+        continue;
+      }
+
+      if (cStatus === 'ACK' || cStatus === 'ACKED') {
+        if (!ackComment) {
+          ackComment = { comment: c, payload };
+          const idCheck = evaluateAgentIdentityAttestation(c, payload.sender);
+          identityAttestation = idCheck.attestation;
+          identityNote = idCheck.note;
+        } else {
+          duplicateRepliesIgnored += 1;
+        }
+        continue;
+      }
+
+      if (cStatus === 'COMPLETED' || cStatus === 'FAILED') {
+        const resObj = isPlainObject(payload.result) ? payload.result : null;
+        const rawV = typeof resObj?.verdict === 'string' ? resObj.verdict.trim().toUpperCase() : '';
+        const execAt = resObj?.executed_at;
+        const execMode = typeof resObj?.execution_mode === 'string' ? resObj.execution_mode.trim() : '';
+        if (
+          !resObj ||
+          !ALLOWED_VERDICTS.includes(rawV) ||
+          (cStatus === 'FAILED' && rawV !== 'FAIL') ||
+          !isValidIso(execAt) ||
+          !ALLOWED_EXECUTION_MODES.includes(execMode)
+        ) {
+          invalidRepliesRejected += 1;
+          continue;
+        }
+        if (!completionComment) {
+          completionComment = { comment: c, payload };
+          verifiedReplyPayload = payload;
+          verifiedVerdict = rawV === 'CONDITIONAL_PASS' ? '有條件通過' : rawV;
+          verifiedExecutedAt = execAt.trim();
+          const schedCheck = verifyScheduleExecutionEvidence(payload, c, options);
+          receptionMode = schedCheck.receptionMode;
+          scheduleEvidenceNote = schedCheck.reason;
+          const idCheck = evaluateAgentIdentityAttestation(c, payload.sender);
+          identityAttestation = idCheck.attestation;
+          identityNote = idCheck.note;
+        } else {
+          duplicateRepliesIgnored += 1;
+        }
+      }
+      continue;
+    }
+
+    if (!hasValidDispatchEnvelope) {
+      invalidRepliesRejected += 1;
+      continue;
+    }
+
+    // 2. Strict Time Window Check on comment.created_at
     if (commentMs > expiresMs) {
       expiredRepliesRejected += 1;
       continue;
@@ -242,40 +658,76 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
       continue;
     }
 
-    if (payload.status === 'ACKED') {
+    const cStatus = typeof payload.status === 'string' ? payload.status.trim().toUpperCase() : '';
+
+    // 3. ACK handling (`ACK` or `ACKED`)
+    if (cStatus === 'ACK' || cStatus === 'ACKED') {
+      const protoOk = payload.protocol === ALLOWED_PROTOCOL;
+      const modeOk = String(payload.mode || '').trim().toUpperCase() === String(dispatch.mode || ALLOWED_MODE).trim().toUpperCase();
+      const taskOk = payload.task_id === dispatch.task_id;
+      const nonceOk = typeof payload.nonce === 'string' && payload.nonce === dispatch.nonce;
+      const senderOk = payload.sender === dispatch.receiver && payload.sender !== dispatch.sender;
+      const receiverOk = payload.receiver === dispatch.sender;
+
+      if (!protoOk || !modeOk || !taskOk || !nonceOk || !senderOk || !receiverOk) {
+        invalidRepliesRejected += 1;
+        continue;
+      }
+
       if (!ackComment) {
         ackComment = { comment: c, payload };
+        const idCheck = evaluateAgentIdentityAttestation(c, payload.sender);
+        identityAttestation = idCheck.attestation;
+        identityNote = idCheck.note;
       } else {
         duplicateRepliesIgnored += 1;
       }
       continue;
     }
 
-    if (payload.status === 'COMPLETED' || payload.status === 'FAILED') {
-      // 4. FORBID auto-PASS when verdict is missing or invalid!
-      let parsedVerdict = null;
-      if (payload.status === 'FAILED') {
-        parsedVerdict = 'FAIL';
-      } else {
-        const rawV = typeof payload.result?.verdict === 'string' ? payload.result.verdict.trim().toUpperCase() : '';
-        if (!ALLOWED_VERDICTS.includes(rawV)) {
+    // 4. Completion handling (`COMPLETED` or `FAILED`) with canonical Mode B validation + legacy classification
+    if (cStatus === 'COMPLETED' || cStatus === 'FAILED') {
+      const check = validateCanonicalRelayReply(payload, dispatch, c, options);
+      if (!check.valid) {
+        if (check.isExpiredTimestamp) {
+          expiredRepliesRejected += 1;
+        } else if (check.isLegacyIncompatible) {
+          legacyIncompatibleRepliesCount += 1;
+          for (const r of check.reasons) {
+            if (!legacyIncompatibilityReasons.includes(r)) {
+              legacyIncompatibilityReasons.push(r);
+            }
+          }
+          if (!identityNote) {
+            const idCheck = evaluateAgentIdentityAttestation(c, payload.sender);
+            identityAttestation = idCheck.attestation;
+            identityNote = idCheck.note;
+          }
+        } else {
           invalidRepliesRejected += 1;
-          continue;
         }
-        parsedVerdict = rawV === 'CONDITIONAL_PASS' ? '有條件通過' : rawV;
+        continue;
       }
 
       if (!completionComment) {
         completionComment = { comment: c, payload };
         verifiedReplyPayload = payload;
-        verifiedVerdict = parsedVerdict;
+        verifiedVerdict = check.verdict;
+        verifiedExecutedAt = check.executedAt;
         const schedCheck = verifyScheduleExecutionEvidence(payload, c, options);
         receptionMode = schedCheck.receptionMode;
         scheduleEvidenceNote = schedCheck.reason;
+        const idCheck = evaluateAgentIdentityAttestation(c, payload.sender);
+        identityAttestation = idCheck.attestation;
+        identityNote = idCheck.note;
       } else {
         duplicateRepliesIgnored += 1;
       }
+      continue;
     }
+
+    // Unknown status
+    invalidRepliesRejected += 1;
   }
 
   const isExpired =
@@ -285,35 +737,69 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     Number.isFinite(expiresMs) &&
     nowMs > expiresMs;
 
+  const hasLegacyIncompatibleOnly = !completionComment && legacyIncompatibleRepliesCount > 0;
+
   let ackStatus = 'PENDING_ACK';
   if (completionComment || ackComment) {
     ackStatus = 'ACKED';
+    if (!completionComment && ackComment) {
+      const ackMode = String(ackComment.payload?.execution_mode || ackComment.payload?.result?.execution_mode || '').trim();
+      if (ackMode === 'scheduled_unattended') {
+        const ackSched = verifyScheduleExecutionEvidence(
+          { result: { execution_mode: ackMode, schedule_evidence: ackComment.payload?.schedule_evidence || ackComment.payload?.result?.schedule_evidence } },
+          ackComment.comment,
+          options
+        );
+        receptionMode = ackSched.receptionMode;
+        scheduleEvidenceNote = ackSched.reason;
+      } else {
+        receptionMode = 'manual_github';
+        scheduleEvidenceNote = '已於 GitHub 收到人工觸發 ACK（與自動排程分開標示）';
+      }
+    }
+  } else if (hasLegacyIncompatibleOnly) {
+    ackStatus = 'UNVERIFIED';
+    receptionMode = 'legacy_incompatible';
   } else if (isExpired) {
     ackStatus = 'EXPIRED';
     receptionMode = 'expired_unreceived';
   } else if (isClosed && dispatch) {
-    // 5. FORBID auto-PASS when Issue is closed without a verified reply!
     ackStatus = 'UNVERIFIED';
     receptionMode = 'closed_unverified';
-  } else if (!dispatch) {
+  } else if (!dispatch && isClosed) {
     ackStatus = 'NONE';
     receptionMode = 'not_applicable';
   }
 
-  let taskState = 'in_progress';
+  // V0.3.2 Task State: Un-ACKed open task is STRICTLY `pending_ack` ("等待接收"), NEVER `in_progress`!
+  let taskState = 'pending_ack';
   if (completionComment) {
     taskState = verifiedVerdict === 'FAIL' ? 'error' : 'completed';
+  } else if (hasLegacyIncompatibleOnly) {
+    taskState = 'incompatible_legacy';
+  } else if (isExpired) {
+    taskState = 'expired';
   } else if (isClosed) {
-    taskState = 'closed_unverified';
-  } else if (dispatch && targetFloorInfo.floor !== 5) {
-    taskState = 'blocked';
+    taskState = dispatch ? 'closed_unverified' : 'closed_unverified';
+  } else if (ackComment) {
+    taskState = 'in_progress';
+  } else {
+    taskState = 'pending_ack';
   }
 
-  // Extract explicit AI self-reported execution timestamp (NEVER fall back to dispatch time)
+  // Credible ACK timestamp strictly for THIS task (for post-ACK stall anchor)
+  const rawAckedAt = ackComment?.payload?.acked_at || ackComment?.payload?.created_at || null;
+  const ackedAt =
+    (isValidIso(rawAckedAt) ? rawAckedAt : null) ||
+    ackComment?.comment?.created_at ||
+    completionComment?.comment?.created_at ||
+    null;
+
+  // Explicit AI self-reported execution/ACK timestamp (NEVER falls back to dispatch or unrelated commits)
   const replyAiHeartbeatAt =
-    verifiedReplyPayload?.result?.executed_at ||
-    verifiedReplyPayload?.executed_at ||
-    ackComment?.payload?.created_at ||
+    verifiedExecutedAt ||
+    (isValidIso(ackComment?.payload?.acked_at) ? ackComment.payload.acked_at : null) ||
+    (isValidIso(ackComment?.payload?.created_at) ? ackComment.payload.created_at : null) ||
     null;
 
   const replyGithubActivityAt =
@@ -321,21 +807,33 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     ackComment?.comment?.created_at ||
     null;
 
+  const commitSha = extractOwnCommitSha(dispatch, verifiedReplyPayload, ackComment?.payload);
+
+  const compatibilityNote = hasLegacyIncompatibleOnly
+    ? `偵測到 ${legacyIncompatibleRepliesCount} 則不相容舊格式歷史回覆（${legacyIncompatibilityReasons.join('；')}）；已保留原始留言且不默認 PASS`
+    : null;
+
   let blockerReason = null;
-  if (isExpired) {
-    blockerReason = `審查 Issue #${issue.number}（${dispatch.task_id}）已逾有效期限，已保留歷史紀錄且禁止沿用過期 nonce；請依協議建立新任務與新 nonce`;
-  } else if (isClosed && dispatch && !completionComment) {
-    blockerReason = `審查 Issue #${issue.number} 已關閉但缺少合法審查回覆與明確 verdict，禁止自動判為 PASS`;
-  } else if (!completionComment && !isClosed && dispatch && targetFloorInfo.floor === 3) {
-    blockerReason = `已依 ai-relay/v1 建立審查 Issue #${issue.number}，但尚未收到可信 ChatGPT 留言 ACK（若遭遇 GitHub Integration 403 權限或未設接收排程，絕不假設已接收）`;
-  } else if (!completionComment && !isClosed && dispatch && targetFloorInfo.floor !== 5) {
-    blockerReason = `已建立 Issue #${issue.number} 派工給 ${targetFloorInfo.name}，目前尚未收到對方可信 ACK 回覆`;
+  if (hasLegacyIncompatibleOnly) {
+    blockerReason = compatibilityNote;
+  } else if (isExpired) {
+    blockerReason = `任務 Issue #${issue.number}（${derivedTaskId}）已逾有效期限，已保留歷史紀錄且禁止沿用過期 nonce；請依協議建立新任務與新 nonce`;
+  } else if (isClosed && !completionComment) {
+    blockerReason = `任務 Issue #${issue.number} 已關閉但缺少合法審查回覆與明確 verdict，禁止自動判為 PASS`;
+  } else if (taskState === 'pending_ack' && targetFloorInfo.floor === 3) {
+    blockerReason = `已依 ai-relay/v1 建立審查 Issue #${issue.number}，目前「等待接收」尚未收到可信 ChatGPT 留言 ACK（絕不假設已接收或顯示執行中）`;
+  } else if (taskState === 'pending_ack') {
+    blockerReason = `Issue #${issue.number}（${derivedTaskId}）已派工給 ${targetFloorInfo.name}，目前為「等待接收（未 ACK）」，未收 ACK 前不計為執行中或停滯`;
   }
 
   const receptionLabel = RECEPTION_MODE_META[receptionMode]?.label || receptionMode;
   const replySummary = completionComment
-    ? `已於 Issue #${issue.number} 驗證 ${dispatch.task_id} 回覆（判定：${verifiedVerdict}｜${receptionLabel}）`
-    : null;
+    ? `已於 Issue #${issue.number} 驗證 ${derivedTaskId} 回覆（判定：${verifiedVerdict}｜${receptionLabel}）`
+    : hasLegacyIncompatibleOnly
+      ? `Issue #${issue.number}（${derivedTaskId}）含不相容舊格式歷史回覆，已標註未驗證且不默認 PASS`
+      : null;
+
+  const supersedingDecl = extractSupersedingDeclarations(dispatch);
 
   return {
     issueNumber: issue.number,
@@ -348,27 +846,94 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     expiredRepliesRejected,
     untrustedRepliesRejected,
     invalidRepliesRejected,
-    taskId: dispatch?.task_id || `GH-#${issue.number}`,
+    legacyIncompatibleRepliesCount,
+    legacyIncompatibilityReasons,
+    compatibilityNote,
+    taskId: derivedTaskId,
     nonce: dispatch?.nonce || null,
-    sender: dispatch?.sender || 'antigravity-remote',
+    sender: dispatch?.sender || (targetFloorInfo.floor === 5 ? 'chatgpt-external' : 'antigravity-remote'),
     receiver: targetReceiver,
     ownerFloor: targetFloorInfo.floor,
     ownerName: targetFloorInfo.name,
+    commitSha,
     dispatchedAt,
     expiresAt,
-    updatedAt: completionComment?.comment?.created_at || issue.updated_at || issue.created_at,
+    ackedAt,
+    updatedAt: completionComment?.comment?.created_at || ackComment?.comment?.created_at || issue.updated_at || issue.created_at,
     taskState,
     ackStatus,
     receptionMode,
     scheduleEvidenceNote,
+    identityAttestation,
+    identityNote,
     verifiedVerdict,
-    // STRICT: NEVER auto-PASS on issue closure or missing verdict!
-    acceptance: verifiedVerdict || (isExpired ? '已逾期' : isClosed ? '已關閉（未驗證）' : '待驗收'),
+    // STRICT: NEVER auto-PASS on issue closure, missing verdict, or incompatible legacy format!
+    acceptance:
+      verifiedVerdict ||
+      (hasLegacyIncompatibleOnly
+        ? '不相容舊格式（未驗證）'
+        : isExpired
+          ? '已逾期'
+          : isClosed
+            ? '已關閉（未驗證）'
+            : ackComment
+              ? '已接收（執行中）'
+              : '等待接收'),
     replyAiHeartbeatAt,
     replyGithubActivityAt,
     replySummary,
-    blockerReason
+    blockerReason,
+    supersededBy: null,
+    _supersedingDecl: supersedingDecl
   };
+}
+
+/**
+ * Resolve verifiable superseding relationships across evaluated issues.
+ * An older uncompleted issue A is marked `superseded` ONLY when a newer issue B (`B.issueNumber > A.issueNumber`)
+ * carries a verifiable machine-readable reference to A (`supersedes_task_id`, `prior_round_reference`,
+ * `supersedes_issue_number`, or A's own `commitSha` listed in B's `preserved_releases`).
+ * Never fabricates completion or alters historical comments.
+ */
+export function applySupersedingRelations(evaluatedIssues) {
+  if (!Array.isArray(evaluatedIssues) || evaluatedIssues.length === 0) {
+    return [];
+  }
+
+  // Clone shallowly and sort descending by issueNumber so newer issues come first
+  const sorted = evaluatedIssues
+    .map((item) => ({ ...item }))
+    .sort((a, b) => (b.issueNumber || 0) - (a.issueNumber || 0));
+
+  for (const older of sorted) {
+    // Completed or incompatible_legacy records keep their own truthful terminal state
+    if (older.taskState === 'completed' || older.taskState === 'incompatible_legacy') {
+      continue;
+    }
+
+    const olderKey = canonicalTaskKey(older.taskId);
+    const olderSha = older.commitSha ? older.commitSha.toLowerCase() : null;
+
+    const supersedingNewer = sorted.find((newer) => {
+      if ((newer.issueNumber || 0) <= (older.issueNumber || 0)) return false;
+      const decl = newer._supersedingDecl;
+      if (!decl) return false;
+      if (decl.supersedesTaskIds.has(olderKey)) return true;
+      if (decl.supersedesIssueNumbers.has(older.issueNumber)) return true;
+      if (olderSha && decl.preservedReleaseShas.has(olderSha)) return true;
+      return false;
+    });
+
+    if (supersedingNewer) {
+      older.supersededBy = `${supersedingNewer.taskId} (#${supersedingNewer.issueNumber})`;
+      older.taskState = 'superseded';
+      older.receptionMode = older.isExpired ? 'expired_unreceived' : 'superseded';
+      older.acceptance = older.isExpired ? '已取代（原任務已逾期）' : '已取代（歷史紀錄）';
+      older.blockerReason = `已由較新任務 ${supersedingNewer.taskId}（Issue #${supersedingNewer.issueNumber}）可驗證取代；保留原始歷史紀錄，禁止虛構完成或重複計數`;
+    }
+  }
+
+  return sorted;
 }
 
 /**

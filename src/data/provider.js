@@ -4,6 +4,7 @@ import { resolveRealAgentQuota, formatGitHubRateQuota } from './quotaRegistry.js
 import { sanitizePublicSnapshot } from './whitelist.js';
 import {
   evaluateRelayIssue,
+  applySupersedingRelations,
   deduplicateTasks,
   latestIsoTimestamp
 } from './relayLifecycle.js';
@@ -13,16 +14,19 @@ export const GITHUB_API_BASE = `https://api.github.com/repos/${GITHUB_REPO}`;
 
 /**
  * Hydrate a real telemetry snapshot with live public GitHub data (commits, issues, issue comments, tags).
- * Guarantees:
- * - Positive public field allowlist (`sanitizePublicSnapshot`).
+ * V0.3.2 Guarantees:
+ * - Positive public field allowlist (`sanitizePublicSnapshot`) with exact URL path boundaries.
  * - Strict separation of `githubLastActivityAt` vs `aiHeartbeatAt`.
- * - Consistent ChatGPT activity timestamps derived strictly from verified `chatgpt-external` replies.
- * - Zero duplicate task counting (`deduplicateTasks`).
- * - Zero mock data mixing.
+ * - Per-task commit SHA comes strictly from that issue/reply's own payload (never unrelated latest commits).
+ * - Un-ACKed tasks show `pending_ack` ("等待接收"), NEVER `working`/`in_progress`.
+ * - Stall timer anchors strictly to credible post-ACK activity for THIS task (never prior tasks).
+ * - Verifiable superseding relations mark old uncompleted tasks `superseded` without fabricating PASS.
+ * - Incompatible legacy replies are explicitly tagged and NEVER defaulted to PASS or counted in pass rate.
+ * - Zero duplicate task counting (`deduplicateTasks`) and zero mock data mixing.
  */
 export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetchedAtIso, options = {}) {
   const snapshot = structuredClone(baseSnapshot);
-  snapshot.schemaVersion = 'tower-telemetry/v3.1';
+  snapshot.schemaVersion = 'tower-telemetry/v3.2';
   snapshot.isMock = false;
   snapshot.dataMode = 'real';
   snapshot.generatedAt = fetchedAtIso;
@@ -50,18 +54,24 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     rateLimit: formatGitHubRateQuota(rateLimit)
   };
 
-  // Preserve V0.3, V0.2 & V0.1 release tags
+  // Preserve V0.3.1 baseline + V0.3, V0.2 & V0.1 release tags
   const preservedList = [];
-  for (const tagName of ['v0.3.0', 'v0.2.0', 'v0.1.0']) {
+  for (const tagName of ['v0.3.1', 'v0.3.0', 'v0.2.0', 'v0.1.0']) {
     const liveTag = tags.find((t) => t.name === tagName);
     const baseTag = (baseSnapshot.preservedReleases || []).find((r) => r.tag === tagName);
     if (liveTag || baseTag) {
       const branchName =
-        tagName === 'v0.3.0' ? 'release/v0.3' : tagName === 'v0.2.0' ? 'release/v0.2' : 'release/v0.1';
+        tagName === 'v0.3.1'
+          ? 'main'
+          : tagName === 'v0.3.0'
+            ? 'release/v0.3'
+            : tagName === 'v0.2.0'
+              ? 'release/v0.2'
+              : 'release/v0.1';
       preservedList.push({
         tag: tagName,
         sha: liveTag?.commit?.sha || baseTag?.sha || null,
-        branch: branchName,
+        branch: baseTag?.branch || branchName,
         updatedAt: fetchedAtIso
       });
     }
@@ -69,17 +79,17 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
   snapshot.preservedReleases = preservedList;
   snapshot.preservedRelease = preservedList[0] || baseSnapshot.preservedRelease || null;
 
-  // Hydrate 5F Antigravity strictly from real GitHub commits (githubLastActivityAt != aiHeartbeatAt)
+  // Hydrate 5F Antigravity commit telemetry strictly as GitHub activity (NEVER fabricating aiHeartbeatAt)
   const latestCommit = commits[0] || null;
   const f5 = snapshot.floors.find((f) => f.floor === 5);
+  const latestCommitTime =
+    latestCommit?.commit?.committer?.date || latestCommit?.commit?.author?.date || null;
   if (f5 && latestCommit) {
-    const commitTime =
-      latestCommit.commit?.committer?.date || latestCommit.commit?.author?.date || null;
     const commitMsg = (latestCommit.commit?.message || '').split('\n')[0];
     f5.commitSha = latestCommit.sha;
-    f5.githubLastActivityAt = commitTime;
-    f5.lastActivityAt = commitTime;
-    // P2: GitHub commit date is GitHub activity, NOT an AI runtime heartbeat unless explicitly reported
+    f5.githubLastActivityAt = latestIsoTimestamp(f5.githubLastActivityAt, latestCommitTime);
+    f5.lastActivityAt = f5.githubLastActivityAt;
+    // V0.3.2: GitHub commit date is GitHub activity, NOT an AI runtime heartbeat
     f5.aiHeartbeatAt = f5.aiHeartbeatAt || null;
     f5.lastHeartbeat = f5.aiHeartbeatAt;
     f5.latestOutcome = `${commitMsg}（${latestCommit.sha.slice(0, 7)}）`;
@@ -88,44 +98,48 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       type: liveConnected ? 'live_github_api' : 'synced_snapshot',
       updatedAt: fetchedAtIso
     };
-    if (f5.currentTask) {
-      f5.currentTask.sha = latestCommit.sha;
-      f5.currentTask.progress = null; // P2: never guess unknown progress
-      f5.currentTask.lastActivityAt = commitTime;
-      f5.currentTask.source = f5.dataSource.label;
-      f5.currentTask.updatedAt = fetchedAtIso;
-    }
   }
 
-  // Evaluate real GitHub Issues + Comments via hardened ai-relay/v1 lifecycle engine
+  // Evaluate all real GitHub Issues + Comments via hardened V0.3.2 lifecycle engine
   const fetchedMs = Date.parse(fetchedAtIso) || Date.now();
   const realIssues = issues
     .filter((item) => !item.pull_request)
     .sort((a, b) => (b.number || 0) - (a.number || 0));
+
+  const rawEvaluations = realIssues.map((iss) =>
+    evaluateRelayIssue(iss, commentsByIssue[iss.number] || [], fetchedMs, options)
+  );
+  // Apply verifiable superseding relations across issues without modifying history or inventing PASS
+  const evaluatedIssues = applySupersedingRelations(rawEvaluations);
+
   const dynamicTasks = [];
   const latestIssueByFloor = new Map();
   let latestReviewHandoff = null;
   const verifiedReplyGithubTimesByFloor = new Map();
   const verifiedReplyAiTimesByFloor = new Map();
 
-  for (const iss of realIssues) {
-    const issueComments = commentsByIssue[iss.number] || [];
-    const evalInfo = evaluateRelayIssue(iss, issueComments, fetchedMs, options);
-
+  for (const evalInfo of evaluatedIssues) {
+    const iss = realIssues.find((i) => i.number === evalInfo.issueNumber);
     dynamicTasks.push({
       id: evalInfo.taskId,
-      title: iss.title,
+      title: iss?.title || `Issue #${evalInfo.issueNumber}`,
       ownerFloor: evalInfo.ownerFloor,
       ownerName: evalInfo.ownerName,
       state: evalInfo.taskState,
       ack: evalInfo.ackStatus,
       receptionMode: evalInfo.receptionMode,
-      // STRICT: only genuinely verified completed tasks get progress=100; closed_unverified stays null!
+      // STRICT: only genuinely verified completed tasks get progress=100; everything else stays null!
       progress: evalInfo.taskState === 'completed' ? 100 : null,
-      sha: latestCommit?.sha || snapshot.preservedRelease?.sha || null,
+      // V0.3.2 STRICT: ONLY use SHA explicitly declared by THIS issue/reply (NEVER unrelated latestCommit!)
+      sha: evalInfo.commitSha || null,
       deliverable: evalInfo.issueUrl,
       blocker: evalInfo.blockerReason,
       acceptance: evalInfo.acceptance,
+      supersededBy: evalInfo.supersededBy || null,
+      compatibilityNote: evalInfo.compatibilityNote || null,
+      scheduleEvidenceNote: evalInfo.scheduleEvidenceNote || null,
+      identityNote: evalInfo.identityNote || null,
+      ackedAt: evalInfo.ackedAt || null,
       updatedAt: evalInfo.updatedAt,
       source: `GitHub Issues API (${GITHUB_REPO} #${evalInfo.issueNumber})`,
       sourceUpdatedAt: fetchedAtIso
@@ -154,68 +168,124 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     }
   }
 
-  // Hydrate floors (3F ChatGPT + any of Dot/Muse/Gemini Helium/Grok Build if a real issue exists)
+  // Hydrate all AI floors (6F–1F, including 5F Antigravity & 3F ChatGPT) cleanly from verified issue state
   for (const floor of snapshot.floors) {
-    if (floor.floor === 5 || floor.floor === 7) continue;
+    if (floor.floor === 7) continue;
 
     const latestRelay = latestIssueByFloor.get(floor.floor);
     const verifiedReplyGh = verifiedReplyGithubTimesByFloor.get(floor.floor) || null;
     const verifiedReplyAi = verifiedReplyAiTimesByFloor.get(floor.floor) || null;
 
-    // P2 Consistency Fix: ChatGPT & other receivers' activity timestamps ONLY advance on THEIR OWN verified replies
+    // P2/V0.3.2 Consistency: activity & AI heartbeat ONLY advance on THAT agent's own verified events
     floor.githubLastActivityAt = latestIsoTimestamp(floor.githubLastActivityAt, verifiedReplyGh);
     floor.aiHeartbeatAt = latestIsoTimestamp(floor.aiHeartbeatAt, verifiedReplyAi);
     floor.lastActivityAt = floor.githubLastActivityAt;
     floor.lastHeartbeat = floor.aiHeartbeatAt;
 
-    if (latestRelay) {
-      floor.ackStatus = latestRelay.ackStatus;
-      floor.acceptanceResult = latestRelay.acceptance;
-      floor.dataSource = {
-        label: `GitHub Issues API (${GITHUB_REPO} #${latestRelay.issueNumber})`,
-        type: liveConnected ? 'live_github_api' : 'synced_snapshot',
+    if (!latestRelay) {
+      // Preserve base 5F commit state when no live issue is assigned to 5F (e.g., unit tests with only 3F issues)
+      if (floor.floor === 5 && floor.currentTask && latestCommit) {
+        floor.currentTask.sha = floor.currentTask.sha || latestCommit.sha;
+        floor.currentTask.progress = null;
+        floor.currentTask.lastActivityAt = latestCommitTime;
+        floor.currentTask.source = floor.dataSource?.label || `GitHub Commits API (${GITHUB_REPO})`;
+        floor.currentTask.updatedAt = fetchedAtIso;
+      }
+      continue;
+    }
+
+    floor.ackStatus = latestRelay.ackStatus;
+    floor.receptionMode = latestRelay.receptionMode;
+    floor.identityNote = latestRelay.identityNote || null;
+    floor.acceptanceResult = latestRelay.acceptance;
+    floor.dataSource = {
+      label: `GitHub Issues API (${GITHUB_REPO} #${latestRelay.issueNumber})`,
+      type: liveConnected ? 'live_github_api' : 'synced_snapshot',
+      updatedAt: fetchedAtIso
+    };
+
+    if (latestRelay.taskState === 'completed') {
+      floor.status = 'idle';
+      floor.currentTask = null;
+      floor.blockerReason = null;
+      if (latestRelay.replySummary) {
+        floor.latestOutcome = latestRelay.replySummary;
+      }
+    } else if (latestRelay.taskState === 'in_progress') {
+      // Strictly ACKed task: stall timer anchors ONLY to credible post-ACK activity for THIS task!
+      const ackMs = latestRelay.ackedAt ? Date.parse(latestRelay.ackedAt) : NaN;
+      const commitMs = latestCommitTime ? Date.parse(latestCommitTime) : NaN;
+      let postAckActivity = latestRelay.ackedAt || null;
+      if (
+        floor.floor === 5 &&
+        Number.isFinite(ackMs) &&
+        Number.isFinite(commitMs) &&
+        commitMs >= ackMs
+      ) {
+        postAckActivity = latestIsoTimestamp(postAckActivity, latestCommitTime);
+      }
+      floor.status = 'working';
+      floor.blockerReason = null;
+      floor.currentTask = {
+        id: latestRelay.taskId,
+        title: `Issue #${latestRelay.issueNumber}（${latestRelay.taskId}）`,
+        ack: 'ACKED',
+        ackedAt: latestRelay.ackedAt,
+        verifiedActivityAt: postAckActivity,
+        progress: null,
+        sha: latestRelay.commitSha || null,
+        startedAt: latestRelay.ackedAt || latestRelay.dispatchedAt,
+        lastActivityAt: postAckActivity,
+        lastProgressAt: postAckActivity,
+        source: floor.dataSource.label,
         updatedAt: fetchedAtIso
       };
-
-      if (latestRelay.taskState === 'completed') {
-        floor.status = 'idle';
-        floor.currentTask = null;
-        floor.blockerReason = null;
-        if (latestRelay.replySummary) {
-          floor.latestOutcome = latestRelay.replySummary;
-        }
-      } else if (latestRelay.taskState === 'error') {
-        floor.status = 'error';
-        floor.blockerReason = latestRelay.blockerReason || '審查未通過或回報失敗';
-        if (latestRelay.replySummary) {
-          floor.latestOutcome = latestRelay.replySummary;
-        }
-        floor.currentTask = {
-          id: latestRelay.taskId,
-          title: `Issue #${latestRelay.issueNumber}（${latestRelay.taskId}）`,
-          progress: null,
-          sha: latestCommit?.sha || null,
-          startedAt: latestRelay.dispatchedAt,
-          lastActivityAt: latestRelay.updatedAt,
-          lastProgressAt: null
-        };
-      } else if (latestRelay.taskState === 'closed_unverified') {
-        floor.status = 'blocked';
-        floor.blockerReason = latestRelay.blockerReason;
-        floor.currentTask = null;
-      } else {
-        floor.status = 'blocked';
-        floor.blockerReason = latestRelay.blockerReason;
-        floor.currentTask = {
-          id: latestRelay.taskId,
-          title: `技術審查交接（Issue #${latestRelay.issueNumber}）`,
-          progress: null, // P2: unknown progress never guessed
-          sha: latestCommit?.sha || null,
-          startedAt: latestRelay.dispatchedAt,
-          lastActivityAt: latestRelay.updatedAt,
-          lastProgressAt: null
-        };
+    } else if (latestRelay.taskState === 'error') {
+      floor.status = 'error';
+      floor.blockerReason = latestRelay.blockerReason || '審查未通過或回報失敗';
+      if (latestRelay.replySummary) {
+        floor.latestOutcome = latestRelay.replySummary;
       }
+      floor.currentTask = {
+        id: latestRelay.taskId,
+        title: `Issue #${latestRelay.issueNumber}（${latestRelay.taskId}）`,
+        ack: latestRelay.ackStatus,
+        ackedAt: latestRelay.ackedAt,
+        verifiedActivityAt: latestRelay.replyAiHeartbeatAt || latestRelay.replyGithubActivityAt,
+        progress: null,
+        sha: latestRelay.commitSha || null,
+        startedAt: latestRelay.dispatchedAt,
+        lastActivityAt: latestRelay.updatedAt,
+        lastProgressAt: null
+      };
+    } else if (
+      latestRelay.taskState === 'closed_unverified' ||
+      latestRelay.taskState === 'incompatible_legacy' ||
+      latestRelay.taskState === 'superseded' ||
+      latestRelay.taskState === 'expired'
+    ) {
+      floor.status = latestRelay.taskState === 'superseded' ? 'idle' : 'blocked';
+      floor.blockerReason = latestRelay.blockerReason;
+      floor.currentTask = null;
+      if (latestRelay.replySummary) {
+        floor.latestOutcome = latestRelay.replySummary;
+      }
+    } else {
+      // `pending_ack` / `blocked`: un-ACKed tasks are NEVER shown as `working`!
+      floor.status = 'blocked';
+      floor.blockerReason = latestRelay.blockerReason;
+      floor.currentTask = {
+        id: latestRelay.taskId,
+        title: `等待接收（Issue #${latestRelay.issueNumber} · ${latestRelay.taskId}）`,
+        ack: 'PENDING_ACK',
+        ackedAt: null,
+        verifiedActivityAt: null,
+        progress: null,
+        sha: latestRelay.commitSha || null,
+        startedAt: latestRelay.dispatchedAt,
+        lastActivityAt: null,
+        lastProgressAt: null
+      };
     }
   }
 
@@ -226,6 +296,7 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       issueUrl: latestReviewHandoff.issueUrl,
       issueState: latestReviewHandoff.issueState,
       taskId: latestReviewHandoff.taskId,
+      commitSha: latestReviewHandoff.commitSha || null,
       dispatchedAt: latestReviewHandoff.dispatchedAt,
       expiresAt: latestReviewHandoff.expiresAt,
       isExpired: latestReviewHandoff.isExpired,
@@ -234,9 +305,12 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       expiredRepliesRejected: latestReviewHandoff.expiredRepliesRejected,
       untrustedRepliesRejected: latestReviewHandoff.untrustedRepliesRejected,
       invalidRepliesRejected: latestReviewHandoff.invalidRepliesRejected,
+      legacyIncompatibleRepliesCount: latestReviewHandoff.legacyIncompatibleRepliesCount,
       ackStatus: latestReviewHandoff.ackStatus,
       receptionMode: latestReviewHandoff.receptionMode,
       scheduleEvidenceNote: latestReviewHandoff.scheduleEvidenceNote,
+      identityAttestation: latestReviewHandoff.identityAttestation,
+      identityNote: latestReviewHandoff.identityNote,
       verifiedVerdict: latestReviewHandoff.verifiedVerdict,
       blockerReason: latestReviewHandoff.blockerReason,
       source: `GitHub Issues API (${GITHUB_REPO} #${latestReviewHandoff.issueNumber})`,
@@ -248,11 +322,11 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     }
   }
 
-  // P2 Deduplication: strict canonical task_id dedupe so NO review task is ever double-counted
+  // P2 Deduplication: strict canonical task_id dedupe so NO task is ever double-counted
   const historicalTasks = baseSnapshot.tasks || [];
   snapshot.tasks = deduplicateTasks([...dynamicTasks, ...historicalTasks]);
 
-  // Dynamic Performance Recalculation from deduplicated verified tasks (strict zero double-counting)
+  // Dynamic Performance Recalculation strictly from verified decided tasks (excludes superseded/expired/incompatible)
   const VERIFIED_VERDICTS = new Set(['PASS', '有條件通過', 'CONDITIONAL_PASS', 'FAIL']);
   for (const floor of snapshot.floors) {
     floor.dataMode = 'real';
@@ -281,12 +355,12 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
     }
   }
 
-  // P2 Positive Allowlist + Defense-in-depth Secret Scan
+  // Positive Allowlist + Defense-in-depth Secret Scan
   return sanitizePublicSnapshot(snapshot);
 }
 
 /**
- * RealTowerProvider (V0.3 Default):
+ * RealTowerProvider (V0.3.2 Default):
  * Supports HTTP ETag (`If-None-Match`) caching to conserve GitHub API quota during 60s foreground sync.
  */
 export class RealTowerProvider {
@@ -373,8 +447,8 @@ export class RealTowerProvider {
     const issues = Array.isArray(issuesRes.data) ? issuesRes.data : [];
     const commentsByIssue = {};
 
-    // Fetch comments ONLY for relay issues that actually have comments > 0 (saves API quota!)
-    const issuesWithComments = issues.filter((i) => !i.pull_request && (i.comments || 0) > 0).slice(0, 5);
+    // Fetch comments ONLY for issues that actually have comments > 0 (saves API quota!)
+    const issuesWithComments = issues.filter((i) => !i.pull_request && (i.comments || 0) > 0).slice(0, 8);
     if (issuesWithComments.length > 0) {
       const commentResults = await Promise.all(
         issuesWithComments.map((i) =>

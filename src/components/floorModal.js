@@ -105,7 +105,7 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
 
     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
       <span class="status-pill" data-tone="${meta.tone}">
-        <span class="dot"></span>${meta.label} · ${meta.activityDesc}
+        <span class="dot"></span>${floor.status === 'blocked' && floor.ackStatus === 'PENDING_ACK' ? '等待接收（未 ACK）' : `${meta.label} · ${meta.activityDesc}`}
       </span>
       <span class="status-pill" data-tone="${ack.tone}">${ack.label}</span>
       ${stall.isStalled ? `<span class="stall-chip">⚠ 疑似停滯</span>` : ''}
@@ -124,6 +124,11 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
                 : '未知／尚無任務回報資料'
           }
         </p>
+        ${
+          task?.ackedAt
+            ? `<p class="source-meta tabular" style="margin:4px 0 0;">本任務已接收（ACK）：${formatTimestampTpe(task.ackedAt)} (+08:00)</p>`
+            : ''
+        }
         ${
           progress !== null
             ? `<div class="floor-progress-row" style="margin-top:8px;">
@@ -151,7 +156,7 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
       </div>
 
       <div class="detail-cell">
-        <p class="detail-key">最新 Commit SHA</p>
+        <p class="detail-key">任務／提交 Commit SHA</p>
         <p class="detail-val">${sha ? `<span class="sha-chip">${escapeHtml(formatShortSha(sha))}</span>` : '無'}</p>
         ${sha && sha.length > 10 ? `<p class="source-meta tabular" style="margin:2px 0 0;word-break:break-all;">${escapeHtml(sha.slice(0, 16))}…</p>` : ''}
       </div>
@@ -177,6 +182,15 @@ export function renderFloorDetailSheet(floor, allFloors = [], nowMs = Date.now()
         <p class="detail-key">停滯與誠實狀態判定</p>
         <p class="detail-val ${stall.isStalled ? 'danger' : ''}">${escapeHtml(stall.reason)}</p>
       </div>
+
+      ${
+        floor.identityNote
+          ? `<div class="detail-cell full">
+              <p class="detail-key">代理身分核驗註記</p>
+              <p class="detail-val" style="font-size:12px;">${escapeHtml(floor.identityNote)}</p>
+            </div>`
+          : ''
+      }
 
       <div class="detail-cell full">
         <p class="detail-key">額度資訊（合法來源查核）</p>

@@ -1,12 +1,13 @@
 import { assertPublicSafePayload } from './sanitizer.js';
 
 /**
- * V0.3.1 Recursive Schema-Enforced Positive Allowlist & Strict Field-Type Validator.
+ * V0.3.2 Recursive Schema-Enforced Positive Allowlist & Strict Field-Type Validator.
  * Security guarantees:
  * - Recursively validates EVERY nesting level against explicit key & type schemas.
  * - Drops ANY unlisted keys at root, nested objects, and array elements.
  * - Rejects object/array coercion into strings, strips control chars, caps lengths.
- * - Enforces strict formats for `iso`, `sha`, `url` (restricted to momentxd-byte/ai-team-tower public origins),
+ * - Enforces strict formats for `iso`, `sha`, `url` (exact origin + exact path-segment boundary
+ *   matching `momentxd-byte/ai-team-tower`, blocking prefix-confusion and path-traversal bypasses),
  *   numeric bounds, and closed enum sets.
  * - Scrubs unexpected external URLs or email patterns from free-text fields.
  * - Runs `assertPublicSafePayload` as a second defense-in-depth layer.
@@ -17,6 +18,11 @@ const MAX_SCHEMA_DEPTH = 6;
 export const ALLOWED_PUBLIC_URL_PREFIXES = Object.freeze([
   'https://github.com/momentxd-byte/ai-team-tower',
   'https://momentxd-byte.github.io/ai-team-tower'
+]);
+
+const ALLOWED_PUBLIC_URL_TARGETS = Object.freeze([
+  { origin: 'https://github.com', basePath: '/momentxd-byte/ai-team-tower' },
+  { origin: 'https://momentxd-byte.github.io', basePath: '/ai-team-tower' }
 ]);
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -36,6 +42,8 @@ export const ALLOWED_FLOOR_KEYS = Object.freeze([
   'roomTheme',
   'dataMode',
   'ackStatus',
+  'receptionMode',
+  'identityNote',
   'commitSha',
   'currentTask',
   'workMinutesToday',
@@ -67,6 +75,11 @@ export const ALLOWED_TASK_KEYS = Object.freeze([
   'deliverable',
   'blocker',
   'acceptance',
+  'supersededBy',
+  'compatibilityNote',
+  'scheduleEvidenceNote',
+  'identityNote',
+  'ackedAt',
   'updatedAt',
   'source',
   'sourceUpdatedAt'
@@ -76,10 +89,29 @@ function isPlainObject(val) {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
 }
 
-function isAllowedPublicUrl(url) {
+/**
+ * Exact origin + exact path-boundary public URL validator.
+ * Rejects prefix-confusion URLs like `https://github.com/momentxd-byte/ai-team-tower-evil/x`,
+ * path-traversal (`..`), credentials in URL, and non-HTTPS schemes.
+ */
+export function isAllowedPublicUrl(url) {
   if (typeof url !== 'string') return false;
   const trimmed = url.trim();
-  return ALLOWED_PUBLIC_URL_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+  if (!trimmed) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    return false;
+  }
+  return ALLOWED_PUBLIC_URL_TARGETS.some(
+    (target) =>
+      parsed.origin === target.origin &&
+      (parsed.pathname === target.basePath || parsed.pathname.startsWith(`${target.basePath}/`))
+  );
 }
 
 function sanitizeSafeText(val, maxLen = 240, fallback = null) {
@@ -217,10 +249,30 @@ const RECEPTION_MODES = [
   'unreceived',
   'expired_unreceived',
   'closed_unverified',
+  'legacy_incompatible',
+  'superseded',
   'not_applicable'
 ];
 
 const ACK_STATES = ['ACKED', 'PENDING_ACK', 'EXPIRED', 'UNVERIFIED', 'NONE'];
+
+const TASK_STATES = [
+  'pending_ack',
+  'in_progress',
+  'completed',
+  'blocked',
+  'error',
+  'expired',
+  'superseded',
+  'closed_unverified',
+  'incompatible_legacy'
+];
+
+const IDENTITY_ATTESTATIONS = [
+  'app_attested_shared_account',
+  'shared_account_unverified_agent',
+  'unverified'
+];
 
 const REVIEW_HANDOFF_SCHEMA = {
   kind: 'object',
@@ -231,6 +283,7 @@ const REVIEW_HANDOFF_SCHEMA = {
     issueUrl: { kind: 'url', maxLen: 260, fallback: null },
     issueState: { kind: 'enum', values: ['open', 'closed'], fallback: 'open' },
     taskId: { kind: 'string', maxLen: 64, fallback: null },
+    commitSha: { kind: 'sha', fallback: null },
     dispatchedAt: { kind: 'iso', fallback: null },
     expiresAt: { kind: 'iso', fallback: null },
     isExpired: { kind: 'boolean', fallback: false },
@@ -239,9 +292,12 @@ const REVIEW_HANDOFF_SCHEMA = {
     expiredRepliesRejected: { kind: 'number', min: 0, max: 10000, fallback: 0 },
     untrustedRepliesRejected: { kind: 'number', min: 0, max: 10000, fallback: 0 },
     invalidRepliesRejected: { kind: 'number', min: 0, max: 10000, fallback: 0 },
+    legacyIncompatibleRepliesCount: { kind: 'number', min: 0, max: 10000, fallback: 0 },
     ackStatus: { kind: 'enum', values: ACK_STATES, fallback: 'PENDING_ACK' },
     receptionMode: { kind: 'enum', values: RECEPTION_MODES, fallback: 'unreceived' },
-    scheduleEvidenceNote: { kind: 'string', maxLen: 220, fallback: null },
+    scheduleEvidenceNote: { kind: 'string', maxLen: 240, fallback: null },
+    identityAttestation: { kind: 'enum', values: IDENTITY_ATTESTATIONS, fallback: 'unverified' },
+    identityNote: { kind: 'string', maxLen: 240, fallback: null },
     verifiedVerdict: { kind: 'enum', values: ['PASS', '有條件通過', 'FAIL'], fallback: null },
     blockerReason: { kind: 'string', maxLen: 260, fallback: null },
     source: { kind: 'string', maxLen: 140, fallback: null },
@@ -255,6 +311,9 @@ const CURRENT_TASK_SCHEMA = {
   fields: {
     id: { kind: 'string', maxLen: 64, fallback: null },
     title: { kind: 'string', maxLen: 180, fallback: '' },
+    ack: { kind: 'enum', values: ACK_STATES, fallback: null },
+    ackedAt: { kind: 'iso', fallback: null },
+    verifiedActivityAt: { kind: 'iso', fallback: null },
     progress: { kind: 'number', min: 0, max: 100, fallback: null },
     sha: { kind: 'sha', fallback: null },
     startedAt: { kind: 'iso', fallback: null },
@@ -306,6 +365,8 @@ const FLOOR_SCHEMA = {
     roomTheme: { kind: 'string', maxLen: 32, fallback: 'bunker' },
     dataMode: { kind: 'enum', values: ['real', 'mock'], fallback: 'real' },
     ackStatus: { kind: 'enum', values: ACK_STATES, fallback: 'NONE' },
+    receptionMode: { kind: 'enum', values: RECEPTION_MODES, fallback: 'not_applicable' },
+    identityNote: { kind: 'string', maxLen: 240, fallback: null },
     commitSha: { kind: 'sha', fallback: null },
     currentTask: CURRENT_TASK_SCHEMA,
     workMinutesToday: { kind: 'number', min: 0, max: 1440, fallback: null },
@@ -335,8 +396,8 @@ const TASK_SCHEMA = {
     ownerName: { kind: 'string', maxLen: 48, fallback: '' },
     state: {
       kind: 'enum',
-      values: ['in_progress', 'completed', 'blocked', 'error', 'closed_unverified'],
-      fallback: 'blocked'
+      values: TASK_STATES,
+      fallback: 'pending_ack'
     },
     ack: { kind: 'enum', values: ACK_STATES, fallback: 'NONE' },
     receptionMode: { kind: 'enum', values: RECEPTION_MODES, fallback: 'not_applicable' },
@@ -344,7 +405,12 @@ const TASK_SCHEMA = {
     sha: { kind: 'sha', fallback: null },
     deliverable: { kind: 'string', maxLen: 260, fallback: null },
     blocker: { kind: 'string', maxLen: 260, fallback: null },
-    acceptance: { kind: 'string', maxLen: 48, fallback: '待驗收' },
+    acceptance: { kind: 'string', maxLen: 64, fallback: '等待接收' },
+    supersededBy: { kind: 'string', maxLen: 80, fallback: null },
+    compatibilityNote: { kind: 'string', maxLen: 260, fallback: null },
+    scheduleEvidenceNote: { kind: 'string', maxLen: 240, fallback: null },
+    identityNote: { kind: 'string', maxLen: 240, fallback: null },
+    ackedAt: { kind: 'iso', fallback: null },
     updatedAt: { kind: 'iso', fallback: null },
     source: { kind: 'string', maxLen: 160, fallback: null },
     sourceUpdatedAt: { kind: 'iso', fallback: null }
@@ -355,7 +421,7 @@ const SNAPSHOT_SCHEMA = {
   kind: 'object',
   nullable: false,
   fields: {
-    schemaVersion: { kind: 'string', maxLen: 32, fallback: 'tower-telemetry/v3.1' },
+    schemaVersion: { kind: 'string', maxLen: 32, fallback: 'tower-telemetry/v3.2' },
     isMock: { kind: 'boolean', fallback: false },
     dataMode: { kind: 'enum', values: ['real', 'mock'], fallback: 'real' },
     sourceLabel: { kind: 'string', maxLen: 160, fallback: '' },

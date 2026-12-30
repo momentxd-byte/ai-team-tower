@@ -5,7 +5,7 @@ import { createTowerSceneAdapter } from './renderers/sceneAdapter.js';
 import { renderFloorDetailSheet, renderPwaInfoSheet } from './components/floorModal.js';
 import { renderTasksView, renderMonitorView, renderPerformanceView } from './components/views.js';
 
-const APP_VERSION = '0.3.1';
+const APP_VERSION = '0.3.2';
 const THEME_KEY = 'ai-team-tower-theme';
 const MODE_KEY = 'ai-team-tower-data-mode';
 const SW_UPDATE_MIN_INTERVAL_MS = 5 * 60_000;
@@ -99,6 +99,10 @@ function applyTheme(theme) {
 
 function syncModeChrome() {
   const isMock = state.dataMode === 'mock';
+  const verEl = document.getElementById('header-app-version');
+  if (verEl) {
+    verEl.textContent = `V${APP_VERSION}`;
+  }
   const badge = document.getElementById('header-mode-badge');
   if (badge) {
     badge.className = isMock ? 'mock-tag' : 'real-tag';
@@ -208,7 +212,8 @@ function render() {
       simStatus: state.simStatus,
       swStatus: state.swStatus,
       pollPlan: state.pollPlan,
-      sceneAdapter
+      sceneAdapter,
+      appVersion: APP_VERSION
     });
   } else if (state.tab === 'performance') {
     mainEl.innerHTML = renderPerformanceView({

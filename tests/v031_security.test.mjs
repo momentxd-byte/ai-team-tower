@@ -54,7 +54,13 @@ test('V0.3.1 Item 2: Rejects untrusted public GitHub users, wrong sender/receive
 
 test('V0.3.1 Item 3: FORBIDS auto-PASS when issue is closed without verified reply OR when verdict is missing', () => {
   // 3A. Closed issue with ZERO replies must NEVER be marked PASS or counted in performance
-  const closedNoReply = { ...BASE_ISSUE, state: 'closed', comments: 0 };
+  const closedNoReply = {
+    ...BASE_ISSUE,
+    number: 99,
+    state: 'closed',
+    comments: 0,
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","mode":"B","task_id":"TOWER-V031-CLOSED-TEST","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"v031-nonce-closed","created_at":"2026-12-30T01:25:00Z","expires_at":"2026-12-30T02:55:00Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+  };
   const evalClosed = evaluateRelayIssue(closedNoReply, [], Date.parse('2026-12-30T01:35:00Z'));
   assert.equal(evalClosed.verifiedVerdict, null);
   assert.equal(evalClosed.acceptance, '已關閉（未驗證）');
@@ -63,14 +69,15 @@ test('V0.3.1 Item 3: FORBIDS auto-PASS when issue is closed without verified rep
   assert.equal(evalClosed.receptionMode, 'closed_unverified');
 
   const base = JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf-8'));
+  const baseF3Count = base.floors.find((f) => f.floor === 3).passSampleCount;
   const merged = mergeLiveGitHubIntoRealSnapshot(
     base,
     { liveConnected: true, commits: [], tags: [], issues: [closedNoReply], commentsByIssue: {} },
     '2026-12-30T01:35:00Z'
   );
   const f3 = merged.floors.find((f) => f.floor === 3);
-  assert.equal(f3.passSampleCount, 2); // NOT inflated to 3!
-  const taskClosed = merged.tasks.find((t) => t.id === 'TOWER-V031-REV');
+  assert.equal(f3.passSampleCount, baseF3Count); // NOT inflated!
+  const taskClosed = merged.tasks.find((t) => t.id === 'TOWER-V031-CLOSED-TEST');
   assert.equal(taskClosed.state, 'closed_unverified');
   assert.equal(taskClosed.progress, null);
   assert.notEqual(taskClosed.acceptance, 'PASS');
@@ -80,7 +87,7 @@ test('V0.3.1 Item 3: FORBIDS auto-PASS when issue is closed without verified rep
     created_at: '2026-12-30T01:31:00Z',
     user: { login: 'momentxd-byte' },
     author_association: 'OWNER',
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V031-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"v031-nonce-xyz","result":{"execution_mode":"manual_github"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","mode":"B","task_id":"TOWER-V031-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"v031-nonce-xyz","result":{"execution_mode":"manual_github","executed_at":"2026-12-30T01:30:55Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
   const evalNoVerdict = evaluateRelayIssue(BASE_ISSUE, [missingVerdictReply], Date.parse('2026-12-30T01:35:00Z'));
   assert.equal(evalNoVerdict.verifiedVerdict, null);
@@ -94,7 +101,7 @@ test('V0.3.1 Item 4: Self-declared scheduled_unattended JSON alone is downgraded
     created_at: '2026-12-30T01:32:00Z',
     user: { login: 'momentxd-byte' },
     author_association: 'OWNER',
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V031-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"v031-nonce-xyz","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:31:59Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","mode":"B","task_id":"TOWER-V031-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"v031-nonce-xyz","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:31:59Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
   const r1 = evaluateRelayIssue(BASE_ISSUE, [selfDeclaredOnly], Date.parse('2026-12-30T01:35:00Z'));
   assert.equal(r1.verifiedVerdict, 'PASS');
@@ -105,7 +112,7 @@ test('V0.3.1 Item 4: Self-declared scheduled_unattended JSON alone is downgraded
     created_at: '2026-12-30T01:29:00Z', // 1 min EARLY!
     user: { login: 'momentxd-byte' },
     author_association: 'OWNER',
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V031-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"v031-nonce-xyz","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:30:00Z","schedule_evidence":{"trigger_id":"trig-999","scheduled_run_time":"2026-12-30T01:30:00Z","actual_wakeup_time":"2026-12-30T01:30:01Z","zero_human_relay":true,"attestation_type":"platform_trigger_audit","attestation_ref":"audit-999"}}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","mode":"B","task_id":"TOWER-V031-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"v031-nonce-xyz","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:28:55Z","schedule_evidence":{"trigger_id":"trig-999","scheduled_run_time":"2026-12-30T01:30:00Z","actual_wakeup_time":"2026-12-30T01:30:01Z","zero_human_relay":true,"attestation_type":"platform_trigger_audit","attestation_ref":"audit-999"}}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
   const r2 = evaluateRelayIssue(BASE_ISSUE, [prematurePost], Date.parse('2026-12-30T01:35:00Z'), {
     verifiedScheduleRefs: new Set(['audit-999'])
@@ -117,7 +124,7 @@ test('V0.3.1 Item 4: Self-declared scheduled_unattended JSON alone is downgraded
     created_at: '2026-12-30T01:30:05Z',
     user: { login: 'momentxd-byte' },
     author_association: 'OWNER',
-    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","task_id":"TOWER-V031-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"v031-nonce-xyz","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:30:02Z","schedule_evidence":{"trigger_id":"trig-999","scheduled_run_time":"2026-12-30T01:30:00Z","actual_wakeup_time":"2026-12-30T01:30:01Z","zero_human_relay":true,"attestation_type":"platform_trigger_audit","attestation_ref":"forged-ref-000"}}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"protocol":"ai-relay/v1","mode":"B","task_id":"TOWER-V031-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"v031-nonce-xyz","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:30:02Z","schedule_evidence":{"trigger_id":"trig-999","scheduled_run_time":"2026-12-30T01:30:00Z","actual_wakeup_time":"2026-12-30T01:30:01Z","zero_human_relay":true,"attestation_type":"platform_trigger_audit","attestation_ref":"forged-ref-000"}}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
   };
   const r3 = evaluateRelayIssue(BASE_ISSUE, [unattestedSchedule], Date.parse('2026-12-30T01:35:00Z'), {
     verifiedScheduleRefs: new Set(['real-host-ref-123'])

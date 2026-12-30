@@ -1,9 +1,11 @@
 /**
- * Pure deterministic status, ACK, and honesty rules for AI Team Tower (V0.1 + V0.2).
+ * Pure deterministic status, ACK, and honesty rules for AI Team Tower (V0.1 – V0.3.2).
  * Core principles:
  * - Idle (standby) is NOT slacking.
+ * - Un-ACKed tasks are strictly "等待接收" (pending_ack), NEVER "執行中" or falsely stalled.
+ * - Suspected stall is ONLY flagged when an ACKed active incomplete task lacks credible
+ *   post-ACK activity for THIS task >= 30 minutes (never carrying over prior task timestamps).
  * - No data / unknown MUST NOT fabricate progress, heartbeats, work hours, or quota.
- * - Suspected stall is ONLY flagged when an active incomplete task lacks progress >= 30 minutes.
  * - Real mode and Mock mode are strictly segregated and never mixed.
  */
 
@@ -50,9 +52,9 @@ export const STATUS_META = Object.freeze({
 
 export const ACK_META = Object.freeze({
   ACKED: { label: '已 ACK', tone: 'ok' },
-  PENDING_ACK: { label: '等待 ACK', tone: 'warn' },
+  PENDING_ACK: { label: '等待接收（未 ACK）', tone: 'warn' },
   EXPIRED: { label: '已逾期', tone: 'danger' },
-  UNVERIFIED: { label: '未確認', tone: 'muted' },
+  UNVERIFIED: { label: '未驗證', tone: 'warn' },
   NONE: { label: '無需 ACK', tone: 'muted' }
 });
 
@@ -60,7 +62,10 @@ export const STALL_THRESHOLD_MINUTES = 30;
 
 /**
  * Evaluate whether an agent is genuinely suspected of stalling.
- * Never flags standby/idle without task, declared blockers, or no_data agents as stalled.
+ * V0.3.2 guarantees:
+ * - Never flags standby/idle without task, declared blockers, no_data, or UN-ACKED tasks as stalled.
+ * - When `currentTask.ackedAt` is present, stall timing is anchored strictly to credible post-ACK
+ *   activity for THIS task (`>= ackedAt`); stale timestamps carried over from a previous task are ignored.
  */
 export function evaluateStallStatus(agent, nowMs = Date.now()) {
   if (!agent || agent.status === 'no_data') {
@@ -79,6 +84,18 @@ export function evaluateStallStatus(agent, nowMs = Date.now()) {
     };
   }
 
+  // V0.3.2: Un-ACKed task is strictly waiting for reception, NEVER running or stalled
+  const isPendingAck =
+    agent.ackStatus === 'PENDING_ACK' ||
+    agent.currentTask?.ack === 'PENDING_ACK';
+  if (isPendingAck) {
+    return {
+      isStalled: false,
+      code: 'PENDING_RECEPTION',
+      reason: '任務尚未收到可信 ACK，屬「等待接收」狀態（非執行中，不計入執行停滯）'
+    };
+  }
+
   if (agent.status === 'blocked') {
     return {
       isStalled: false,
@@ -88,20 +105,45 @@ export function evaluateStallStatus(agent, nowMs = Date.now()) {
   }
 
   const hasTask = Boolean(agent.currentTask && agent.currentTask.id);
-  const progressAtMs = agent.currentTask?.lastProgressAt
-    ? Date.parse(agent.currentTask.lastProgressAt)
-    : null;
+  if (hasTask) {
+    const isComplete =
+      typeof agent.currentTask.progress === 'number' && agent.currentTask.progress >= 100;
 
-  if (hasTask && Number.isFinite(progressAtMs)) {
-    const minutesWithoutProgress = Math.max(0, Math.floor((nowMs - progressAtMs) / 60000));
-    const isComplete = typeof agent.currentTask.progress === 'number' && agent.currentTask.progress >= 100;
-    if (!isComplete && minutesWithoutProgress >= STALL_THRESHOLD_MINUTES) {
-      return {
-        isStalled: true,
-        code: 'SUSPECTED_STALL',
-        minutesWithoutProgress,
-        reason: `有進行中任務，但已逾 ${minutesWithoutProgress} 分鐘未回報新進度`
-      };
+    const ackedAtMs = agent.currentTask?.ackedAt ? Date.parse(agent.currentTask.ackedAt) : NaN;
+    const verifiedAtMs = agent.currentTask?.verifiedActivityAt
+      ? Date.parse(agent.currentTask.verifiedActivityAt)
+      : NaN;
+    const progressAtMs = agent.currentTask?.lastProgressAt
+      ? Date.parse(agent.currentTask.lastProgressAt)
+      : NaN;
+
+    let anchorMs = NaN;
+    if (Number.isFinite(ackedAtMs)) {
+      // Strictly ignore any stale timestamp predating this task's ACK (prevents prior-task carryover)
+      anchorMs = ackedAtMs;
+      if (Number.isFinite(verifiedAtMs) && verifiedAtMs >= ackedAtMs && verifiedAtMs > anchorMs) {
+        anchorMs = verifiedAtMs;
+      }
+      if (Number.isFinite(progressAtMs) && progressAtMs >= ackedAtMs && progressAtMs > anchorMs) {
+        anchorMs = progressAtMs;
+      }
+    } else if (Number.isFinite(verifiedAtMs)) {
+      anchorMs = verifiedAtMs;
+    } else if (Number.isFinite(progressAtMs)) {
+      anchorMs = progressAtMs;
+    }
+
+    if (!isComplete && Number.isFinite(anchorMs)) {
+      const minutesWithoutProgress = Math.max(0, Math.floor((nowMs - anchorMs) / 60000));
+      if (minutesWithoutProgress >= STALL_THRESHOLD_MINUTES) {
+        return {
+          isStalled: true,
+          code: 'SUSPECTED_STALL',
+          minutesWithoutProgress,
+          anchorIso: new Date(anchorMs).toISOString(),
+          reason: `本任務已接收，但已逾 ${minutesWithoutProgress} 分鐘未回報新進度`
+        };
+      }
     }
   }
 
@@ -197,6 +239,8 @@ export function parseRelayV1Block(markdownText) {
 
 /**
  * Compute rooftop & overview statistics strictly from current floor states.
+ * V0.3.2: Only genuinely verified `completed` tasks count in `completedToday`;
+ * historical `expired` / `superseded` / `closed_unverified` / `incompatible_legacy` are excluded from active/completed inflation.
  */
 export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
   const counts = {
@@ -228,12 +272,15 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
         detail: floor.blockerReason || '未提供異常詳情'
       });
     } else if (floor.status === 'blocked') {
+      const isWaiting = floor.ackStatus === 'PENDING_ACK';
       alerts.push({
         severity: 'blocked',
         floorNumber: floor.floor,
         agentName: floor.name,
-        title: `${floor.floor}F ${floor.name} 阻塞中`,
-        detail: floor.blockerReason || '等待依賴解除'
+        title: isWaiting
+          ? `${floor.floor}F ${floor.name} 等待接收（未 ACK）`
+          : `${floor.floor}F ${floor.name} 阻塞中`,
+        detail: floor.blockerReason || (isWaiting ? '已派工，等待可信 ACK 回覆' : '等待依賴解除')
       });
     }
     if (stall.isStalled) {
@@ -249,7 +296,11 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
 
   const completedToday = tasks.filter((t) => t.state === 'completed').length;
   const activeTasks = tasks.filter(
-    (t) => t.state === 'in_progress' || t.state === 'blocked' || t.state === 'error'
+    (t) =>
+      t.state === 'in_progress' ||
+      t.state === 'pending_ack' ||
+      t.state === 'blocked' ||
+      t.state === 'error'
   ).length;
 
   return {
