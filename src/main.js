@@ -5,7 +5,7 @@ import { createTowerSceneAdapter } from './renderers/sceneAdapter.js';
 import { renderFloorDetailSheet, renderPwaInfoSheet } from './components/floorModal.js';
 import { renderTasksView, renderMonitorView, renderPerformanceView } from './components/views.js';
 
-const APP_VERSION = '0.3.0';
+const APP_VERSION = '0.3.1';
 const THEME_KEY = 'ai-team-tower-theme';
 const MODE_KEY = 'ai-team-tower-data-mode';
 const SW_UPDATE_MIN_INTERVAL_MS = 5 * 60_000;

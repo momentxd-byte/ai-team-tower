@@ -1,6 +1,6 @@
 {
   "name": "ai-team-tower",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "AI Team Tower V0.3 — 2.5D mobile-first PWA with adaptive 60s foreground sync, positive field allowlist, Boss overview, and GitHub ai-relay/v1 review lifecycle",

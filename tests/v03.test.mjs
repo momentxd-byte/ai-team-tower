@@ -232,3 +232,91 @@ test('P3 Architecture: SceneAdapter stays on 2.5D while reserving clean 3D exten
   assert.equal(stub.isSupported(), false);
   assert.throws(() => stub.render(), /預留擴充介面/);
 });
+
+test('P0 Handoff Repair (Req 6/7/8): Verified ChatGPT reply unblocks 3F, updates tasks & performance, separates manual vs auto, and ignores duplicate replies', () => {
+  const base = JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf-8'));
+  const issue2 = {
+    number: 2,
+    title: '[RELAY][TOWER-V03-REV] AI Team Tower V0.3 技術審查請求',
+    state: 'open',
+    comments: 2,
+    html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/2',
+    created_at: '2026-12-30T01:09:16Z',
+    updated_at: '2026-12-30T01:20:05Z',
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V03-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"df2140cf-4f51-41bb-82d6-d096c715de8b","created_at":"2026-12-30T01:09:16Z","expires_at":"2026-12-30T02:39:16Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+  };
+  const firstAutoReply = {
+    created_at: '2026-12-30T01:20:02Z',
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V03-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"df2140cf-4f51-41bb-82d6-d096c715de8b","result":{"verdict":"PASS","execution_mode":"scheduled_unattended","executed_at":"2026-12-30T01:20:00Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+  };
+  const duplicateReply = {
+    created_at: '2026-12-30T01:20:05Z',
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V03-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"df2140cf-4f51-41bb-82d6-d096c715de8b","result":{"verdict":"FAIL","execution_mode":"manual_github","executed_at":"2026-12-30T01:20:04Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+  };
+
+  const merged = mergeLiveGitHubIntoRealSnapshot(
+    base,
+    {
+      liveConnected: true,
+      liveError: null,
+      commits: [{ sha: '710da5700496a2de13428eee443aa6454f6e8f81', commit: { message: 'feat: V0.3', committer: { date: '2026-12-30T01:07:10Z' } } }],
+      tags: [],
+      issues: [issue2],
+      commentsByIssue: { 2: [duplicateReply, firstAutoReply] } // reversed input order tests chronological sorting!
+    },
+    '2026-12-30T01:21:00Z'
+  );
+
+  // 3F automatically unblocked + updated outcome + performance incremented strictly once (n=2 -> n=3)
+  const f3 = merged.floors.find((f) => f.floor === 3);
+  assert.equal(f3.status, 'idle');
+  assert.equal(f3.ackStatus, 'ACKED');
+  assert.equal(f3.blockerReason, null);
+  assert.equal(f3.currentTask, null);
+  assert.equal(f3.githubLastActivityAt, '2026-12-30T01:20:02Z');
+  assert.equal(f3.aiHeartbeatAt, '2026-12-30T01:20:00Z');
+  assert.equal(f3.completedTodayCount, 3);
+  assert.equal(f3.passSampleCount, 3);
+  assert.equal(f3.passRatePercent, 100);
+  assert.ok(f3.passScopeLabel.includes('TOWER-V03-REV'));
+
+  // 5F acceptance updated to PASS
+  const f5 = merged.floors.find((f) => f.floor === 5);
+  assert.equal(f5.acceptanceResult, 'PASS');
+
+  // Review handoff records auto_scheduled & duplicate reply ignored cleanly
+  assert.equal(merged.reviewHandoff.receptionMode, 'auto_scheduled');
+  assert.equal(merged.reviewHandoff.verifiedVerdict, 'PASS');
+  assert.equal(merged.reviewHandoff.duplicateRepliesIgnored, 1);
+
+  // Task updated to completed with zero duplicate entries
+  const v03Tasks = merged.tasks.filter((t) => t.id === 'TOWER-V03-REV');
+  assert.equal(v03Tasks.length, 1);
+  assert.equal(v03Tasks[0].state, 'completed');
+  assert.equal(v03Tasks[0].progress, 100);
+  assert.equal(v03Tasks[0].receptionMode, 'auto_scheduled');
+});
+
+test('P0 Handoff Expiry Guard: Rejects replies posted after expires_at and forbids reusing expired nonces', () => {
+  const expiredIssue = {
+    number: 1,
+    state: 'open',
+    comments: 1,
+    html_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/1',
+    created_at: '2026-12-30T00:39:46Z',
+    updated_at: '2026-12-30T02:15:00Z',
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V02-REV","sender":"antigravity-remote","receiver":"chatgpt-external","status":"DISPATCHED","nonce":"old-expired-nonce","created_at":"2026-12-30T00:39:46Z","expires_at":"2026-12-30T02:09:46Z","result":null}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+  };
+  const lateReply = {
+    created_at: '2026-12-30T02:15:00Z', // 5+ minutes AFTER expires_at!
+    body: `<!-- AI-RELAY-V1 -->\n\`\`\`json\n{"task_id":"TOWER-V02-REV","sender":"chatgpt-external","receiver":"antigravity-remote","status":"COMPLETED","nonce":"old-expired-nonce","result":{"verdict":"PASS","execution_mode":"manual_github","executed_at":"2026-12-30T02:14:58Z"}}\n\`\`\`\n<!-- /AI-RELAY-V1 -->`
+  };
+
+  const res = evaluateRelayIssue(expiredIssue, [lateReply], Date.parse('2026-12-30T02:20:00Z'));
+  assert.equal(res.isExpired, true);
+  assert.equal(res.ackStatus, 'EXPIRED');
+  assert.equal(res.receptionMode, 'expired_unreceived');
+  assert.equal(res.verifiedVerdict, null);
+  assert.equal(res.expiredRepliesRejected, 1);
+  assert.ok(res.blockerReason.includes('禁止沿用過期 nonce'));
+});

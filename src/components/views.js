@@ -215,18 +215,23 @@ export function renderMonitorView({
           ? `<div class="card" id="p4-handoff-card">
               <div class="section-head" style="margin-bottom:6px;">
                 <h3 class="section-title" style="font-size:14.5px;">P4 跨 AI 審查自動交接狀態</h3>
-                <span class="status-pill" data-tone="${handoff.ackStatus === 'ACKED' ? 'ok' : 'warn'}">
-                  <span class="dot"></span>${handoff.ackStatus === 'ACKED' ? '已獲 ACK' : '等待 ACK'}
+                <span class="status-pill" data-tone="${handoff.ackStatus === 'ACKED' ? 'ok' : handoff.ackStatus === 'EXPIRED' ? 'danger' : 'warn'}">
+                  <span class="dot"></span>${handoff.ackStatus === 'ACKED' ? '已獲 ACK' : handoff.ackStatus === 'EXPIRED' ? '已逾期' : '等待 ACK'}
                 </span>
               </div>
               <p style="margin:0;font-size:12.5px;color:var(--ink-primary);font-weight:600;">
                 ${handoff.issueNumber ? `Issue #${handoff.issueNumber}（${escapeHtml(handoff.taskId || 'ai-relay/v1')}）` : '依 ai-relay/v1 模式 B 協議待機'}
               </p>
               <p class="source-meta" style="margin:4px 0 0;">
-                接收模式：<strong>${escapeHtml(recMeta?.label || '尚未接收')}</strong> · 驗收判定：<strong>${escapeHtml(handoff.verifiedVerdict || '待回覆')}</strong>
+                接收模式：<strong>${escapeHtml(recMeta?.label || '尚未接收')}</strong> · 驗收判定：<strong>${escapeHtml(handoff.verifiedVerdict || (handoff.isExpired ? '已逾期' : '待回覆'))}</strong>
               </p>
               <p class="source-meta" style="margin:3px 0 0;">
-                ${escapeHtml(handoff.blockerReason || '收到 ChatGPT 真實回覆留言後才會更新驗收狀態。')}
+                ${escapeHtml(
+                  handoff.blockerReason ||
+                    (handoff.receptionMode === 'auto_scheduled'
+                      ? '已通過純自動排程雙向接收驗證，阻塞已解除並同步更新任務與績效。'
+                      : '已通過人工觸發 GitHub 回寫驗證（與純自動喚醒分開驗收），阻塞已解除並更新任務與績效。')
+                )}
               </p>
               ${
                 handoff.updatedAt

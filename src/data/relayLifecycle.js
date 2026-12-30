@@ -1,12 +1,14 @@
 import { parseRelayV1Block } from './statusRules.js';
 
 /**
- * P0 / P2 / P4: Unified GitHub `ai-relay/v1` Lifecycle, Deduplication & Reception-Mode Engine.
+ * P0 / P2 / P4: Unified GitHub `ai-relay/v1` Lifecycle, Expiry Guard, Deduplication & Reception-Mode Engine.
  * Guarantees:
  * - Zero duplicate counting of the same task_id across live issues, comments, and historical snapshots.
+ * - Strict expiry guard: replies posted after `expires_at` are rejected; expired nonces can never be reused.
+ * - Strict duplicate-reply guard: first verified completion reply wins; extra replies are ignored & counted.
  * - Strict separation between `githubLastActivityAt` and `aiHeartbeatAt` (explicitly reported by agent).
- * - Strict separation between `auto_scheduled` reception vs `manual_external` / `manual_github` vs `unreceived`.
- * - Never assumes ChatGPT received or passed a review until a verified comment from `chatgpt-external` exists.
+ * - Strict separation between `auto_scheduled` (unattended) vs `manual_github` (manual trigger) vs `unreceived` vs `expired_unreceived`.
+ * - Never assumes ChatGPT received or passed a review until a verified non-echo comment from `chatgpt-external` exists.
  */
 
 export const RECEIVER_TO_FLOOR = Object.freeze({
@@ -23,10 +25,11 @@ export const RECEIVER_TO_FLOOR = Object.freeze({
 });
 
 export const RECEPTION_MODE_META = Object.freeze({
-  auto_scheduled: { label: '自動排程接收', tone: 'ok' },
-  manual_github: { label: '人工觸發 GitHub 回覆', tone: 'idle' },
+  auto_scheduled: { label: '自動排程接收（純無人值守）', tone: 'ok' },
+  manual_github: { label: '人工觸發 GitHub 回覆（非自動喚醒）', tone: 'idle' },
   manual_external: { label: '站外人工轉達（無 GitHub 回覆）', tone: 'warn' },
   unreceived: { label: '尚未接收（無 ACK）', tone: 'warn' },
+  expired_unreceived: { label: '已逾期未接收（禁沿用舊 nonce）', tone: 'danger' },
   not_applicable: { label: '不適用', tone: 'muted' }
 });
 
@@ -42,40 +45,78 @@ export function resolveFloorForAgent(agentId) {
 
 /**
  * Evaluate a single GitHub Issue + its comments under `ai-relay/v1` rules.
- * Strictly separates GitHub timestamps from AI self-reported execution timestamps.
+ * Strictly separates GitHub timestamps from AI self-reported execution timestamps,
+ * enforces expires_at nonce validity, and ignores duplicate or echo replies.
  */
-export function evaluateRelayIssue(issue, comments = []) {
+export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now()) {
   const dispatch = parseRelayV1Block(issue.body || '');
   const isClosed = issue.state === 'closed';
   const targetReceiver = dispatch?.receiver || 'antigravity-remote';
   const targetFloorInfo = resolveFloorForAgent(targetReceiver) || { floor: 5, name: 'Antigravity' };
+  const expiresAt = dispatch?.expires_at || null;
+  const expiresMs = expiresAt ? Date.parse(expiresAt) : NaN;
+
+  // Sort comments chronologically so first valid reply deterministically wins
+  const sortedComments = [...comments].sort((a, b) => {
+    const am = Date.parse(a?.created_at || '') || 0;
+    const bm = Date.parse(b?.created_at || '') || 0;
+    return am - bm;
+  });
 
   let ackComment = null;
   let completionComment = null;
   let verifiedReplyPayload = null;
   let receptionMode = 'unreceived';
+  let duplicateRepliesIgnored = 0;
+  let expiredRepliesRejected = 0;
 
-  for (const c of comments) {
+  for (const c of sortedComments) {
     const payload = parseRelayV1Block(c.body || '');
     if (!payload) continue;
     if (dispatch && payload.task_id !== dispatch.task_id) continue;
     if (dispatch?.nonce && payload.nonce !== dispatch.nonce) continue;
     if (dispatch && payload.sender === dispatch.sender) continue; // strict anti-echo
 
-    if (payload.status === 'ACKED' && !ackComment) {
-      ackComment = { comment: c, payload };
+    // Strict expiry guard: reject comments posted after expires_at (cannot reuse expired nonce)
+    const commentMs = Date.parse(c.created_at || '');
+    if (Number.isFinite(expiresMs) && Number.isFinite(commentMs) && commentMs > expiresMs) {
+      expiredRepliesRejected += 1;
+      continue;
     }
-    if ((payload.status === 'COMPLETED' || payload.status === 'FAILED') && !completionComment) {
-      completionComment = { comment: c, payload };
-      verifiedReplyPayload = payload;
-      const mode = payload.result?.execution_mode || payload.execution_mode || '';
-      receptionMode = mode === 'scheduled_unattended' ? 'auto_scheduled' : 'manual_github';
+
+    if (payload.status === 'ACKED') {
+      if (!ackComment) {
+        ackComment = { comment: c, payload };
+      } else {
+        duplicateRepliesIgnored += 1;
+      }
+    }
+
+    if (payload.status === 'COMPLETED' || payload.status === 'FAILED') {
+      if (!completionComment) {
+        completionComment = { comment: c, payload };
+        verifiedReplyPayload = payload;
+        const mode = payload.result?.execution_mode || payload.execution_mode || '';
+        receptionMode = mode === 'scheduled_unattended' ? 'auto_scheduled' : 'manual_github';
+      } else {
+        duplicateRepliesIgnored += 1;
+      }
     }
   }
+
+  const isExpired =
+    Boolean(dispatch) &&
+    !completionComment &&
+    !isClosed &&
+    Number.isFinite(expiresMs) &&
+    nowMs > expiresMs;
 
   let ackStatus = 'PENDING_ACK';
   if (completionComment || ackComment) {
     ackStatus = 'ACKED';
+  } else if (isExpired) {
+    ackStatus = 'EXPIRED';
+    receptionMode = 'expired_unreceived';
   } else if (!dispatch) {
     ackStatus = isClosed ? 'ACKED' : 'NONE';
     receptionMode = 'not_applicable';
@@ -86,11 +127,17 @@ export function evaluateRelayIssue(issue, comments = []) {
     if (verifiedReplyPayload.status === 'FAILED') {
       verifiedVerdict = 'FAIL';
     } else {
-      verifiedVerdict = verifiedReplyPayload.result?.verdict || 'PASS';
+      const rawVerdict = String(verifiedReplyPayload.result?.verdict || 'PASS').toUpperCase();
+      if (rawVerdict === 'CONDITIONAL_PASS') {
+        verifiedVerdict = '有條件通過';
+      } else if (rawVerdict === 'FAIL') {
+        verifiedVerdict = 'FAIL';
+      } else {
+        verifiedVerdict = 'PASS';
+      }
     }
   }
 
-  // Strictly distinguish verified GitHub reply vs open pending review
   const taskState = completionComment
     ? verifiedVerdict === 'FAIL'
       ? 'error'
@@ -113,12 +160,20 @@ export function evaluateRelayIssue(issue, comments = []) {
     ackComment?.comment?.created_at ||
     null;
 
-  const blockerReason =
-    !completionComment && !isClosed && dispatch && targetFloorInfo.floor === 3
-      ? `已依 ai-relay/v1 建立審查 Issue #${issue.number}，但尚未收到 ChatGPT 留言 ACK（缺乏自動接收排程或尚未執行審查，絕不假設已接收）`
-      : !completionComment && !isClosed && dispatch && targetFloorInfo.floor !== 5
-        ? `已建立 Issue #${issue.number} 派工給 ${targetFloorInfo.name}，目前尚未收到對方 ACK 回覆`
-        : null;
+  let blockerReason = null;
+  if (isExpired) {
+    blockerReason = `審查 Issue #${issue.number}（${dispatch.task_id}）已逾有效期限，已保留歷史紀錄且禁止沿用過期 nonce；請依協議建立新任務與新 nonce`;
+  } else if (!completionComment && !isClosed && dispatch && targetFloorInfo.floor === 3) {
+    blockerReason = `已依 ai-relay/v1 建立審查 Issue #${issue.number}，但尚未收到 ChatGPT 留言 ACK（若遭遇 GitHub Integration 403 權限或未設接收排程，絕不假設已接收）`;
+  } else if (!completionComment && !isClosed && dispatch && targetFloorInfo.floor !== 5) {
+    blockerReason = `已建立 Issue #${issue.number} 派工給 ${targetFloorInfo.name}，目前尚未收到對方 ACK 回覆`;
+  }
+
+  const replySummary = completionComment
+    ? `已於 Issue #${issue.number} 回覆 ${dispatch?.task_id || `GH-#${issue.number}`}（判定：${verifiedVerdict}｜${
+        receptionMode === 'auto_scheduled' ? '自動排程接收' : '人工觸發 GitHub 回覆'
+      }）`
+    : null;
 
   return {
     issueNumber: issue.number,
@@ -126,6 +181,9 @@ export function evaluateRelayIssue(issue, comments = []) {
     issueState: issue.state,
     commentsCount: comments.length || issue.comments || 0,
     isRelay: Boolean(dispatch),
+    isExpired,
+    duplicateRepliesIgnored,
+    expiredRepliesRejected,
     taskId: dispatch?.task_id || `GH-#${issue.number}`,
     nonce: dispatch?.nonce || null,
     sender: dispatch?.sender || 'antigravity-remote',
@@ -133,15 +191,16 @@ export function evaluateRelayIssue(issue, comments = []) {
     ownerFloor: targetFloorInfo.floor,
     ownerName: targetFloorInfo.name,
     dispatchedAt: dispatch?.created_at || issue.created_at,
-    expiresAt: dispatch?.expires_at || null,
-    updatedAt: issue.updated_at || issue.created_at,
+    expiresAt,
+    updatedAt: completionComment?.comment?.created_at || issue.updated_at || issue.created_at,
     taskState,
     ackStatus,
     receptionMode,
     verifiedVerdict,
-    acceptance: verifiedVerdict || (isClosed ? 'PASS' : '待驗收'),
+    acceptance: verifiedVerdict || (isExpired ? '已逾期' : isClosed ? 'PASS' : '待驗收'),
     replyAiHeartbeatAt,
     replyGithubActivityAt,
+    replySummary,
     blockerReason
   };
 }

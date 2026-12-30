@@ -51,6 +51,7 @@ export const STATUS_META = Object.freeze({
 export const ACK_META = Object.freeze({
   ACKED: { label: '已 ACK', tone: 'ok' },
   PENDING_ACK: { label: '等待 ACK', tone: 'warn' },
+  EXPIRED: { label: '已逾期', tone: 'danger' },
   UNVERIFIED: { label: '未確認', tone: 'muted' },
   NONE: { label: '無需 ACK', tone: 'muted' }
 });

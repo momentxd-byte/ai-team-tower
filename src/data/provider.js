@@ -96,7 +96,10 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
   }
 
   // Evaluate real GitHub Issues + Comments via unified ai-relay/v1 lifecycle engine
-  const realIssues = issues.filter((item) => !item.pull_request);
+  const fetchedMs = Date.parse(fetchedAtIso) || Date.now();
+  const realIssues = issues
+    .filter((item) => !item.pull_request)
+    .sort((a, b) => (b.number || 0) - (a.number || 0));
   const dynamicTasks = [];
   const latestIssueByFloor = new Map();
   let latestReviewHandoff = null;
@@ -105,7 +108,7 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
 
   for (const iss of realIssues) {
     const issueComments = commentsByIssue[iss.number] || [];
-    const evalInfo = evaluateRelayIssue(iss, issueComments);
+    const evalInfo = evaluateRelayIssue(iss, issueComments, fetchedMs);
 
     dynamicTasks.push({
       id: evalInfo.taskId,
@@ -175,9 +178,15 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
         floor.status = 'idle';
         floor.currentTask = null;
         floor.blockerReason = null;
+        if (latestRelay.replySummary) {
+          floor.latestOutcome = latestRelay.replySummary;
+        }
       } else if (latestRelay.taskState === 'error') {
         floor.status = 'error';
         floor.blockerReason = latestRelay.blockerReason || '審查未通過或回報失敗';
+        if (latestRelay.replySummary) {
+          floor.latestOutcome = latestRelay.replySummary;
+        }
         floor.currentTask = {
           id: latestRelay.taskId,
           title: `Issue #${latestRelay.issueNumber}（${latestRelay.taskId}）`,
@@ -212,7 +221,10 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       taskId: latestReviewHandoff.taskId,
       dispatchedAt: latestReviewHandoff.dispatchedAt,
       expiresAt: latestReviewHandoff.expiresAt,
+      isExpired: latestReviewHandoff.isExpired,
       commentsCount: latestReviewHandoff.commentsCount,
+      duplicateRepliesIgnored: latestReviewHandoff.duplicateRepliesIgnored,
+      expiredRepliesRejected: latestReviewHandoff.expiredRepliesRejected,
       ackStatus: latestReviewHandoff.ackStatus,
       receptionMode: latestReviewHandoff.receptionMode,
       verifiedVerdict: latestReviewHandoff.verifiedVerdict,
@@ -220,13 +232,18 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       source: `GitHub Issues API (${GITHUB_REPO} #${latestReviewHandoff.issueNumber})`,
       updatedAt: fetchedAtIso
     };
+    // Update 5F Antigravity acceptanceResult ONLY after a verified ChatGPT reply exists
+    if (f5 && latestReviewHandoff.verifiedVerdict) {
+      f5.acceptanceResult = latestReviewHandoff.verifiedVerdict;
+    }
   }
 
   // P2 Deduplication: strict canonical task_id dedupe so NO review task is ever double-counted
   const historicalTasks = baseSnapshot.tasks || [];
   snapshot.tasks = deduplicateTasks([...dynamicTasks, ...historicalTasks]);
 
-  // Enforce strict P2 legal quota & honest sample counts across all floors
+  // Dynamic Performance Recalculation from deduplicated verified tasks (strict zero double-counting)
+  const VERIFIED_VERDICTS = new Set(['PASS', '有條件通過', 'CONDITIONAL_PASS', 'FAIL']);
   for (const floor of snapshot.floors) {
     floor.dataMode = 'real';
     floor.quota = resolveRealAgentQuota(floor.id, fetchedAtIso);
@@ -236,6 +253,21 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
         type: 'unconnected',
         updatedAt: fetchedAtIso
       };
+    }
+    if (floor.floor === 7) continue;
+
+    const floorDecided = snapshot.tasks.filter(
+      (t) =>
+        t.ownerFloor === floor.floor &&
+        (t.state === 'completed' || (t.state === 'error' && t.acceptance === 'FAIL')) &&
+        VERIFIED_VERDICTS.has(t.acceptance)
+    );
+    if (floorDecided.length > 0) {
+      const passed = floorDecided.filter((t) => t.acceptance !== 'FAIL').length;
+      floor.completedTodayCount = floorDecided.filter((t) => t.state === 'completed').length;
+      floor.passSampleCount = floorDecided.length;
+      floor.passRatePercent = Math.round((passed / floorDecided.length) * 100);
+      floor.passScopeLabel = `已結案驗證紀錄（${floorDecided.map((t) => t.id).join(' / ')}）`;
     }
   }
 
