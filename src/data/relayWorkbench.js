@@ -1069,14 +1069,18 @@ export function buildWorkbenchSummary(tasks = [], floors = [], fetchedAtIso = nu
 
 export const DEFAULT_MIN_ENQUEUE_LEAD_SECONDS = 120;
 export const MIN_ALLOWED_ENQUEUE_LEAD_SECONDS = 120;
+export const MAX_REGISTRY_SNAPSHOT_AGE_SECONDS = 300;
 export const DYNAMIC_GATE_ALLOWED_REPO = 'momentxd-byte/ai-team-tower';
+export const DYNAMIC_GATE_ALLOWED_BRANCH = 'dev/tower-team-001';
+export const DYNAMIC_GATE_FROZEN_MAIN_SHA = '0a289b3a883884ad2f5f2e2e48bac7a998c449cb';
+export const DYNAMIC_GATE_ISSUE11_URL = 'https://github.com/momentxd-byte/ai-team-tower/issues/11';
+export const DYNAMIC_GATE_ISSUE11_API_URL = 'https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/11';
 export const ALLOWED_REGISTRY_ADAPTERS = Object.freeze([
   'github_issue_registry_v1',
   'tower_control_plane_registry_v1'
 ]);
 
 const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
-const DEV_BRANCH_RE = /^dev\/[a-z0-9][a-z0-9._-]{1,48}$/;
 const PUBLIC_ISSUE_OR_COMMENT_URL_RE =
   /^https:\/\/github\.com\/momentxd-byte\/ai-team-tower\/issues\/(\d+)(?:#issuecomment-(\d+))?$/;
 const PUBLIC_ISSUE_COMMENT_URL_RE =
@@ -1313,11 +1317,11 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
       `僅允許公開 Tower 倉庫（${DYNAMIC_GATE_ALLOWED_REPO}），拒絕非授權目標倉庫`
     );
   }
-  if (!DEV_BRANCH_RE.test(targetBranch)) {
+  if (targetBranch !== DYNAMIC_GATE_ALLOWED_BRANCH) {
     return failClosed(
       'REJECT_PRIVACY_OR_SCOPE_FORBIDDEN',
       'TARGET_BRANCH_FORBIDDEN',
-      '動態派工僅限公開 Tower 隔離候選分支（dev/*），嚴禁 main／release／任意分支'
+      `動態派工僅限固定隔離候選分支（${DYNAMIC_GATE_ALLOWED_BRANCH}），嚴禁 main／其他分支`
     );
   }
   if (!FULL_SHA_RE.test(baseSha)) {
@@ -1378,7 +1382,24 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
     );
   }
 
-  // 5. Explicit authoritative registry adapter contract REQUIRED (fail closed on missing/unattested/empty/malformed)
+  // 5. Explicit authoritative registry adapter contract REQUIRED (fail closed on missing/unattested/stale/mismatched HEAD)
+  let maxSnapshotAgeSeconds = MAX_REGISTRY_SNAPSHOT_AGE_SECONDS;
+  if (opts.maxSnapshotAgeSeconds !== undefined) {
+    if (
+      typeof opts.maxSnapshotAgeSeconds !== 'number' ||
+      !Number.isFinite(opts.maxSnapshotAgeSeconds) ||
+      opts.maxSnapshotAgeSeconds <= 0 ||
+      opts.maxSnapshotAgeSeconds > MAX_REGISTRY_SNAPSHOT_AGE_SECONDS
+    ) {
+      return failClosed(
+        'REJECT_UNTRUSTED_REGISTRY',
+        'INVALID_MAX_SNAPSHOT_AGE_SECONDS',
+        `maxSnapshotAgeSeconds 必須介於 (0, ${MAX_REGISTRY_SNAPSHOT_AGE_SECONDS}] 秒（禁止放寬超過 300 秒硬上限）`
+      );
+    }
+    maxSnapshotAgeSeconds = opts.maxSnapshotAgeSeconds;
+  }
+
   const regContract = opts.registry;
   if (!isPlainObject(regContract) || regContract.authoritative !== true || opts.existingRecordsTrusted === false) {
     return failClosed(
@@ -1403,12 +1424,61 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
       'registry.snapshot_at 缺失、格式無效或晚於可信時鐘，採 fail-closed 拒收'
     );
   }
+  const snapshotAgeMs = trustedNowMs - regSnapshotMs;
+  if (snapshotAgeMs > maxSnapshotAgeSeconds * 1000) {
+    return failClosed(
+      'REJECT_UNTRUSTED_REGISTRY',
+      'REGISTRY_SNAPSHOT_STALE',
+      `registry 快照已過期（距可信時鐘 ${Math.floor(snapshotAgeMs / 1000)} 秒，超過硬上限 ${maxSnapshotAgeSeconds} 秒），採 fail-closed 拒收`,
+      {
+        snapshotAgeSeconds: Math.floor(snapshotAgeMs / 1000),
+        maxSnapshotAgeSeconds
+      }
+    );
+  }
   const regSourceUrl = typeof regContract.source_url === 'string' ? regContract.source_url.trim() : '';
   if (!isAllowedPublicUrl(regSourceUrl) || !PUBLIC_ISSUE_OR_COMMENT_URL_RE.test(regSourceUrl)) {
     return failClosed(
       'REJECT_UNTRUSTED_REGISTRY',
       'REGISTRY_SOURCE_URL_INVALID',
       'registry.source_url 非公開 Tower Issue 權威來源，採 fail-closed 拒收'
+    );
+  }
+
+  // Require real verified branch HEADs from authoritative registry: exact dev/tower-team-001 HEAD == base_sha & main frozen!
+  const branchHeads = regContract.branch_heads;
+  if (!isPlainObject(branchHeads)) {
+    return failClosed(
+      'REJECT_UNTRUSTED_REGISTRY',
+      'REGISTRY_BRANCH_HEADS_MISSING_OR_INVALID',
+      'registry.branch_heads 缺失或非有效物件，無法核對遠端分支 HEAD，採 fail-closed 拒收'
+    );
+  }
+  const authDevHeadSha =
+    typeof branchHeads[DYNAMIC_GATE_ALLOWED_BRANCH] === 'string'
+      ? branchHeads[DYNAMIC_GATE_ALLOWED_BRANCH].trim()
+      : '';
+  const authMainHeadSha =
+    typeof branchHeads.main === 'string' ? branchHeads.main.trim() : '';
+  if (!FULL_SHA_RE.test(authDevHeadSha) || !FULL_SHA_RE.test(authMainHeadSha)) {
+    return failClosed(
+      'REJECT_UNTRUSTED_REGISTRY',
+      'REGISTRY_BRANCH_HEADS_MISSING_OR_INVALID',
+      `registry.branch_heads 缺少完整 40 碼 ${DYNAMIC_GATE_ALLOWED_BRANCH} 或 main HEAD SHA，採 fail-closed 拒收`
+    );
+  }
+  if (authMainHeadSha.toLowerCase() !== DYNAMIC_GATE_FROZEN_MAIN_SHA) {
+    return failClosed(
+      'REJECT_UNTRUSTED_REGISTRY',
+      'MAIN_BRANCH_NOT_FROZEN',
+      `main 分支 HEAD（${authMainHeadSha}）與凍結基準 ${DYNAMIC_GATE_FROZEN_MAIN_SHA} 不符，禁止放行`
+    );
+  }
+  if (baseSha.toLowerCase() !== authDevHeadSha.toLowerCase()) {
+    return failClosed(
+      'REJECT_NOT_RUN',
+      'BASE_SHA_HEAD_MISMATCH',
+      `候選 base_sha（${baseSha}）與遠端 ${DYNAMIC_GATE_ALLOWED_BRANCH} 實際 HEAD（${authDevHeadSha}）不符，一律 NOT RUN 不放行`
     );
   }
   if (!Array.isArray(existingRecords)) {
@@ -1721,5 +1791,336 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
     utcExpiresAt: new Date(expiresMs).toISOString()
   };
 }
+
+/**
+ * Fixed independently audited public Issue #11 evidence registry descriptors.
+ * - Includes historical FAIL (`8266770086` / `DYNAMIC-DISPATCH-02-R1`) so its task_id is permanently reserved/non-reusable.
+ * - Comment body text is NEVER executed and NEVER parsed as arbitrary authorization; only exact verified
+ *   ID / URL / repo / author_association / UTC bounds / required audit tokens are validated fail-closed.
+ */
+export const VERIFIED_ISSUE11_REGISTRY_SPEC = Object.freeze([
+  Object.freeze({
+    commentId: 8266680422,
+    taskId: 'DYNAMIC-DISPATCH-01',
+    state: 'pass',
+    scope: 'read_only_research_and_synthetic_prototype_audit_only',
+    executor: 'antigravity-remote',
+    reviewer: 'dot',
+    businessVerdict: 'PASS',
+    independentReviewStatus: 'PASS',
+    expectedSha: '60ea43a1f837d5e3c0a695e48485d035e42e668b',
+    requiredBodyTokens: Object.freeze([
+      'DYNAMIC-DISPATCH-01-RESULT',
+      '60ea43a1f837d5e3c0a695e48485d035e42e668b',
+      'PASS'
+    ])
+  }),
+  Object.freeze({
+    commentId: 8266770086,
+    taskId: 'DYNAMIC-DISPATCH-02-R1',
+    state: 'fail',
+    scope: 'pure_enqueue_gate_candidate_r1_failed_review',
+    executor: 'antigravity-remote',
+    reviewer: 'dot',
+    businessVerdict: 'FAIL',
+    independentReviewStatus: 'FAIL',
+    expectedSha: '85c50ae6374dc268a1ac49ed6aca0461a1ad69e2',
+    requiredBodyTokens: Object.freeze([
+      'DYNAMIC-DISPATCH-02-R1',
+      '85c50ae6374dc268a1ac49ed6aca0461a1ad69e2',
+      'FAIL'
+    ])
+  }),
+  Object.freeze({
+    commentId: 8266879527,
+    taskId: 'DYNAMIC-DISPATCH-02-R2',
+    state: 'pass',
+    scope: 'pure_enqueue_gate_candidate_and_unit_tests_only',
+    executor: 'antigravity-remote',
+    reviewer: 'dot',
+    businessVerdict: 'PASS',
+    independentReviewStatus: 'PASS',
+    expectedSha: '7ee65bfb2317ccb0fe3e889f14e29ac6223a9348',
+    requiredBodyTokens: Object.freeze([
+      'DYNAMIC-DISPATCH-02-R2',
+      '7ee65bfb2317ccb0fe3e889f14e29ac6223a9348',
+      'PASS'
+    ])
+  }),
+  Object.freeze({
+    commentId: 8266963182,
+    taskId: 'DYNAMIC-DISPATCH-03',
+    state: 'pass',
+    scope: 'read_only_registry_source_audit_only',
+    executor: 'antigravity-remote',
+    reviewer: 'dot',
+    businessVerdict: 'PASS',
+    independentReviewStatus: 'PASS',
+    expectedSha: '7ee65bfb2317ccb0fe3e889f14e29ac6223a9348',
+    requiredBodyTokens: Object.freeze([
+      'DYNAMIC-DISPATCH-03-RESULT',
+      '7ee65bfb2317ccb0fe3e889f14e29ac6223a9348',
+      'PASS'
+    ])
+  })
+]);
+
+const GITHUB_PUBLIC_API_ROOT = `https://api.github.com/repos/${DYNAMIC_GATE_ALLOWED_REPO}`;
+
+/**
+ * Pure fail-closed read-only registry snapshot builder from real GitHub branch & comment payloads.
+ * - Verifies exact dev/tower-team-001 HEAD SHA, frozen main SHA, and all 4 fixed public Issue #11 comments
+ *   (including historical FAIL 8266770086 so its task_id remains permanently non-reusable).
+ * - Never trusts caller-supplied JSON claims as authority, never executes comment text,
+ *   and explicitly records shared-GitHub-account caveat (cannot cryptographically authenticate individual AI identity).
+ */
+export function buildReadOnlyGitHubRegistrySnapshot({
+  devBranchPayload,
+  mainBranchPayload,
+  comments,
+  fetchedAtIso
+} = {}) {
+  const failAdapter = (code, reason) => ({
+    ok: false,
+    code,
+    reason,
+    pureReadOnlyAdapter: true,
+    callerIdentityAuthenticated: false,
+    sharedGithubAccountCaveat: '共用 GitHub 帳號（momentxd-byte）不等於各 AI 獨立身分認證',
+    atomicLeaseClaimed: false,
+    executorWired: false,
+    actualDispatchPerformed: false,
+    registryContract: null,
+    records: null
+  });
+
+  const fetchedMs = parseStrictOffsetIsoMs(fetchedAtIso);
+  if (!Number.isFinite(fetchedMs)) {
+    return failAdapter('INVALID_FETCHED_AT', 'fetchedAtIso 缺失或非有效時區／日曆 ISO 時間，採 fail-closed 拒收');
+  }
+  const utcFetchedAt = new Date(fetchedMs).toISOString();
+
+  // 1. Validate dev/tower-team-001 & frozen main branch HEAD payloads
+  if (!isPlainObject(devBranchPayload) || devBranchPayload.name !== DYNAMIC_GATE_ALLOWED_BRANCH) {
+    return failAdapter('INVALID_DEV_BRANCH_PAYLOAD', `devBranchPayload 缺失或分支名稱非 ${DYNAMIC_GATE_ALLOWED_BRANCH}`);
+  }
+  const devHeadSha = typeof devBranchPayload?.commit?.sha === 'string' ? devBranchPayload.commit.sha.trim() : '';
+  if (!FULL_SHA_RE.test(devHeadSha)) {
+    return failAdapter('INVALID_DEV_HEAD_SHA', `${DYNAMIC_GATE_ALLOWED_BRANCH} 缺少完整 40 碼 HEAD SHA`);
+  }
+
+  if (!isPlainObject(mainBranchPayload) || mainBranchPayload.name !== 'main') {
+    return failAdapter('INVALID_MAIN_BRANCH_PAYLOAD', 'mainBranchPayload 缺失或分支名稱非 main');
+  }
+  const mainHeadSha = typeof mainBranchPayload?.commit?.sha === 'string' ? mainBranchPayload.commit.sha.trim() : '';
+  if (!FULL_SHA_RE.test(mainHeadSha)) {
+    return failAdapter('INVALID_MAIN_HEAD_SHA', 'main 分支缺少完整 40 碼 HEAD SHA');
+  }
+  if (mainHeadSha.toLowerCase() !== DYNAMIC_GATE_FROZEN_MAIN_SHA) {
+    return failAdapter(
+      'MAIN_BRANCH_NOT_FROZEN',
+      `main 分支 HEAD（${mainHeadSha}）與凍結基準 ${DYNAMIC_GATE_FROZEN_MAIN_SHA} 不符`
+    );
+  }
+
+  // 2. Validate raw GitHub comments strictly against fixed audited Issue #11 descriptors (fail closed on missing/tampered/duplicate)
+  if (!Array.isArray(comments)) {
+    return failAdapter('COMMENTS_MISSING_OR_INVALID', 'comments 必須為陣列，採 fail-closed 拒收');
+  }
+  const commentById = new Map();
+  for (const c of comments) {
+    if (!isPlainObject(c) || !Number.isInteger(c.id) || c.id <= 0) {
+      return failAdapter('COMMENT_MALFORMED', '留言項目非有效物件或缺少正整數 id');
+    }
+    if (commentById.has(c.id)) {
+      return failAdapter('DUPLICATE_COMMENT_ID', `偵測到重複留言 ID（${c.id}），採 fail-closed 拒收`);
+    }
+    commentById.set(c.id, c);
+  }
+
+  const records = [];
+  for (const spec of VERIFIED_ISSUE11_REGISTRY_SPEC) {
+    const raw = commentById.get(spec.commentId);
+    if (!raw) {
+      return failAdapter(
+        'MISSING_REQUIRED_VERIFIED_COMMENT',
+        `缺少必要獨立驗收留言 #${spec.commentId}（${spec.taskId}），採 fail-closed 拒收`
+      );
+    }
+
+    const expectedHtmlUrl = `${DYNAMIC_GATE_ISSUE11_URL}#issuecomment-${spec.commentId}`;
+    const rawHtmlUrl = typeof raw.html_url === 'string' ? raw.html_url.trim() : '';
+    const rawIssueUrl = typeof raw.issue_url === 'string' ? raw.issue_url.trim() : '';
+    if (rawHtmlUrl !== expectedHtmlUrl || !isAllowedPublicUrl(rawHtmlUrl)) {
+      return failAdapter('COMMENT_URL_MISMATCH', `留言 #${spec.commentId} html_url 與公開 Issue #11 不符`);
+    }
+    if (rawIssueUrl !== DYNAMIC_GATE_ISSUE11_API_URL) {
+      return failAdapter('COMMENT_ISSUE_URL_MISMATCH', `留言 #${spec.commentId} issue_url 非公開 Tower Issue #11`);
+    }
+    if (!isTrustedCommentAuthor(raw)) {
+      return failAdapter(
+        'UNTRUSTED_COMMENT_AUTHOR',
+        `留言 #${spec.commentId} 缺少受信任公開作者帳號或 author_association`
+      );
+    }
+
+    const createdMs = parseStrictOffsetIsoMs(raw.created_at);
+    const updatedMs = parseStrictOffsetIsoMs(raw.updated_at ?? raw.created_at);
+    if (!Number.isFinite(createdMs) || !Number.isFinite(updatedMs) || createdMs > updatedMs || updatedMs > fetchedMs) {
+      return failAdapter(
+        'INVALID_COMMENT_TIMESTAMPS',
+        `留言 #${spec.commentId} created_at／updated_at 缺失、無效或晚於觀測時間`
+      );
+    }
+
+    const body = typeof raw.body === 'string' ? raw.body : '';
+    if (!body.trim()) {
+      return failAdapter('EMPTY_COMMENT_BODY', `留言 #${spec.commentId} 內容為空`);
+    }
+    if (scanForSensitiveLeaks(body).length > 0) {
+      return failAdapter('COMMENT_SENSITIVE_LEAK', `留言 #${spec.commentId} 含禁止公開敏感模式`);
+    }
+    for (const token of spec.requiredBodyTokens) {
+      if (!body.includes(token)) {
+        return failAdapter(
+          'COMMENT_CONTENT_TAMPERED_OR_MISMATCH',
+          `留言 #${spec.commentId}（${spec.taskId}）缺少必要核對證據標記（${token}），採 fail-closed 拒收`
+        );
+      }
+    }
+
+    const appSlug =
+      typeof raw?.performed_via_github_app?.slug === 'string'
+        ? raw.performed_via_github_app.slug.trim().toLowerCase()
+        : null;
+
+    records.push({
+      task_id: spec.taskId,
+      state: spec.state,
+      scope: spec.scope,
+      executor: spec.executor,
+      reviewer: spec.reviewer,
+      business_verdict: spec.businessVerdict,
+      independent_review_status: spec.independentReviewStatus,
+      delivered_sha: spec.expectedSha,
+      reviewed_sha: spec.expectedSha,
+      evidence_comment_id: spec.commentId,
+      evidence_url: expectedHtmlUrl,
+      github_created_at: new Date(createdMs).toISOString(),
+      github_updated_at: new Date(updatedMs).toISOString(),
+      github_author_association: String(raw.author_association).trim().toUpperCase(),
+      github_app_slug: appSlug,
+      shared_account_caveat: true
+    });
+  }
+
+  return {
+    ok: true,
+    code: 'REGISTRY_SNAPSHOT_BUILT',
+    reason: '已從公開 GitHub 分支與 4 則固定獨立驗收留言建構唯讀去敏 registry 快照（不含原子租約／不執行派工）',
+    pureReadOnlyAdapter: true,
+    callerIdentityAuthenticated: false,
+    sharedGithubAccountCaveat: '共用 GitHub 帳號（momentxd-byte）不等於各 AI 獨立身分認證',
+    atomicLeaseClaimed: false,
+    executorWired: false,
+    actualDispatchPerformed: false,
+    registryContract: {
+      authoritative: true,
+      adapter: 'github_issue_registry_v1',
+      snapshot_at: utcFetchedAt,
+      source_url: DYNAMIC_GATE_ISSUE11_URL,
+      branch_heads: {
+        [DYNAMIC_GATE_ALLOWED_BRANCH]: devHeadSha,
+        main: mainHeadSha
+      }
+    },
+    records
+  };
+}
+
+/**
+ * Read-only GitHub GET adapter candidate for public `momentxd-byte/ai-team-tower` Issue #11 & fixed branches.
+ * - Executes ONLY hardcoded public GET requests (zero writes, zero auth tokens, zero comment execution).
+ * - Requires explicit trusted control-plane `nowAt` ISO timestamp.
+ */
+export async function fetchReadOnlyGitHubRegistrySnapshot({ fetchImpl, nowAt } = {}) {
+  const fetchedMs = parseStrictOffsetIsoMs(nowAt);
+  if (!Number.isFinite(fetchedMs)) {
+    return {
+      ok: false,
+      code: 'INVALID_TRUSTED_NOW',
+      reason: '缺少控制端可信 UTC 時間 nowAt，拒絕執行唯讀 registry 讀取',
+      pureReadOnlyAdapter: true,
+      callerIdentityAuthenticated: false,
+      atomicLeaseClaimed: false,
+      executorWired: false,
+      actualDispatchPerformed: false,
+      registryContract: null,
+      records: null
+    };
+  }
+
+  const fetcher = fetchImpl || (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  if (typeof fetcher !== 'function') {
+    return {
+      ok: false,
+      code: 'FETCH_UNAVAILABLE',
+      reason: '無可用 fetch 實作，採 fail-closed 拒收',
+      pureReadOnlyAdapter: true,
+      callerIdentityAuthenticated: false,
+      atomicLeaseClaimed: false,
+      executorWired: false,
+      actualDispatchPerformed: false,
+      registryContract: null,
+      records: null
+    };
+  }
+
+  const getPublicJson = async (url) => {
+    const res = await fetcher(url, {
+      method: 'GET',
+      headers: { Accept: 'application/vnd.github+json' }
+    });
+    if (!res || !res.ok) {
+      throw new Error(`HTTP_${res?.status ?? 'ERR'}_${url}`);
+    }
+    return res.json();
+  };
+
+  try {
+    const devBranchUrl = `${GITHUB_PUBLIC_API_ROOT}/branches/${DYNAMIC_GATE_ALLOWED_BRANCH}`;
+    const mainBranchUrl = `${GITHUB_PUBLIC_API_ROOT}/branches/main`;
+    const commentUrls = VERIFIED_ISSUE11_REGISTRY_SPEC.map(
+      (s) => `${GITHUB_PUBLIC_API_ROOT}/issues/comments/${s.commentId}`
+    );
+
+    const [devBranchPayload, mainBranchPayload, ...comments] = await Promise.all([
+      getPublicJson(devBranchUrl),
+      getPublicJson(mainBranchUrl),
+      ...commentUrls.map((u) => getPublicJson(u))
+    ]);
+
+    return buildReadOnlyGitHubRegistrySnapshot({
+      devBranchPayload,
+      mainBranchPayload,
+      comments,
+      fetchedAtIso: new Date(fetchedMs).toISOString()
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'GITHUB_READ_FAILED',
+      reason: `公開 GitHub 唯讀 GET 失敗（${err?.message || 'unknown'}），採 fail-closed 拒收`,
+      pureReadOnlyAdapter: true,
+      callerIdentityAuthenticated: false,
+      atomicLeaseClaimed: false,
+      executorWired: false,
+      actualDispatchPerformed: false,
+      registryContract: null,
+      records: null
+    };
+  }
+}
+
 
 

@@ -13,8 +13,12 @@ import {
   buildWorkbenchSummary,
   resolveWorkbenchTaskStage,
   DEFAULT_MIN_ENQUEUE_LEAD_SECONDS,
+  MAX_REGISTRY_SNAPSHOT_AGE_SECONDS,
+  VERIFIED_ISSUE11_REGISTRY_SPEC,
   parseStrictOffsetIsoMs,
-  evaluateDynamicDispatchEnqueueGate
+  evaluateDynamicDispatchEnqueueGate,
+  buildReadOnlyGitHubRegistrySnapshot,
+  fetchReadOnlyGitHubRegistrySnapshot
 } from '../src/data/relayWorkbench.js';
 import { evaluateRelayIssue } from '../src/data/relayLifecycle.js';
 import { mergeLiveGitHubIntoRealSnapshot, RealTowerProvider } from '../src/data/provider.js';
@@ -992,6 +996,10 @@ test('TOWER-TEAM-001 P0-8 (DYNAMIC-DISPATCH-02 R2): Hardened fail-closed seat al
               adapter: 'github_issue_registry_v1',
               snapshot_at: '2026-12-31T20:58:18Z',
               source_url: ISSUE_URL,
+              branch_heads: {
+                'dev/tower-team-001': PREV_SHA,
+                main: WRONG_SHA
+              },
               ...(regOverride || {})
             }
     };
@@ -1093,7 +1101,8 @@ test('TOWER-TEAM-001 P0-8 (DYNAMIC-DISPATCH-02 R2): Hardened fail-closed seat al
         authoritative: true,
         adapter: 'github_issue_registry_v1',
         snapshot_at: '2026-12-31T20:58:18Z',
-        source_url: ISSUE_URL
+        source_url: ISSUE_URL,
+        branch_heads: { 'dev/tower-team-001': PREV_SHA, main: WRONG_SHA }
       }
     }
   );
@@ -1104,7 +1113,10 @@ test('TOWER-TEAM-001 P0-8 (DYNAMIC-DISPATCH-02 R2): Hardened fail-closed seat al
   const staleCallerVsExpiredTrusted = evaluateDynamicDispatchEnqueueGate(
     makeValidInitialCandidate({ now_at: '2026-12-31T20:58:20Z' }), // stale caller claims 400s left
     [AUTH_PREV_RECORD],
-    makeAuthoritativeOptions({ nowAt: '2026-12-31T21:06:00Z' }) // trusted clock already past 21:05:00Z slot!
+    makeAuthoritativeOptions({
+      nowAt: '2026-12-31T21:06:00Z',
+      registry: { snapshot_at: '2026-12-31T21:05:30Z' }
+    }) // trusted clock already past 21:05:00Z slot!
   );
   assert.equal(staleCallerVsExpiredTrusted.allowEnqueue, false);
   assert.equal(staleCallerVsExpiredTrusted.code, 'CALLER_CLOCK_CONFLICT');
@@ -1113,7 +1125,10 @@ test('TOWER-TEAM-001 P0-8 (DYNAMIC-DISPATCH-02 R2): Hardened fail-closed seat al
   const oldPreflightVsExpiredTrusted = evaluateDynamicDispatchEnqueueGate(
     makeValidInitialCandidate(), // no candidate.now_at; preflight is 20:58:15Z
     [AUTH_PREV_RECORD],
-    makeAuthoritativeOptions({ nowAt: '2026-12-31T21:06:00Z' }) // trusted clock expired
+    makeAuthoritativeOptions({
+      nowAt: '2026-12-31T21:06:00Z',
+      registry: { snapshot_at: '2026-12-31T21:05:30Z' }
+    }) // trusted clock expired
   );
   assert.equal(oldPreflightVsExpiredTrusted.allowEnqueue, false);
   assert.equal(oldPreflightVsExpiredTrusted.decision, 'REJECT_EXPIRED');
@@ -1372,6 +1387,275 @@ test('TOWER-TEAM-001 P0-8 (DYNAMIC-DISPATCH-02 R2): Hardened fail-closed seat al
   assert.equal(codexBlocked.allowEnqueue, false);
   assert.equal(codexBlocked.code, 'CODEX_STANDBY_DISPATCH_FORBIDDEN');
 });
+
+test('TOWER-TEAM-001 P0-9 (DYNAMIC-DISPATCH-04 Read-Only Registry Adapter Candidate — Injected Fetch): 300s freshness cap, exact dev/tower-team-001 HEAD & frozen main check, 4 fixed #11 comments incl. FAIL history non-reuse, and fail-closed tampered/missing evidence', async () => {
+  assert.equal(MAX_REGISTRY_SNAPSHOT_AGE_SECONDS, 300);
+  assert.equal(VERIFIED_ISSUE11_REGISTRY_SPEC.length, 4);
+
+  const DEV_SHA = '7ee65bfb2317ccb0fe3e889f14e29ac6223a9348';
+  const MAIN_SHA = '0a289b3a883884ad2f5f2e2e48bac7a998c449cb';
+  const FETCHED_AT = '2026-12-31T22:29:00Z';
+
+  const makeMockComment = (spec, createdAt) => ({
+    id: spec.commentId,
+    html_url: `https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-${spec.commentId}`,
+    issue_url: 'https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/11',
+    created_at: createdAt,
+    updated_at: createdAt,
+    author_association: 'OWNER',
+    user: { login: 'momentxd-byte' },
+    performed_via_github_app: { slug: 'chatgpt-codex-connector' },
+    body: `【Dot｜${spec.requiredBodyTokens.join('｜')}】`
+  });
+
+  const CREATED_BY_ID = {
+    8266680422: '2026-12-31T22:12:28Z',
+    8266770086: '2026-12-31T22:17:19Z',
+    8266879527: '2026-12-31T22:23:28Z',
+    8266963182: '2026-12-31T22:28:11Z'
+  };
+
+  const makeInjectedFetch = (overrides = {}) => {
+    const requestedUrls = [];
+    const fetchImpl = async (url, init) => {
+      requestedUrls.push({ url, method: init?.method || 'GET' });
+      if (overrides.failUrl && url.includes(overrides.failUrl)) {
+        return { ok: false, status: 500, async json() { return { message: 'boom' }; } };
+      }
+      if (url.endsWith('/branches/dev/tower-team-001')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return overrides.devBranchPayload ?? { name: 'dev/tower-team-001', commit: { sha: DEV_SHA } };
+          }
+        };
+      }
+      if (url.endsWith('/branches/main')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return overrides.mainBranchPayload ?? { name: 'main', commit: { sha: MAIN_SHA } };
+          }
+        };
+      }
+      for (const spec of VERIFIED_ISSUE11_REGISTRY_SPEC) {
+        if (url.endsWith(`/issues/comments/${spec.commentId}`)) {
+          const baseComment = makeMockComment(spec, CREATED_BY_ID[spec.commentId]);
+          const patched = overrides.commentOverrides?.[spec.commentId]
+            ? { ...baseComment, ...overrides.commentOverrides[spec.commentId] }
+            : baseComment;
+          return { ok: true, status: 200, async json() { return patched; } };
+        }
+      }
+      return { ok: false, status: 404, async json() { return { message: 'not found' }; } };
+    };
+    return { fetchImpl, requestedUrls };
+  };
+
+  const makeNextCandidate = (overrides = {}) => ({
+    task_id: 'DYNAMIC-DISPATCH-04-NEXT',
+    target_agent: 'antigravity-remote',
+    task_type: 'dynamic_business',
+    target_repo: 'momentxd-byte/ai-team-tower',
+    target_branch: 'dev/tower-team-001',
+    base_sha: DEV_SHA,
+    scope: 'Public Tower isolated dev branch read-only registry adapter verification',
+    evidence_ref: 'https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8266963182',
+    is_initial_task: false,
+    previous_baton: {
+      task_id: 'DYNAMIC-DISPATCH-03',
+      executor: 'antigravity-remote',
+      reviewer: 'dot',
+      state: 'completed',
+      business_verdict: 'PASS',
+      independent_review_status: 'PASS',
+      delivered_sha: DEV_SHA,
+      reviewed_sha: DEV_SHA,
+      evidence_comment_id: 8266963182,
+      evidence_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8266963182'
+    },
+    wake_at: '2026-12-31T22:28:30Z',
+    preflight_done_at: '2026-12-31T22:28:55Z',
+    scheduled_fire_at: '2026-12-31T22:36:00Z',
+    expires_at: '2026-12-31T22:50:00Z',
+    ...overrides
+  });
+
+  // 1. Fresh injected GET snapshot -> 6 fixed GET calls, 4 records (incl. 8266770086 FAIL), pure flags intact, gate ALLOW_ENQUEUE
+  const { fetchImpl, requestedUrls } = makeInjectedFetch();
+  const built = await fetchReadOnlyGitHubRegistrySnapshot({ fetchImpl, nowAt: FETCHED_AT });
+  assert.equal(built.ok, true);
+  assert.equal(built.pureReadOnlyAdapter, true);
+  assert.equal(built.callerIdentityAuthenticated, false);
+  assert.equal(built.atomicLeaseClaimed, false);
+  assert.equal(built.executorWired, false);
+  assert.equal(built.actualDispatchPerformed, false);
+  assert.equal(requestedUrls.length, 6);
+  assert.equal(requestedUrls.every((r) => r.method === 'GET'), true);
+  assert.equal(built.records.length, 4);
+  assert.equal(built.records.find((r) => r.evidence_comment_id === 8266770086).state, 'fail');
+  assert.equal(built.records.find((r) => r.evidence_comment_id === 8266963182).state, 'pass');
+  assert.equal(built.registryContract.branch_heads['dev/tower-team-001'], DEV_SHA);
+  assert.equal(built.registryContract.branch_heads.main, MAIN_SHA);
+
+  const freshGate = evaluateDynamicDispatchEnqueueGate(makeNextCandidate(), built.records, {
+    nowAt: '2026-12-31T22:29:30Z', // 30s age <= 300s
+    registry: built.registryContract
+  });
+  assert.equal(freshGate.allowEnqueue, true);
+  assert.equal(freshGate.decision, 'ALLOW_ENQUEUE');
+  assert.equal(freshGate.pureDecisionOnly, true);
+  assert.equal(freshGate.atomicLeaseClaimed, false);
+  assert.equal(freshGate.actualDispatchPerformed, false);
+
+  // 2. Exact 300s freshness boundary -> ALLOW; 301s stale & 12h stale -> REGISTRY_SNAPSHOT_STALE; future -> REGISTRY_SNAPSHOT_TIME_INVALID
+  const exact300 = evaluateDynamicDispatchEnqueueGate(makeNextCandidate(), built.records, {
+    nowAt: '2026-12-31T22:34:00Z', // exactly 300s after 22:29:00Z; 120s before 22:36:00Z
+    registry: built.registryContract
+  });
+  assert.equal(exact300.allowEnqueue, true);
+
+  const stale301 = evaluateDynamicDispatchEnqueueGate(
+    makeNextCandidate({ scheduled_fire_at: '2026-12-31T22:40:00Z', expires_at: '2026-12-31T22:55:00Z' }),
+    built.records,
+    {
+      nowAt: '2026-12-31T22:34:01Z', // 301s > 300s
+      registry: built.registryContract
+    }
+  );
+  assert.equal(stale301.allowEnqueue, false);
+  assert.equal(stale301.code, 'REGISTRY_SNAPSHOT_STALE');
+  assert.equal(stale301.taskStatus, 'NOT RUN');
+
+  const futureSnapshot = evaluateDynamicDispatchEnqueueGate(makeNextCandidate(), built.records, {
+    nowAt: '2026-12-31T22:28:59Z', // snapshot_at 22:29:00Z is in the future!
+    registry: built.registryContract
+  });
+  assert.equal(futureSnapshot.allowEnqueue, false);
+  assert.equal(futureSnapshot.code, 'REGISTRY_SNAPSHOT_TIME_INVALID');
+
+  const relaxedAgeRejected = evaluateDynamicDispatchEnqueueGate(makeNextCandidate(), built.records, {
+    nowAt: '2026-12-31T22:29:30Z',
+    maxSnapshotAgeSeconds: 301,
+    registry: built.registryContract
+  });
+  assert.equal(relaxedAgeRejected.allowEnqueue, false);
+  assert.equal(relaxedAgeRejected.code, 'INVALID_MAX_SNAPSHOT_AGE_SECONDS');
+
+  // 3. Wrong/missing HEAD SHA & arbitrary dev branch -> ALL blocked
+  const wrongBaseShaVsHead = evaluateDynamicDispatchEnqueueGate(
+    makeNextCandidate({ base_sha: MAIN_SHA }), // valid 40-char main SHA, but does NOT match dev HEAD!
+    built.records,
+    { nowAt: '2026-12-31T22:29:30Z', registry: built.registryContract }
+  );
+  assert.equal(wrongBaseShaVsHead.allowEnqueue, false);
+  assert.equal(wrongBaseShaVsHead.code, 'BASE_SHA_HEAD_MISMATCH');
+
+  const missingBranchHeads = evaluateDynamicDispatchEnqueueGate(makeNextCandidate(), built.records, {
+    nowAt: '2026-12-31T22:29:30Z',
+    registry: { ...built.registryContract, branch_heads: null }
+  });
+  assert.equal(missingBranchHeads.allowEnqueue, false);
+  assert.equal(missingBranchHeads.code, 'REGISTRY_BRANCH_HEADS_MISSING_OR_INVALID');
+
+  const unfrozenMain = evaluateDynamicDispatchEnqueueGate(makeNextCandidate(), built.records, {
+    nowAt: '2026-12-31T22:29:30Z',
+    registry: { ...built.registryContract, branch_heads: { 'dev/tower-team-001': DEV_SHA, main: DEV_SHA } }
+  });
+  assert.equal(unfrozenMain.allowEnqueue, false);
+  assert.equal(unfrozenMain.code, 'MAIN_BRANCH_NOT_FROZEN');
+
+  for (const badBranch of ['main', 'dev/other-branch', 'release/v0.3.3']) {
+    const res = evaluateDynamicDispatchEnqueueGate(
+      makeNextCandidate({ target_branch: badBranch }),
+      built.records,
+      { nowAt: '2026-12-31T22:29:30Z', registry: built.registryContract }
+    );
+    assert.equal(res.allowEnqueue, false);
+    assert.equal(res.code, 'TARGET_BRANCH_FORBIDDEN');
+  }
+
+  // 4. Historical FAIL (DYNAMIC-DISPATCH-02-R1 / 8266770086) permanently non-reusable AND cannot act as passed previous baton
+  const reuseFailedId = evaluateDynamicDispatchEnqueueGate(
+    makeNextCandidate({ task_id: 'DYNAMIC-DISPATCH-02-R1' }),
+    built.records,
+    { nowAt: '2026-12-31T22:29:30Z', registry: built.registryContract }
+  );
+  assert.equal(reuseFailedId.allowEnqueue, false);
+  assert.equal(reuseFailedId.code, 'TASK_ID_REUSE_FORBIDDEN');
+  assert.equal(reuseFailedId.conflictingState, 'fail');
+
+  const chainAfterFailedBaton = evaluateDynamicDispatchEnqueueGate(
+    makeNextCandidate({
+      previous_baton: {
+        task_id: 'DYNAMIC-DISPATCH-02-R1',
+        executor: 'antigravity-remote',
+        reviewer: 'dot',
+        state: 'completed',
+        business_verdict: 'PASS',
+        independent_review_status: 'PASS',
+        delivered_sha: '85c50ae6374dc268a1ac49ed6aca0461a1ad69e2',
+        reviewed_sha: '85c50ae6374dc268a1ac49ed6aca0461a1ad69e2',
+        evidence_comment_id: 8266770086,
+        evidence_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8266770086'
+      }
+    }),
+    built.records,
+    { nowAt: '2026-12-31T22:29:30Z', registry: built.registryContract }
+  );
+  assert.equal(chainAfterFailedBaton.allowEnqueue, false);
+  assert.equal(chainAfterFailedBaton.code, 'PREVIOUS_BATON_NOT_DUAL_PASS');
+
+  // 5. No registry contract -> REGISTRY_CONTRACT_MISSING_OR_UNTRUSTED
+  const noContract = evaluateDynamicDispatchEnqueueGate(makeNextCandidate(), built.records, {
+    nowAt: '2026-12-31T22:29:30Z'
+  });
+  assert.equal(noContract.allowEnqueue, false);
+  assert.equal(noContract.code, 'REGISTRY_CONTRACT_MISSING_OR_UNTRUSTED');
+
+  // 6. Fail-closed adapter checks: missing comment, tampered body token, untrusted author_association, wrong repo URL, future comment timestamp, HTTP error
+  const missingComment = buildReadOnlyGitHubRegistrySnapshot({
+    devBranchPayload: { name: 'dev/tower-team-001', commit: { sha: DEV_SHA } },
+    mainBranchPayload: { name: 'main', commit: { sha: MAIN_SHA } },
+    comments: VERIFIED_ISSUE11_REGISTRY_SPEC.slice(0, 3).map((s) => makeMockComment(s, CREATED_BY_ID[s.commentId])),
+    fetchedAtIso: FETCHED_AT
+  });
+  assert.equal(missingComment.ok, false);
+  assert.equal(missingComment.code, 'MISSING_REQUIRED_VERIFIED_COMMENT');
+
+  const tamperedBody = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: makeInjectedFetch({ commentOverrides: { 8266963182: { body: 'fake body without SHA' } } }).fetchImpl,
+    nowAt: FETCHED_AT
+  });
+  assert.equal(tamperedBody.ok, false);
+  assert.equal(tamperedBody.code, 'COMMENT_CONTENT_TAMPERED_OR_MISMATCH');
+
+  const untrustedAuthor = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: makeInjectedFetch({ commentOverrides: { 8266879527: { author_association: 'NONE' } } }).fetchImpl,
+    nowAt: FETCHED_AT
+  });
+  assert.equal(untrustedAuthor.ok, false);
+  assert.equal(untrustedAuthor.code, 'UNTRUSTED_COMMENT_AUTHOR');
+
+  const wrongIssueRepo = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: makeInjectedFetch({
+      commentOverrides: { 8266680422: { issue_url: 'https://api.github.com/repos/momentxd-byte/ai-trading-center/issues/1' } }
+    }).fetchImpl,
+    nowAt: FETCHED_AT
+  });
+  assert.equal(wrongIssueRepo.ok, false);
+  assert.equal(wrongIssueRepo.code, 'COMMENT_ISSUE_URL_MISMATCH');
+
+  const httpFail = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: makeInjectedFetch({ failUrl: '8266963182' }).fetchImpl,
+    nowAt: FETCHED_AT
+  });
+  assert.equal(httpFail.ok, false);
+  assert.equal(httpFail.code, 'GITHUB_READ_FAILED');
+});
+
 
 
 
