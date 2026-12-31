@@ -132,11 +132,39 @@ function isValidUtcIso(val) {
   return ISO_UTC_RE.test(trimmed) && Number.isFinite(Date.parse(trimmed));
 }
 
+function resolveKnownMemberRole(role) {
+  if (typeof role !== 'string') return null;
+  const key = role.trim().toLowerCase();
+  if (!key) return null;
+  return Object.prototype.hasOwnProperty.call(CANONICAL_MEMBER_ALIASES, key)
+    ? CANONICAL_MEMBER_ALIASES[key]
+    : null;
+}
+
 function normalizeRole(role) {
   if (typeof role !== 'string') return null;
   const key = role.trim().toLowerCase();
-  return CANONICAL_MEMBER_ALIASES[key] || key || null;
+  if (!key) return null;
+  return Object.prototype.hasOwnProperty.call(CANONICAL_MEMBER_ALIASES, key)
+    ? CANONICAL_MEMBER_ALIASES[key]
+    : key;
 }
+
+export const ALLOWED_DISPATCH_TASK_TYPES = Object.freeze([
+  'dynamic_business',
+  'fixed_approved_version_readonly'
+]);
+
+export const SEAT_DISPATCH_ALLOWLIST = Object.freeze({
+  antigravity: Object.freeze({
+    allowedTaskTypes: Object.freeze(['dynamic_business', 'fixed_approved_version_readonly']),
+    allowPrivateData: false
+  }),
+  muse: Object.freeze({
+    allowedTaskTypes: Object.freeze(['fixed_approved_version_readonly']),
+    allowPrivateData: false
+  })
+});
 
 /**
  * Deduplicate member list ensuring Muse & Karina ALWAYS count as ONE member (4F).
@@ -154,10 +182,19 @@ export function countUniqueTeamMembers(memberRefs = []) {
 }
 
 /**
- * Hard guard: Codex standby seat & unconnected seats CANNOT receive task dispatch.
+ * Hard fail-closed guard: ONLY explicitly allowlisted known seats & task types may pass.
+ * Rejects unknown/unregistered seats, Codex standby, unconnected seats, non-executor seats,
+ * and out-of-scope task types (e.g. Muse/Karina restricted to fixed approved version read-only).
  */
-export function assertSeatDispatchAllowed(seatId) {
-  const canonical = normalizeRole(seatId);
+export function assertSeatDispatchAllowed(seatId, taskType = 'dynamic_business') {
+  const canonical = resolveKnownMemberRole(seatId);
+  if (!canonical) {
+    return {
+      allowed: false,
+      code: 'UNKNOWN_SEAT',
+      reason: '未註冊或未知席位，禁止派工（fail-closed）'
+    };
+  }
   if (canonical === 'codex') {
     return {
       allowed: false,
@@ -172,17 +209,41 @@ export function assertSeatDispatchAllowed(seatId) {
       reason: `${canonical} 目前為「未接入／未知」，無連線證據，不得派工或宣稱工作中`
     };
   }
-  if (!canonical) {
+  const policy = Object.prototype.hasOwnProperty.call(SEAT_DISPATCH_ALLOWLIST, canonical)
+    ? SEAT_DISPATCH_ALLOWLIST[canonical]
+    : null;
+  if (!policy) {
     return {
       allowed: false,
-      code: 'UNKNOWN_SEAT',
-      reason: '未知席位，禁止派工'
+      code: 'SEAT_NOT_AUTHORIZED_FOR_DISPATCH',
+      reason: `${canonical} 非授權可派工執行席位，禁止派工`
+    };
+  }
+
+  const normalizedTaskType = typeof taskType === 'string' ? taskType.trim().toLowerCase() : '';
+  if (!ALLOWED_DISPATCH_TASK_TYPES.includes(normalizedTaskType)) {
+    return {
+      allowed: false,
+      code: 'INVALID_TASK_TYPE',
+      reason: `未在白名單內的任務類型（${normalizedTaskType || '空'}），禁止派工`
+    };
+  }
+  if (!policy.allowedTaskTypes.includes(normalizedTaskType)) {
+    return {
+      allowed: false,
+      code: 'SEAT_TASK_TYPE_FORBIDDEN',
+      reason:
+        canonical === 'muse'
+          ? 'Muse／Karina 僅限固定核准版本唯讀查核（fixed_approved_version_readonly），禁止動態業務或任意任務'
+          : `${canonical} 未授權執行任務類型 ${normalizedTaskType}`
     };
   }
   return {
     allowed: true,
     code: 'ALLOWED',
-    reason: '允許依正式協議派工（須經可信 ACK 與業務 START 證據才計入執行中）'
+    canonicalSeat: canonical,
+    taskType: normalizedTaskType,
+    reason: '允許依正式白名單協議進入前置門禁評估（須經可信 ACK 與業務 START 證據才計入執行中）'
   };
 }
 
@@ -1005,3 +1066,467 @@ export function buildWorkbenchSummary(tasks = [], floors = [], fetchedAtIso = nu
     updatedAt: fetchedAtIso
   };
 }
+
+export const DEFAULT_MIN_ENQUEUE_LEAD_SECONDS = 120;
+export const MIN_ALLOWED_ENQUEUE_LEAD_SECONDS = 120;
+
+const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
+const STRICT_OFFSET_ISO_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+const PRIVATE_DATA_OR_PATH_RE =
+  /(?:https?:\/\/(?:drive|docs)\.google\.com\/|file:\/\/|(?:^|[\s"'(=])\/(?:home|Users|opt|etc|var)\/|[A-Za-z]:\\)/i;
+
+const KNOWN_EXISTING_RECORD_STATES = new Set([
+  'enqueued',
+  'pending_ack',
+  'acked',
+  'in_progress',
+  'awaiting_approval',
+  'delivered',
+  'awaiting_review',
+  'pass',
+  'completed',
+  'fail',
+  'not_run',
+  'superseded',
+  'expired',
+  'aborted_before_enqueue'
+]);
+
+const BLOCKING_EXISTING_RECORD_STATES = new Set([
+  'enqueued',
+  'pending_ack',
+  'acked',
+  'in_progress',
+  'awaiting_approval',
+  'delivered',
+  'awaiting_review',
+  'pass',
+  'completed',
+  'fail'
+]);
+
+const PASSED_EXISTING_RECORD_STATES = new Set(['pass', 'completed']);
+
+/**
+ * Strictly parse an ISO-8601 timestamp with explicit UTC (`Z`) or `±HH:MM` offset,
+ * rejecting missing timezone offsets and illegal calendar values (e.g. Feb 29 on non-leap year,
+ * Feb 30, Apr 31, month 13, hour 24) that JS Date.parse silently rolls over.
+ */
+export function parseStrictOffsetIsoMs(value) {
+  if (typeof value !== 'string') return NaN;
+  const trimmed = value.trim();
+  const m = STRICT_OFFSET_ISO_RE.exec(trimmed);
+  if (!m) return NaN;
+
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) return NaN;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return NaN;
+
+  // Verify exact calendar date without silent Date rollover
+  const calCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calCheck.getUTCFullYear() !== year ||
+    calCheck.getUTCMonth() !== month - 1 ||
+    calCheck.getUTCDate() !== day
+  ) {
+    return NaN;
+  }
+
+  if (m[8] !== 'Z') {
+    const offH = Number(m[10]);
+    const offM = Number(m[11]);
+    if (offH < 0 || offH > 14 || offM < 0 || offM > 59 || (offH === 14 && offM !== 0)) {
+      return NaN;
+    }
+  }
+
+  const parsedMs = Date.parse(trimmed);
+  return Number.isFinite(parsedMs) ? parsedMs : NaN;
+}
+
+/**
+ * Pure fail-closed pre-dispatch enqueue / lead-time / expiry / registry / handover gate.
+ *
+ * IMPORTANT BOUNDARY:
+ * - Pure deterministic decision candidate ONLY: does NOT claim atomic lease/fencing,
+ *   does NOT wire a live executor, and performs ZERO actual task dispatch or side effects.
+ * - Default & floor `minLeadSeconds = 120` (callers may tighten >120, NEVER lower below 120, 0, negative, or NaN).
+ * - Enforces positive seat & task-type allowlist (`antigravity` for dynamic_business; `muse`/`karina`
+ *   strictly restricted to `fixed_approved_version_readonly` with zero private data; unknown/Codex/unconnected rejected).
+ * - Fails closed when `existingRecords` is missing, untrusted, or malformed.
+ * - Requires explicit `is_initial_task: true` (when no previous baton) OR independent dual-PASS previous baton
+ *   with matching 40-char SHA, non-self reviewer, and allowlisted public evidence URL.
+ */
+export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, options = {}) {
+  const failClosed = (decision, code, reason, extra = {}) => ({
+    schemaVersion: WORKBENCH_SCHEMA_VERSION,
+    pureDecisionOnly: true,
+    atomicLeaseClaimed: false,
+    executorWired: false,
+    actualDispatchPerformed: false,
+    decision,
+    code,
+    allowEnqueue: false,
+    taskStatus: 'NOT RUN',
+    targetAiFault: false,
+    nextTaskReady: false,
+    reason,
+    ...extra
+  });
+
+  if (options !== undefined && !isPlainObject(options)) {
+    return failClosed('REJECT_NOT_RUN', 'INVALID_OPTIONS', 'options 必須為物件（fail-closed）');
+  }
+  const opts = options || {};
+
+  // 1. Validate minLeadSeconds: default 120s; callers may require stricter >=120s, NEVER lower/0/negative/NaN
+  let minLeadSeconds = DEFAULT_MIN_ENQUEUE_LEAD_SECONDS;
+  if (opts.minLeadSeconds !== undefined) {
+    if (
+      typeof opts.minLeadSeconds !== 'number' ||
+      !Number.isFinite(opts.minLeadSeconds) ||
+      opts.minLeadSeconds < MIN_ALLOWED_ENQUEUE_LEAD_SECONDS
+    ) {
+      return failClosed(
+        'REJECT_NOT_RUN',
+        'INVALID_MIN_LEAD_SECONDS',
+        `minLeadSeconds 必須為有限數值且不得低於安全下限 ${MIN_ALLOWED_ENQUEUE_LEAD_SECONDS} 秒（禁止降為 0、負值或 NaN）`
+      );
+    }
+    minLeadSeconds = opts.minLeadSeconds;
+  }
+  const minLeadMs = minLeadSeconds * 1000;
+
+  // 2. Validate candidate structure, ID, scope, public evidence & privacy guard
+  if (!isPlainObject(candidate)) {
+    return failClosed('REJECT_NOT_RUN', 'INVALID_CANDIDATE', '派工候選非有效 JSON 物件，不放行');
+  }
+
+  const taskId = typeof candidate.task_id === 'string' ? candidate.task_id.trim() : '';
+  if (!taskId || !TASK_ID_RE.test(taskId)) {
+    return failClosed('REJECT_NOT_RUN', 'INVALID_OR_MISSING_TASK_ID', 'task_id 缺失或格式不合法，不放行');
+  }
+
+  const targetAgent = typeof candidate.target_agent === 'string' ? candidate.target_agent.trim() : '';
+  const taskType = typeof candidate.task_type === 'string' ? candidate.task_type.trim().toLowerCase() : '';
+  const scope = typeof candidate.scope === 'string' ? candidate.scope.trim() : '';
+
+  if (!targetAgent || !taskType || !scope) {
+    return failClosed(
+      'REJECT_NOT_RUN',
+      'MISSING_REQUIRED_SPEC',
+      '缺少必填欄位（target_agent / task_type / scope），一律 NOT RUN 不放行'
+    );
+  }
+
+  // Block explicit private-data flags, sensitive leaks, private Drive URLs, emails & local paths
+  if (
+    candidate.private_data === true ||
+    candidate.requires_private_access === true ||
+    candidate.private_url !== undefined && candidate.private_url !== null
+  ) {
+    return failClosed(
+      'REJECT_PRIVACY_OR_SCOPE_FORBIDDEN',
+      'PRIVACY_OR_SCOPE_FORBIDDEN',
+      '禁止於公開動態派工候選攜帶或請求私有資料存取'
+    );
+  }
+  const candidateLeaks = scanForSensitiveLeaks(candidate);
+  if (candidateLeaks.length > 0) {
+    return failClosed(
+      'REJECT_PRIVACY_OR_SCOPE_FORBIDDEN',
+      'PRIVACY_OR_SCOPE_FORBIDDEN',
+      `偵測到敏感資料（${candidateLeaks.join(', ')}），禁止放行`
+    );
+  }
+  const serializedCandidate = JSON.stringify(candidate);
+  EMAIL_RE.lastIndex = 0;
+  const hasEmailLeak = EMAIL_RE.test(serializedCandidate);
+  EMAIL_RE.lastIndex = 0;
+  if (hasEmailLeak || PRIVATE_DATA_OR_PATH_RE.test(serializedCandidate)) {
+    return failClosed(
+      'REJECT_PRIVACY_OR_SCOPE_FORBIDDEN',
+      'PRIVACY_OR_SCOPE_FORBIDDEN',
+      '偵測到私有 Drive URL、電子郵件或本機檔案路徑，禁止放行'
+    );
+  }
+  const scopeCheck = sanitizePrivateProjectSummary(scope);
+  if (!scopeCheck.ok || !scopeCheck.summary) {
+    return failClosed(
+      'REJECT_PRIVACY_OR_SCOPE_FORBIDDEN',
+      'PRIVACY_OR_SCOPE_FORBIDDEN',
+      `scope 未通過公開安全檢核：${scopeCheck.rejectedReasons.join('；') || '空範圍'}`
+    );
+  }
+
+  if (!isAllowedPublicUrl(candidate.evidence_ref)) {
+    return failClosed(
+      'REJECT_NOT_RUN',
+      'MISSING_OR_UNTRUSTED_EVIDENCE_REF',
+      '缺少有效公開白名單 evidence_ref，一律 NOT RUN 不放行'
+    );
+  }
+
+  // 3. Positive seat & task-type allowlist (NEVER trusts caller-claimed connected/role overrides)
+  const seatGuard = assertSeatDispatchAllowed(targetAgent, taskType);
+  if (!seatGuard.allowed) {
+    return failClosed('REJECT_SEAT_OR_CAPABILITY_FORBIDDEN', seatGuard.code, seatGuard.reason);
+  }
+
+  // 4. Fail-closed existingRecords validation (no silent empty default!)
+  if (opts.existingRecordsTrusted === false || !Array.isArray(existingRecords)) {
+    return failClosed(
+      'REJECT_UNTRUSTED_REGISTRY',
+      'EXISTING_RECORDS_MISSING_OR_UNTRUSTED',
+      'existingRecords 缺失、非陣列或標記為非可信來源，採 fail-closed 拒收（不宣稱原子租約）'
+    );
+  }
+
+  const registryByTaskId = new Map();
+  for (let i = 0; i < existingRecords.length; i += 1) {
+    const rec = existingRecords[i];
+    if (!isPlainObject(rec)) {
+      return failClosed(
+        'REJECT_UNTRUSTED_REGISTRY',
+        'EXISTING_RECORDS_MALFORMED',
+        `existingRecords[${i}] 非有效物件，採 fail-closed 拒收`
+      );
+    }
+    const recTaskId = typeof rec.task_id === 'string' ? rec.task_id.trim() : '';
+    const recState = typeof rec.state === 'string' ? rec.state.trim().toLowerCase() : '';
+    if (!recTaskId || !KNOWN_EXISTING_RECORD_STATES.has(recState)) {
+      return failClosed(
+        'REJECT_UNTRUSTED_REGISTRY',
+        'EXISTING_RECORDS_MALFORMED',
+        `existingRecords[${i}] 缺少有效 task_id 或合法 state，採 fail-closed 拒收`
+      );
+    }
+    const key = recTaskId.toUpperCase();
+    if (!registryByTaskId.has(key)) {
+      registryByTaskId.set(key, []);
+    }
+    registryByTaskId.get(key).push(recState);
+  }
+
+  // 5. Reject duplicate task_id or already active/delivered/completed record
+  const canonicalTaskId = taskId.toUpperCase();
+  const existingStatesForTask = registryByTaskId.get(canonicalTaskId) || [];
+  const conflictingState = existingStatesForTask.find((st) => BLOCKING_EXISTING_RECORD_STATES.has(st));
+  if (conflictingState) {
+    return failClosed(
+      'REJECT_DUPLICATE_OR_ACTIVE',
+      'DUPLICATE_OR_ACTIVE_TASK',
+      `task_id ${taskId} 已存在於佇列／紀錄（狀態：${conflictingState}），拒絕重複或衝突入隊`,
+      { conflictingState }
+    );
+  }
+
+  // 6. Strict previous baton verification (initial task requires explicit is_initial_task === true)
+  const hasPrevBaton = candidate.previous_baton !== undefined && candidate.previous_baton !== null;
+  if (!hasPrevBaton) {
+    if (candidate.is_initial_task !== true) {
+      return failClosed(
+        'REJECT_MISSING_PREVIOUS_BATON',
+        'MISSING_PREVIOUS_BATON_EVIDENCE',
+        '非明確首件（is_initial_task !== true）且缺少獨立可信上一棒證據，禁止放行'
+      );
+    }
+  } else {
+    if (candidate.is_initial_task === true) {
+      return failClosed(
+        'REJECT_NOT_RUN',
+        'CONTRADICTORY_DEPENDENCY_SPEC',
+        '不可同時宣告 is_initial_task: true 與 previous_baton 相依'
+      );
+    }
+    const prev = candidate.previous_baton;
+    if (!isPlainObject(prev)) {
+      return failClosed(
+        'REJECT_PREVIOUS_BATON',
+        'INVALID_PREVIOUS_BATON',
+        'previous_baton 非有效物件，禁止放行'
+      );
+    }
+    const prevTaskId = typeof prev.task_id === 'string' ? prev.task_id.trim() : '';
+    if (!prevTaskId || !TASK_ID_RE.test(prevTaskId) || prevTaskId.toUpperCase() === canonicalTaskId) {
+      return failClosed(
+        'REJECT_PREVIOUS_BATON',
+        'INVALID_PREVIOUS_BATON_TASK_ID',
+        '上一棒 task_id 缺失、無效或與本任務重複，禁止放行'
+      );
+    }
+    const prevExecutor = resolveKnownMemberRole(prev.executor);
+    const prevReviewer = resolveKnownMemberRole(prev.reviewer);
+    if (!prevExecutor || !prevReviewer) {
+      return failClosed(
+        'REJECT_PREVIOUS_BATON',
+        'PREVIOUS_BATON_INVALID_ROLES',
+        '上一棒缺少可信已知 executor 或 reviewer 角色，禁止放行'
+      );
+    }
+    if (prevExecutor === prevReviewer) {
+      return failClosed(
+        'REJECT_PREVIOUS_BATON',
+        'PREVIOUS_BATON_SELF_REVIEW_FORBIDDEN',
+        `上一棒禁止作者自審（executor === reviewer: ${prevExecutor}），禁止交棒`
+      );
+    }
+    const deliveredSha = typeof prev.delivered_sha === 'string' ? prev.delivered_sha.trim() : '';
+    const reviewedSha = typeof prev.reviewed_sha === 'string' ? prev.reviewed_sha.trim() : '';
+    if (
+      !FULL_SHA_RE.test(deliveredSha) ||
+      !FULL_SHA_RE.test(reviewedSha) ||
+      deliveredSha.toLowerCase() !== reviewedSha.toLowerCase()
+    ) {
+      return failClosed(
+        'REJECT_PREVIOUS_BATON',
+        'PREVIOUS_BATON_SHA_MISMATCH',
+        '上一棒 delivered_sha 與 reviewed_sha 須為完整 40 碼 SHA 且完全一致，否則禁止交棒'
+      );
+    }
+    if (!isAllowedPublicUrl(prev.evidence_url)) {
+      return failClosed(
+        'REJECT_PREVIOUS_BATON',
+        'PREVIOUS_BATON_MISSING_EVIDENCE',
+        '上一棒缺少公開白名單 evidence_url，禁止交棒'
+      );
+    }
+    const prevResolved = resolveWorkbenchTaskStage({
+      id: prevTaskId,
+      state: prev.state,
+      businessVerdict: prev.business_verdict,
+      independentReviewStatus: prev.independent_review_status,
+      acceptance: prev.acceptance || ''
+    });
+    if (
+      String(prev.state || '').trim().toLowerCase() !== 'completed' ||
+      !prevResolved ||
+      prevResolved.stage !== 'pass' ||
+      prevResolved.nextTaskReady !== true
+    ) {
+      return failClosed(
+        'REJECT_PREVIOUS_BATON',
+        'PREVIOUS_BATON_NOT_DUAL_PASS',
+        '上一棒未達雙 PASS（業務 PASS ＋ 獨立審查 PASS），ACK 或單方通過不得交棒',
+        { previousStage: prevResolved?.stage || 'unknown' }
+      );
+    }
+    const prevRegistryStates = registryByTaskId.get(prevTaskId.toUpperCase()) || [];
+    if (
+      prevRegistryStates.length > 0 &&
+      !prevRegistryStates.some((st) => PASSED_EXISTING_RECORD_STATES.has(st))
+    ) {
+      return failClosed(
+        'REJECT_PREVIOUS_BATON',
+        'PREVIOUS_BATON_REGISTRY_CONFLICT',
+        `上一棒 ${prevTaskId} 在既有紀錄中尚未通過（${prevRegistryStates.join(', ')}），禁止交棒`
+      );
+    }
+  }
+
+  // 7. Strict calendar-valid ISO-8601 UTC/offset parsing & chronology: wake <= preflight <= now < fire < expires
+  const wakeMs = parseStrictOffsetIsoMs(candidate.wake_at);
+  const preflightMs = parseStrictOffsetIsoMs(candidate.preflight_done_at);
+  const fireMs = parseStrictOffsetIsoMs(candidate.scheduled_fire_at);
+  const expiresMs = parseStrictOffsetIsoMs(candidate.expires_at);
+
+  let nowMs = preflightMs;
+  if (candidate.now_at !== undefined) {
+    nowMs = parseStrictOffsetIsoMs(candidate.now_at);
+  } else if (opts.nowAt !== undefined) {
+    nowMs = parseStrictOffsetIsoMs(opts.nowAt);
+  } else if (opts.nowMs !== undefined) {
+    nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : NaN;
+  }
+
+  if (
+    !Number.isFinite(wakeMs) ||
+    !Number.isFinite(preflightMs) ||
+    !Number.isFinite(nowMs) ||
+    !Number.isFinite(fireMs) ||
+    !Number.isFinite(expiresMs)
+  ) {
+    return failClosed(
+      'REJECT_NOT_RUN',
+      'INVALID_OR_MISSING_TIMESTAMP',
+      '時間欄位缺失、無時區或為非法日曆日期，一律 NOT RUN 不放行'
+    );
+  }
+
+  if (wakeMs > preflightMs || preflightMs > nowMs || fireMs >= expiresMs) {
+    return failClosed(
+      'REJECT_NOT_RUN',
+      'INVERTED_TIME_WINDOW',
+      '時間序違反 wake <= preflight <= now 且 fire < expires，一律 NOT RUN 不放行'
+    );
+  }
+
+  // 8. Reject past scheduled slot or expired deadline (NOT RUN, targetAiFault: false)
+  if (nowMs >= expiresMs || nowMs >= fireMs) {
+    return failClosed(
+      'REJECT_EXPIRED',
+      nowMs >= expiresMs ? 'PAST_EXPIRES_AT' : 'PAST_SCHEDULED_SLOT',
+      '目前時間已達或超過預定槽／有效期限，安全拒收（NOT RUN，非受派 AI 失敗）',
+      {
+        remainingToFireSeconds: Math.floor((fireMs - nowMs) / 1000),
+        remainingToExpirySeconds: Math.floor((expiresMs - nowMs) / 1000),
+        utcNowAt: new Date(nowMs).toISOString(),
+        utcScheduledFireAt: new Date(fireMs).toISOString(),
+        utcExpiresAt: new Date(expiresMs).toISOString()
+      }
+    );
+  }
+
+  // 9. Enforce safety lead-time floor (default >= 120s; e.g. 4s left aborts safely as NOT RUN, targetAiFault: false)
+  const remainingLeadMs = fireMs - nowMs;
+  if (remainingLeadMs < minLeadMs) {
+    return failClosed(
+      'ABORT_INSUFFICIENT_LEAD_TIME',
+      'INSUFFICIENT_LEAD_TIME',
+      `距預定槽僅剩 ${Math.floor(remainingLeadMs / 1000)} 秒（低於安全提前量 ${minLeadSeconds} 秒），安全放棄入隊（NOT RUN，非受派 AI 失敗）`,
+      {
+        minLeadSeconds,
+        remainingToFireSeconds: Math.floor(remainingLeadMs / 1000),
+        remainingToExpirySeconds: Math.floor((expiresMs - nowMs) / 1000),
+        utcWakeAt: new Date(wakeMs).toISOString(),
+        utcPreflightDoneAt: new Date(preflightMs).toISOString(),
+        utcNowAt: new Date(nowMs).toISOString(),
+        utcScheduledFireAt: new Date(fireMs).toISOString(),
+        utcExpiresAt: new Date(expiresMs).toISOString()
+      }
+    );
+  }
+
+  return {
+    schemaVersion: WORKBENCH_SCHEMA_VERSION,
+    pureDecisionOnly: true,
+    atomicLeaseClaimed: false,
+    executorWired: false,
+    actualDispatchPerformed: false,
+    decision: 'ALLOW_ENQUEUE',
+    code: 'ENQUEUE_ALLOWED',
+    allowEnqueue: true,
+    taskStatus: 'READY_TO_ENQUEUE',
+    targetAiFault: false,
+    nextTaskReady: true,
+    taskId,
+    canonicalSeat: seatGuard.canonicalSeat,
+    taskType: seatGuard.taskType,
+    minLeadSeconds,
+    remainingToFireSeconds: Math.floor(remainingLeadMs / 1000),
+    remainingToExpirySeconds: Math.floor((expiresMs - nowMs) / 1000),
+    utcWakeAt: new Date(wakeMs).toISOString(),
+    utcPreflightDoneAt: new Date(preflightMs).toISOString(),
+    utcNowAt: new Date(nowMs).toISOString(),
+    utcScheduledFireAt: new Date(fireMs).toISOString(),
+    utcExpiresAt: new Date(expiresMs).toISOString()
+  };
+}
+
