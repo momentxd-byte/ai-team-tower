@@ -19,7 +19,11 @@ import {
   MANUAL_REFRESH_COOLDOWN_MS,
   MIN_LIVE_FETCH_GAP_MS
 } from './pollingController.js';
-import { AUXILIARY_OFFICE_SEATS, buildWorkbenchSummary } from './relayWorkbench.js';
+import {
+  AUXILIARY_OFFICE_SEATS,
+  buildWorkbenchSummary,
+  resolveWorkbenchTaskStage
+} from './relayWorkbench.js';
 
 export const GITHUB_REPO = 'momentxd-byte/ai-team-tower';
 export const GITHUB_API_BASE = `https://api.github.com/repos/${GITHUB_REPO}`;
@@ -996,13 +1000,34 @@ export class RealTowerProvider {
       throw new Error(`無法載入真實基準快照：HTTP ${res.status}`);
     }
     const json = await res.json();
-    if (!Array.isArray(json.auxiliarySeats) || json.auxiliarySeats.length === 0) {
-      json.auxiliarySeats = AUXILIARY_OFFICE_SEATS.map((s) => ({ ...s }));
-    }
-    if (!json.workbench) {
-      json.workbench = buildWorkbenchSummary(json.tasks || [], json.floors || [], json.generatedAt || json.syncedAt || null);
-    }
-    return sanitizePublicSnapshot(json);
+    // R3-P1: NEVER treat pre-populated workbench summary, passCount, nextTaskReady, or twoRoundAutoRelayStatus
+    // from base snapshot JSON as authoritative. Sanitize raw payload first (preserving secret/leak checks),
+    // align task state/nextTaskReady against the strict dual-PASS gate, then unconditionally rebuild workbench.
+    const sanitized = sanitizePublicSnapshot(json);
+    sanitized.auxiliarySeats = AUXILIARY_OFFICE_SEATS.map((s) => ({ ...s }));
+    sanitized.tasks = (sanitized.tasks || []).map((t) => {
+      const resolved = resolveWorkbenchTaskStage(t);
+      const hasExplicitVerdictOrReview = Boolean(t.businessVerdict || t.independentReviewStatus);
+      let nextState = t.state;
+      if (hasExplicitVerdictOrReview && resolved) {
+        if (resolved.stage === 'fail') {
+          nextState = 'error';
+        } else if (t.state === 'completed' && resolved.stage !== 'pass') {
+          nextState = 'awaiting_review';
+        }
+      }
+      return {
+        ...t,
+        state: nextState,
+        nextTaskReady: Boolean(resolved?.nextTaskReady)
+      };
+    });
+    sanitized.workbench = buildWorkbenchSummary(
+      sanitized.tasks,
+      sanitized.floors || [],
+      sanitized.generatedAt || sanitized.syncedAt || null
+    );
+    return sanitizePublicSnapshot(sanitized);
   }
 
   async fetchJsonWithEtag(url, nowMs = Date.now()) {

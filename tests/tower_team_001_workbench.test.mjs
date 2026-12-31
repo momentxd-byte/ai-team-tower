@@ -14,7 +14,7 @@ import {
   resolveWorkbenchTaskStage
 } from '../src/data/relayWorkbench.js';
 import { evaluateRelayIssue } from '../src/data/relayLifecycle.js';
-import { mergeLiveGitHubIntoRealSnapshot } from '../src/data/provider.js';
+import { mergeLiveGitHubIntoRealSnapshot, RealTowerProvider } from '../src/data/provider.js';
 import { sanitizePublicSnapshot } from '../src/data/whitelist.js';
 import { computeTowerSummary } from '../src/data/statusRules.js';
 import { renderTasksView } from '../src/components/views.js';
@@ -741,4 +741,228 @@ test('TOWER-TEAM-001 P0-6 (R2 P1 Regression): provider -> workbench -> UI requir
   const f6Real = base.floors.find((f) => f.floor === 6);
   assert.equal(f6Real.dotMonitor.reviewStatus, 'NOT RUN');
 });
+
+test('TOWER-TEAM-001 P0-7 (R3-P1 Base Snapshot Gate Regression): RealTowerProvider.fetchBaseSnapshot() never trusts pre-populated workbench/nextTaskReady and always rebuilds dual-PASS truth', async () => {
+  const NOW_ISO = '2026-12-31T09:50:00Z';
+  const NOW_MS = Date.parse(NOW_ISO);
+
+  const makeControlledProvider = (payloadObj) =>
+    new RealTowerProvider('https://synthetic.local/base-snapshot.json', {
+      storage: null,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return structuredClone(payloadObj);
+        }
+      })
+    });
+
+  const makeMinimalBase = (tasks, workbenchOverride) => {
+    const snap = {
+      schemaVersion: 'tower-telemetry/v3.3',
+      isMock: false,
+      dataMode: 'real',
+      sourceLabel: 'Synthetic Base Snapshot Regression',
+      syncedAt: '2026-12-31T09:45:00Z',
+      generatedAt: '2026-12-31T09:45:00Z',
+      connection: {
+        liveConnected: false,
+        cacheFallback: false,
+        partialSync: false,
+        staleIssueNumbers: [],
+        sourceLabel: '已驗證靜態真實快照（合成測試）',
+        fetchedAt: '2026-12-31T09:45:00Z',
+        syncedAt: '2026-12-31T09:45:00Z'
+      },
+      floors: [
+        { floor: 6, id: 'dot', name: 'Dot', roomTitle: '6F 監控室', role: '總控', status: 'idle', dataMode: 'real' },
+        { floor: 5, id: 'antigravity', name: 'Antigravity', roomTitle: '5F 開發室', role: '主力開發', status: 'awaiting_review', dataMode: 'real' },
+        { floor: 4, id: 'muse', name: 'Muse', roomTitle: '4F 協作室', role: '協作代理', status: 'idle', dataMode: 'real' }
+      ],
+      tasks
+    };
+    if (workbenchOverride !== undefined) {
+      snap.workbench = workbenchOverride;
+    }
+    return snap;
+  };
+
+  const poisonedWorkbench = {
+    schemaVersion: 'tower-workbench/v1',
+    transportSuccessIsNotBusinessSuccess: true,
+    githubReadIsNotAutoWake: true,
+    codexStandbyDispatchBlocked: true,
+    museKarinaSingleMember: true,
+    uniqueMemberCount: 9,
+    twoRoundAutoRelayStatus: 'PASS',
+    twoRoundAutoRelayNote: '偽造雙輪 PASS',
+    realAndroidStatus: 'PASS',
+    stageCounts: {
+      standby: 0, unconnected: 0, pending_ack: 0, acked: 0, in_progress: 0,
+      awaiting_approval: 0, awaiting_review: 0, pass: 3, fail: 0, not_run: 0, expired_or_blocked: 0
+    },
+    pipelineTasks: [
+      {
+        id: 'SYNTH-FAKE-PASS-01',
+        ownerName: 'Antigravity',
+        stage: 'pass',
+        stageLabel: 'PASS',
+        businessVerdict: null,
+        independentReviewStatus: 'NOT RUN',
+        nextTaskReady: true,
+        sha: null,
+        triggerMode: 'unreceived',
+        observedAt: '2026-12-31T09:45:00Z'
+      }
+    ],
+    updatedAt: '2026-12-31T09:45:00Z'
+  };
+
+  // 1 & 2. Core #11 8250600902 pair: poisoned pre-populated workbench vs no workbench MUST both produce NOT RUN / PASS 0 / awaiting_review 1 / nextTaskReady=false and identical HTML
+  const baseAwaitingTask = {
+    id: 'SYNTH-BASE-TASK-01',
+    title: '[合成案例] 業務 NOT RUN / 審查 NOT RUN',
+    ownerFloor: 5,
+    ownerName: 'Antigravity',
+    state: 'awaiting_review',
+    ack: 'ACKED',
+    receptionMode: 'manual_github',
+    businessVerdict: 'NOT RUN',
+    independentReviewStatus: 'NOT RUN',
+    nextTaskReady: true, // tampered on raw base task too
+    acceptance: '業務 NOT RUN｜獨立審查 NOT RUN（未放行）',
+    updatedAt: '2026-12-31T09:45:00Z',
+    source: 'GitHub Issue #11 (synthetic)'
+  };
+
+  const snapWithPoison = await makeControlledProvider(
+    makeMinimalBase([baseAwaitingTask], poisonedWorkbench)
+  ).fetchBaseSnapshot();
+  const snapWithoutWb = await makeControlledProvider(
+    makeMinimalBase([{ ...baseAwaitingTask, nextTaskReady: false }], undefined)
+  ).fetchBaseSnapshot();
+
+  for (const snap of [snapWithPoison, snapWithoutWb]) {
+    assert.equal(snap.workbench.twoRoundAutoRelayStatus, 'NOT RUN');
+    assert.equal(snap.workbench.realAndroidStatus, 'NOT RUN');
+    assert.equal(snap.workbench.stageCounts.pass, 0);
+    assert.equal(snap.workbench.stageCounts.awaiting_review, 1);
+    assert.equal(snap.workbench.stageCounts.not_run, 2);
+    assert.equal(snap.tasks[0].nextTaskReady, false);
+    assert.equal(snap.workbench.pipelineTasks.length, 1);
+    assert.equal(snap.workbench.pipelineTasks[0].id, 'SYNTH-BASE-TASK-01');
+    assert.equal(snap.workbench.pipelineTasks[0].stage, 'awaiting_review');
+    assert.equal(snap.workbench.pipelineTasks[0].nextTaskReady, false);
+  }
+
+  const htmlWithPoison = renderTasksView({ snapshot: snapWithPoison, taskFilter: 'all', nowMs: NOW_MS });
+  const htmlWithoutWb = renderTasksView({ snapshot: snapWithoutWb, taskFilter: 'all', nowMs: NOW_MS });
+  assert.equal(htmlWithPoison, htmlWithoutWb);
+  assert.ok(htmlWithPoison.includes('兩次自動接力：NOT RUN'));
+  assert.ok(htmlWithPoison.includes('<span class="sha-chip">PASS 0</span>'));
+  assert.ok(htmlWithPoison.includes('<span class="sha-chip">已交付待驗 1</span>'));
+  assert.equal(htmlWithPoison.includes('兩次自動接力：PASS'), false);
+  assert.equal(htmlWithPoison.includes('PASS 3'), false);
+
+  // 3. Genuine dual-PASS task in base snapshot passes strictly (pass=1, nextTaskReady=true), while forged pass=3 & twoRoundAutoRelayStatus=PASS are still stripped
+  const genuineDualPassSnap = await makeControlledProvider(
+    makeMinimalBase(
+      [
+        {
+          id: 'SYNTH-GENUINE-DUAL-PASS',
+          title: '[合成案例] 業務 PASS + 獨立審查 PASS',
+          ownerFloor: 5,
+          ownerName: 'Antigravity',
+          state: 'completed',
+          ack: 'ACKED',
+          receptionMode: 'manual_github',
+          businessVerdict: 'PASS',
+          independentReviewStatus: 'PASS',
+          nextTaskReady: true,
+          acceptance: 'PASS',
+          sha: FULL_SHA,
+          updatedAt: '2026-12-31T09:45:00Z',
+          source: 'GitHub Issue #11 (synthetic)'
+        }
+      ],
+      poisonedWorkbench
+    )
+  ).fetchBaseSnapshot();
+  assert.equal(genuineDualPassSnap.tasks[0].state, 'completed');
+  assert.equal(genuineDualPassSnap.tasks[0].nextTaskReady, true);
+  assert.equal(genuineDualPassSnap.workbench.stageCounts.pass, 1);
+  assert.equal(genuineDualPassSnap.workbench.pipelineTasks[0].stage, 'pass');
+  assert.equal(genuineDualPassSnap.workbench.pipelineTasks[0].nextTaskReady, true);
+  assert.equal(genuineDualPassSnap.workbench.twoRoundAutoRelayStatus, 'NOT RUN');
+
+  // 4. FAIL / CONDITIONAL_PASS / NOT RUN / missing-evidence tampered tasks in base snapshot MUST NOT pass or unlock nextTaskReady
+  const mixedNegativeSnap = await makeControlledProvider(
+    makeMinimalBase(
+      [
+        {
+          id: 'NEG-FAIL', title: '審查 FAIL', ownerFloor: 6, ownerName: 'Dot',
+          state: 'completed', ack: 'ACKED', receptionMode: 'manual_github',
+          businessVerdict: 'PASS', independentReviewStatus: 'FAIL', nextTaskReady: true,
+          acceptance: 'FAIL', updatedAt: '2026-12-31T09:45:00Z'
+        },
+        {
+          id: 'NEG-COND', title: '有條件通過', ownerFloor: 6, ownerName: 'Dot',
+          state: 'completed', ack: 'ACKED', receptionMode: 'manual_github',
+          businessVerdict: 'PASS', independentReviewStatus: 'CONDITIONAL_PASS', nextTaskReady: true,
+          acceptance: '有條件通過', updatedAt: '2026-12-31T09:45:00Z'
+        },
+        {
+          id: 'NEG-NOT-RUN', title: '審查 NOT RUN', ownerFloor: 6, ownerName: 'Dot',
+          state: 'completed', ack: 'ACKED', receptionMode: 'manual_github',
+          businessVerdict: 'PASS', independentReviewStatus: 'NOT RUN', nextTaskReady: true,
+          acceptance: '單次唯讀監控 PASS（獨立審查 NOT RUN）', updatedAt: '2026-12-31T09:45:00Z'
+        },
+        {
+          id: 'NEG-MISSING', title: '缺證阻擋', ownerFloor: 6, ownerName: 'Dot',
+          state: 'blocked', ack: 'NONE', receptionMode: 'unreceived',
+          businessVerdict: null, independentReviewStatus: null, nextTaskReady: true,
+          acceptance: '缺資料（未取得報告）', updatedAt: '2026-12-31T09:45:00Z'
+        }
+      ],
+      poisonedWorkbench
+    )
+  ).fetchBaseSnapshot();
+
+  const byId = Object.fromEntries(mixedNegativeSnap.tasks.map((t) => [t.id, t]));
+  const wbById = Object.fromEntries(mixedNegativeSnap.workbench.pipelineTasks.map((t) => [t.id, t]));
+  assert.equal(byId['NEG-FAIL'].state, 'error');
+  assert.equal(byId['NEG-FAIL'].nextTaskReady, false);
+  assert.equal(wbById['NEG-FAIL'].stage, 'fail');
+  assert.equal(byId['NEG-COND'].state, 'awaiting_review');
+  assert.equal(byId['NEG-COND'].nextTaskReady, false);
+  assert.equal(wbById['NEG-COND'].stage, 'awaiting_review');
+  assert.equal(byId['NEG-NOT-RUN'].state, 'awaiting_review');
+  assert.equal(byId['NEG-NOT-RUN'].nextTaskReady, false);
+  assert.equal(wbById['NEG-NOT-RUN'].stage, 'awaiting_review');
+  assert.equal(byId['NEG-MISSING'].state, 'blocked');
+  assert.equal(byId['NEG-MISSING'].nextTaskReady, false);
+  assert.equal(wbById['NEG-MISSING'].stage, 'expired_or_blocked');
+  assert.equal(mixedNegativeSnap.workbench.stageCounts.pass, 0);
+  assert.equal(mixedNegativeSnap.workbench.stageCounts.fail, 1);
+  assert.equal(mixedNegativeSnap.workbench.stageCounts.awaiting_review, 2);
+  assert.equal(mixedNegativeSnap.workbench.stageCounts.expired_or_blocked, 1);
+  assert.equal(mixedNegativeSnap.workbench.twoRoundAutoRelayStatus, 'NOT RUN');
+
+  // 5. Real data/real-snapshot.json with injected fake workbench & tampered auxiliarySeats preserves #8 history and rejects fake green
+  const realBase = JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf-8'));
+  const tamperedRealBase = {
+    ...realBase,
+    workbench: poisonedWorkbench,
+    auxiliarySeats: [{ id: 'codex', name: 'Codex', role: 'fake', seatType: 'reserve_standby', status: 'working', statusLabel: '假執行', dispatchAllowed: true }]
+  };
+  const sanitizedReal = await makeControlledProvider(tamperedRealBase).fetchBaseSnapshot();
+  assert.equal(sanitizedReal.workbench.twoRoundAutoRelayStatus, 'NOT RUN');
+  assert.equal(sanitizedReal.workbench.stageCounts.pass, 0);
+  assert.equal(sanitizedReal.floors.find((f) => f.floor === 6).dotMonitor.reviewStatus, 'NOT RUN');
+  assert.equal(sanitizedReal.tasks.find((t) => t.id === 'TOWER-DOT-001').state, 'awaiting_review');
+  assert.equal(sanitizedReal.auxiliarySeats.find((s) => s.id === 'codex').dispatchAllowed, false);
+  assert.equal(sanitizedReal.auxiliarySeats.find((s) => s.id === 'codex').status, 'standby');
+});
+
 
