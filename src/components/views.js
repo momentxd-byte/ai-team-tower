@@ -239,7 +239,7 @@ export function renderMonitorView({
   swStatus,
   pollPlan,
   sceneAdapter,
-  appVersion = '0.3.3'
+  appVersion = '0.3.4'
 }) {
   const { alerts, counts } = summary;
   const isMock = Boolean(snapshot.isMock);

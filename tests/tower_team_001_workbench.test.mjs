@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import vm from 'node:vm';
 
 import {
   WORKBENCH_STAGES,
@@ -25,7 +26,7 @@ import { evaluateRelayIssue } from '../src/data/relayLifecycle.js';
 import { mergeLiveGitHubIntoRealSnapshot, RealTowerProvider } from '../src/data/provider.js';
 import { sanitizePublicSnapshot } from '../src/data/whitelist.js';
 import { computeTowerSummary } from '../src/data/statusRules.js';
-import { renderTasksView } from '../src/components/views.js';
+import { renderTasksView, renderMonitorView } from '../src/components/views.js';
 
 const TRUSTED_USER = { login: 'momentxd-byte' };
 const FULL_SHA = '0a289b3a883884ad2f5f2e2e48bac7a998c449cb';
@@ -1734,7 +1735,120 @@ test('TOWER-TEAM-001 P0-9 (DYNAMIC-DISPATCH-04 Read-Only Registry Adapter Candid
   assert.equal(httpFail.code, 'GITHUB_READ_FAILED');
 });
 
+test('TOWER-CACHE-01 P0-10: Candidate 0.3.4 version parity, relayWorkbench.js SW pre-cache, and old v0.3.3-r1 -> v0.3.4-r1 cache eviction', async () => {
+  const expectedVersion = '0.3.4';
+  const expectedCacheName = 'ai-team-tower-v0.3.4-r1';
+  const oldProdCacheName = 'ai-team-tower-v0.3.3-r1';
 
+  const swSource = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  const indexHtml = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const mainJs = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8');
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
+  assert.equal(pkg.version, expectedVersion);
+  assert.match(pkg.description, /AI Team Tower V0\.3\.4/);
+  assert.match(indexHtml, /<title>AI Team Tower V0\.3\.4 — 2\.5D AI 團隊總部<\/title>/);
+  assert.match(indexHtml, /content="AI Team Tower V0\.3\.4 /);
+  assert.match(indexHtml, /<span id="header-app-version">V0\.3\.4<\/span>/);
+  assert.match(mainJs, /const APP_VERSION = '0\.3\.4';/);
 
+  const baseSnapshot = sanitizePublicSnapshot(
+    JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf8'))
+  );
+  const summary = computeTowerSummary(baseSnapshot.floors, baseSnapshot.tasks, Date.parse('2026-12-31T22:50:00Z'));
+  const defaultMonitorHtml = renderMonitorView({
+    snapshot: baseSnapshot,
+    summary,
+    nowMs: Date.parse('2026-12-31T22:50:00Z'),
+    simFloor: 4,
+    simStatus: 'working',
+    swStatus: '離線快取就緒 (v0.3.4)',
+    pollPlan: { label: '60s' }
+  });
+  assert.match(defaultMonitorHtml, /系統與安全（V0\.3\.4）/);
 
+  // Execute real sw.js inside an isolated sandbox to verify install, activate old->new cache cleanup & GET_VERSION
+  const listeners = new Map();
+  const cacheStore = new Map([
+    [oldProdCacheName, new Set(['./index.html', './sw.js'])],
+    ['ai-team-tower-v0.3.2-r1', new Set(['./index.html'])],
+    ['unrelated-origin-cache-v1', new Set(['./other.txt'])]
+  ]);
+  const deletedKeys = [];
+  let claimed = false;
+
+  const sandbox = {
+    URL,
+    self: {
+      location: { origin: 'https://momentxd-byte.github.io' },
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      skipWaiting() {},
+      clients: {
+        claim() {
+          claimed = true;
+          return Promise.resolve();
+        }
+      }
+    },
+    caches: {
+      async open(name) {
+        if (!cacheStore.has(name)) cacheStore.set(name, new Set());
+        const bucket = cacheStore.get(name);
+        return {
+          async addAll(assets) {
+            for (const asset of assets) bucket.add(asset);
+          },
+          async put(req) {
+            bucket.add(String(req));
+          }
+        };
+      },
+      async keys() {
+        return [...cacheStore.keys()];
+      },
+      async delete(key) {
+        deletedKeys.push(key);
+        return cacheStore.delete(key);
+      },
+      async match() {
+        return null;
+      }
+    }
+  };
+  vm.runInNewContext(swSource, sandbox, { filename: 'sw.js' });
+
+  // 1) GET_VERSION reports 0.3.4 & ai-team-tower-v0.3.4-r1 (distinct from prod v0.3.3-r1)
+  let versionReply = null;
+  listeners.get('message')({
+    data: { type: 'GET_VERSION' },
+    ports: [{ postMessage(msg) { versionReply = msg; } }]
+  });
+  assert.equal(versionReply?.version, expectedVersion);
+  assert.equal(versionReply?.cacheName, expectedCacheName);
+  assert.notEqual(versionReply.cacheName, oldProdCacheName);
+
+  // 2) install pre-caches all 26 CORE_ASSETS including ./src/data/relayWorkbench.js and every listed file exists
+  let installPromise = null;
+  listeners.get('install')({ waitUntil(p) { installPromise = p; } });
+  await installPromise;
+  const cachedNewAssets = [...(cacheStore.get(expectedCacheName) || [])];
+  assert.equal(cachedNewAssets.length, 26);
+  assert.ok(cachedNewAssets.includes('./src/data/relayWorkbench.js'), 'relayWorkbench.js must stay pre-cached');
+  for (const asset of cachedNewAssets) {
+    if (asset === './') continue;
+    assert.ok(existsSync(new URL(`../${asset.replace(/^\.\//, '')}`, import.meta.url)), `Missing SW asset on disk: ${asset}`);
+  }
+
+  // 3) activate evicts old ai-team-tower-v0.3.3-r1 & v0.3.2-r1, keeps v0.3.4-r1 and unrelated cache
+  let activatePromise = null;
+  listeners.get('activate')({ waitUntil(p) { activatePromise = p; } });
+  await activatePromise;
+  assert.equal(claimed, true);
+  assert.equal(cacheStore.has(oldProdCacheName), false, 'Old v0.3.3-r1 cache must be deleted on activate');
+  assert.equal(cacheStore.has('ai-team-tower-v0.3.2-r1'), false, 'Old v0.3.2-r1 cache must be deleted on activate');
+  assert.equal(cacheStore.has(expectedCacheName), true, 'New v0.3.4-r1 cache must remain active');
+  assert.equal(cacheStore.has('unrelated-origin-cache-v1'), true, 'Unrelated cache must stay untouched');
+  assert.deepEqual(deletedKeys.sort(), ['ai-team-tower-v0.3.2-r1', oldProdCacheName]);
+});

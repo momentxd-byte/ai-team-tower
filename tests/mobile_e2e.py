@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Mobile Playwright E2E test suite for AI Team Tower V0.3.3 (390x844, 2x DPR, zh-TW).
+Mobile Playwright E2E test suite for AI Team Tower V0.3.4 (390x844, 2x DPR, zh-TW).
 Verifies:
-1. Full version display (V0.3.3 in title, header, monitor footer, PWA sheet, and SW cache v0.3.3-r1).
+1. Full version display (V0.3.4 in title, header, monitor footer, PWA sheet, and SW cache v0.3.4-r1 + old v0.3.3-r1 cleanup).
 2. Zero console errors, zero page errors, and 0px horizontal overflow across all 4 tabs & bottom sheets.
 3. 6F Dot real monitor report (Issue #8 Comment 8209866393): observed_at, GitHub write time (NOT heartbeat),
    monitoring scope, PASS/FAIL/NOT RUN, evidence links, anomalies, blockers, manual single-check,
@@ -124,12 +124,12 @@ def run_e2e():
                 timeout=10000,
             )
 
-            # Check 1: Full version V0.3.3 in title and mobile header
+            # Check 1: Full version V0.3.4 in title and mobile header
             title = page.title()
             header_ver = page.locator("#header-app-version").inner_text().strip()
-            assert "V0.3.3" in title, f"Title missing V0.3.3: {title}"
-            assert header_ver == "V0.3.3", f"Header version mismatch: {header_ver}"
-            results.append(("1. Full version V0.3.3 displayed in title & header", "PASS"))
+            assert "V0.3.4" in title, f"Title missing V0.3.4: {title}"
+            assert header_ver == "V0.3.4", f"Header version mismatch: {header_ver}"
+            results.append(("1. Full version V0.3.4 displayed in title & header", "PASS"))
 
             # Check 2: Tower tab renders all 7 floors, 6F honest single-check label, & 0px horizontal overflow
             overflow_tower = page.evaluate(
@@ -226,7 +226,7 @@ def run_e2e():
             assert "已取代" in coop1_text and "TOWER-COOP-002 (#5)" in coop1_text
             results.append(("5. Tasks tab shows Issue #10 Muse (階段 A 待審查), Issue #6 multi-round R1->R2 bab70c3, Issue #8 Dot & historical states", "PASS"))
 
-            # Check 6: Monitor tab shows V0.3.3, 6F Dot summary card, separate non-fault waiting notices, throttle guard note & preserved releases
+            # Check 6: Monitor tab shows V0.3.4, 6F Dot summary card, separate non-fault waiting notices, throttle guard note & preserved releases
             page.locator("#nav-tab-monitor").click()
             page.wait_for_selector("#dot-monitor-summary-card", timeout=5000)
             overflow_mon = page.evaluate(
@@ -234,13 +234,13 @@ def run_e2e():
             )
             assert overflow_mon <= 0, f"Monitor tab overflow: {overflow_mon}px"
             mon_text = page.locator("#app-view-root").inner_text()
-            assert "V0.3.3" in mon_text, "Monitor footer missing V0.3.3"
+            assert "V0.3.4" in mon_text, "Monitor footer missing V0.3.4"
             assert "v0.3.2" in mon_text and "v0.3.1" in mon_text, "Missing preserved v0.3.2/v0.3.1 releases"
             assert "6F Dot 唯讀監控" in mon_text and "持續監控：NOT RUN" in mon_text
             assert "待審查與等待接收（非阻塞、非故障）" in mon_text, "Monitor missing non-fault waiting section"
             assert "全大樓目前無異常、阻塞或疑似停滯警報" in mon_text, "Waiting/review floors falsely raised fault/blocked alerts!"
             assert page.locator("#manual-refresh-guard-note").is_visible()
-            results.append(("6. Monitor tab V0.3.3, 6F Dot summary, separate non-fault waiting notices, 0 false blocked alerts & throttle guard", "PASS"))
+            results.append(("6. Monitor tab V0.3.4, 6F Dot summary, separate non-fault waiting notices, 0 false blocked alerts & throttle guard", "PASS"))
 
             # Check 7: Performance tab shows 3-way separated platform activity / self-reported work / continuous heartbeat, 4F Muse & 6F Dot
             page.locator("#nav-tab-performance").click()
@@ -257,7 +257,7 @@ def run_e2e():
             assert "4F Muse" in perf_text and "待審查" in perf_text
             results.append(("7. Performance tab separates platform activity, self-reported work & continuous heartbeat (未接入) + 4F/6F consistent", "PASS"))
 
-            # Check 8: 7F Boss Overview & PWA Info Sheet (v0.3.3 & v0.3.2 rollback)
+            # Check 8: 7F Boss Overview & PWA Info Sheet (v0.3.4 & v0.3.2 rollback)
             page.locator("#nav-tab-tower").click()
             page.wait_for_selector("#floor-btn-7f", timeout=5000)
             page.locator("#floor-btn-7f").click()
@@ -270,9 +270,9 @@ def run_e2e():
             page.locator("#pwa-info-btn").click()
             page.wait_for_selector("#pwa-check-update-btn", timeout=5000)
             pwa_text = page.locator("#sheet-panel").inner_text()
-            assert "v0.3.3" in pwa_text and "v0.3.2" in pwa_text
+            assert "v0.3.4" in pwa_text and "v0.3.2" in pwa_text
             page.locator(".sheet-close").first.click()
-            results.append(("8. 7F Boss overview (6F consistent) & PWA sheet v0.3.3/v0.3.2 rollback", "PASS"))
+            results.append(("8. 7F Boss overview (6F consistent) & PWA sheet v0.3.4/v0.3.2 rollback", "PASS"))
 
             # Check 9: Strict Real/Mock isolation toggle (Mock never shows 6F real Dot monitor panel)
             page.locator("#mode-btn-mock").click()
@@ -357,21 +357,53 @@ def run_e2e():
             ctx_low.close()
             results.append(("10. 429 backoff + low-quota guard + cache/snapshot fallback & non-bypassable manual refresh (0 extra calls)", "PASS"))
 
-            # Check 11: Service Worker cache v0.3.3-r1 (26 assets including relayWorkbench.js & dotMonitor.js) & 0 runtime errors
+            # Check 11: Service Worker cache v0.3.4-r1 (26 assets including relayWorkbench.js & dotMonitor.js) + old v0.3.3-r1 cleanup
             sw_info = page.evaluate(
                 """async () => {
                     if (!('serviceWorker' in navigator)) return { supported: false };
                     const reg = await navigator.serviceWorker.ready;
                     const keys = await caches.keys();
-                    const v033Key = keys.find(k => k.includes('0.3.3'));
-                    const cachedCount = v033Key ? (await (await caches.open(v033Key)).keys()).length : 0;
-                    return { supported: true, active: Boolean(reg.active), cacheKey: v033Key, cachedCount };
+                    const v034Key = keys.find(k => k.includes('0.3.4'));
+                    const entries = v034Key ? (await (await caches.open(v034Key)).keys()).map(r => r.url) : [];
+                    return {
+                        supported: true,
+                        active: Boolean(reg.active),
+                        cacheKey: v034Key,
+                        cachedCount: entries.length,
+                        hasRelayWorkbench: entries.some(u => u.endsWith('/src/data/relayWorkbench.js')),
+                    };
                 }"""
             )
             assert sw_info.get("active") is True, f"SW not active: {sw_info}"
-            assert sw_info.get("cacheKey") == "ai-team-tower-v0.3.3-r1", f"Bad cache key: {sw_info}"
+            assert sw_info.get("cacheKey") == "ai-team-tower-v0.3.4-r1", f"Bad cache key: {sw_info}"
             assert sw_info.get("cachedCount") == 26, f"Expected 26 cached assets, got {sw_info}"
-            results.append((f"11. SW {sw_info['cacheKey']} cached {sw_info['cachedCount']} assets", "PASS"))
+            assert sw_info.get("hasRelayWorkbench") is True, f"relayWorkbench.js missing from SW cache: {sw_info}"
+
+            # Real browser old->new SW cache transition check: seed ai-team-tower-v0.3.3-r1 before SW registers
+            ctx_upgrade = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, locale="zh-TW")
+            page_upgrade = ctx_upgrade.new_page()
+            page_upgrade.route("https://api.github.com/**", handle_github_route)
+            page_upgrade.goto(f"{BASE_URL}manifest.webmanifest", wait_until="networkidle")
+            seeded = page_upgrade.evaluate(
+                """async () => {
+                    const oldCache = await caches.open('ai-team-tower-v0.3.3-r1');
+                    await oldCache.put('/index.html', new Response('old-v033'));
+                    return await caches.keys();
+                }"""
+            )
+            assert "ai-team-tower-v0.3.3-r1" in seeded, f"Failed to seed old cache: {seeded}"
+            page_upgrade.goto(BASE_URL, wait_until="networkidle")
+            page_upgrade.wait_for_selector("#tower-building", timeout=10000)
+            after_upgrade_keys = page_upgrade.evaluate(
+                """async () => {
+                    await navigator.serviceWorker.ready;
+                    return await caches.keys();
+                }"""
+            )
+            ctx_upgrade.close()
+            assert "ai-team-tower-v0.3.3-r1" not in after_upgrade_keys, f"Old v0.3.3-r1 cache not evicted: {after_upgrade_keys}"
+            assert "ai-team-tower-v0.3.4-r1" in after_upgrade_keys, f"New v0.3.4-r1 cache missing: {after_upgrade_keys}"
+            results.append((f"11. SW {sw_info['cacheKey']} cached {sw_info['cachedCount']} assets (incl. relayWorkbench.js) & evicted old v0.3.3-r1", "PASS"))
 
             # Check 12: P0 Real Relay Workbench panel & Codex standby / Cursor unconnected / Muse-Karina single-member UI
             page.locator("#nav-tab-tower").click()
