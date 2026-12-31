@@ -1792,11 +1792,93 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
   };
 }
 
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]);
+
+/**
+ * Pure zero-dependency FIPS 180-4 SHA-256 (UTF-8 -> lowercase 64-char hex),
+ * compatible identically with browser PWA and Node.js without `node:crypto`.
+ */
+export function sha256HexUtf8(input) {
+  const bytes = new TextEncoder().encode(typeof input === 'string' ? input : '');
+  const bitLen = bytes.length * 8;
+  const paddedLen = (((bytes.length + 9 + 63) >> 6) << 6);
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, '0')).join('');
+}
+
 /**
  * Fixed independently audited public Issue #11 evidence registry descriptors.
+ * - Pins exact raw body SHA-256 digest + exact created_at & updated_at verified from real GitHub GET.
  * - Includes historical FAIL (`8266770086` / `DYNAMIC-DISPATCH-02-R1`) so its task_id is permanently reserved/non-reusable.
- * - Comment body text is NEVER executed and NEVER parsed as arbitrary authorization; only exact verified
- *   ID / URL / repo / author_association / UTC bounds / required audit tokens are validated fail-closed.
+ * - Any edit (including token-preserving revocation/append), missing/changed timestamp, or caller-spoofed digest fails closed.
  */
 export const VERIFIED_ISSUE11_REGISTRY_SPEC = Object.freeze([
   Object.freeze({
@@ -1809,6 +1891,9 @@ export const VERIFIED_ISSUE11_REGISTRY_SPEC = Object.freeze([
     businessVerdict: 'PASS',
     independentReviewStatus: 'PASS',
     expectedSha: '60ea43a1f837d5e3c0a695e48485d035e42e668b',
+    expectedCreatedAt: '2026-12-31T22:12:28.000Z',
+    expectedUpdatedAt: '2026-12-31T22:12:28.000Z',
+    expectedBodySha256: '92c3ecea8a9647190c47236c68823fd627a51db997b4b7b955913939d37c3521',
     requiredBodyTokens: Object.freeze([
       'DYNAMIC-DISPATCH-01-RESULT',
       '60ea43a1f837d5e3c0a695e48485d035e42e668b',
@@ -1825,6 +1910,9 @@ export const VERIFIED_ISSUE11_REGISTRY_SPEC = Object.freeze([
     businessVerdict: 'FAIL',
     independentReviewStatus: 'FAIL',
     expectedSha: '85c50ae6374dc268a1ac49ed6aca0461a1ad69e2',
+    expectedCreatedAt: '2026-12-31T22:17:19.000Z',
+    expectedUpdatedAt: '2026-12-31T22:17:19.000Z',
+    expectedBodySha256: '1c4dbafc83b9601e2630b6c5c6a61d1f7666cc2d763b97ced98822c8fe6940cf',
     requiredBodyTokens: Object.freeze([
       'DYNAMIC-DISPATCH-02-R1',
       '85c50ae6374dc268a1ac49ed6aca0461a1ad69e2',
@@ -1841,6 +1929,9 @@ export const VERIFIED_ISSUE11_REGISTRY_SPEC = Object.freeze([
     businessVerdict: 'PASS',
     independentReviewStatus: 'PASS',
     expectedSha: '7ee65bfb2317ccb0fe3e889f14e29ac6223a9348',
+    expectedCreatedAt: '2026-12-31T22:23:28.000Z',
+    expectedUpdatedAt: '2026-12-31T22:23:28.000Z',
+    expectedBodySha256: 'fcf9964bdb866ca2b5df335ee9c8a6d2bbcb0d6436ce581958f09f9e60b24e44',
     requiredBodyTokens: Object.freeze([
       'DYNAMIC-DISPATCH-02-R2',
       '7ee65bfb2317ccb0fe3e889f14e29ac6223a9348',
@@ -1857,6 +1948,9 @@ export const VERIFIED_ISSUE11_REGISTRY_SPEC = Object.freeze([
     businessVerdict: 'PASS',
     independentReviewStatus: 'PASS',
     expectedSha: '7ee65bfb2317ccb0fe3e889f14e29ac6223a9348',
+    expectedCreatedAt: '2026-12-31T22:28:11.000Z',
+    expectedUpdatedAt: '2026-12-31T22:28:11.000Z',
+    expectedBodySha256: '8e37d7ab59110e08192152b0c55a17b2b8aec1cad0c532d782825c9e403fc829',
     requiredBodyTokens: Object.freeze([
       'DYNAMIC-DISPATCH-03-RESULT',
       '7ee65bfb2317ccb0fe3e889f14e29ac6223a9348',
@@ -1870,7 +1964,9 @@ const GITHUB_PUBLIC_API_ROOT = `https://api.github.com/repos/${DYNAMIC_GATE_ALLO
 /**
  * Pure fail-closed read-only registry snapshot builder from real GitHub branch & comment payloads.
  * - Verifies exact dev/tower-team-001 HEAD SHA, frozen main SHA, and all 4 fixed public Issue #11 comments
- *   (including historical FAIL 8266770086 so its task_id remains permanently non-reusable).
+ *   by computing exact SHA-256 over `raw.body` (NEVER trusting caller-supplied digests) and enforcing
+ *   exact pinned `created_at` & required `updated_at` (no fallback).
+ * - Preserves historical FAIL (`8266770086`) so its task_id remains permanently non-reusable.
  * - Never trusts caller-supplied JSON claims as authority, never executes comment text,
  *   and explicitly records shared-GitHub-account caveat (cannot cryptographically authenticate individual AI identity).
  */
@@ -1964,12 +2060,27 @@ export function buildReadOnlyGitHubRegistrySnapshot({
       );
     }
 
+    // Both created_at and updated_at are STRICTLY REQUIRED (no fallback!) and MUST exactly match pinned verified timestamps
+    if (typeof raw.created_at !== 'string' || typeof raw.updated_at !== 'string') {
+      return failAdapter(
+        'COMMENT_TIMESTAMP_MISSING',
+        `留言 #${spec.commentId} 缺少必填 created_at 或 updated_at（禁止缺欄回退），採 fail-closed 拒收`
+      );
+    }
     const createdMs = parseStrictOffsetIsoMs(raw.created_at);
-    const updatedMs = parseStrictOffsetIsoMs(raw.updated_at ?? raw.created_at);
+    const updatedMs = parseStrictOffsetIsoMs(raw.updated_at);
     if (!Number.isFinite(createdMs) || !Number.isFinite(updatedMs) || createdMs > updatedMs || updatedMs > fetchedMs) {
       return failAdapter(
         'INVALID_COMMENT_TIMESTAMPS',
-        `留言 #${spec.commentId} created_at／updated_at 缺失、無效或晚於觀測時間`
+        `留言 #${spec.commentId} created_at／updated_at 無效或晚於觀測時間`
+      );
+    }
+    const createdUtc = new Date(createdMs).toISOString();
+    const updatedUtc = new Date(updatedMs).toISOString();
+    if (createdUtc !== spec.expectedCreatedAt || updatedUtc !== spec.expectedUpdatedAt) {
+      return failAdapter(
+        'COMMENT_TIMESTAMP_MISMATCH',
+        `留言 #${spec.commentId} created_at／updated_at 與固定核對基準不符（偵測到時間改動），採 fail-closed 拒收`
       );
     }
 
@@ -1979,6 +2090,15 @@ export function buildReadOnlyGitHubRegistrySnapshot({
     }
     if (scanForSensitiveLeaks(body).length > 0) {
       return failAdapter('COMMENT_SENSITIVE_LEAK', `留言 #${spec.commentId} 含禁止公開敏感模式`);
+    }
+
+    // Compute exact SHA-256 over raw.body directly (NEVER trust any caller-provided digest field)
+    const computedBodySha256 = sha256HexUtf8(body);
+    if (computedBodySha256 !== spec.expectedBodySha256) {
+      return failAdapter(
+        'COMMENT_BODY_DIGEST_MISMATCH',
+        `留言 #${spec.commentId}（${spec.taskId}）原始內容 SHA-256 不符（偵測到改動／追加撤銷／錯 digest），採 fail-closed 拒收`
+      );
     }
     for (const token of spec.requiredBodyTokens) {
       if (!body.includes(token)) {
@@ -2006,8 +2126,9 @@ export function buildReadOnlyGitHubRegistrySnapshot({
       reviewed_sha: spec.expectedSha,
       evidence_comment_id: spec.commentId,
       evidence_url: expectedHtmlUrl,
-      github_created_at: new Date(createdMs).toISOString(),
-      github_updated_at: new Date(updatedMs).toISOString(),
+      evidence_body_sha256: computedBodySha256,
+      github_created_at: createdUtc,
+      github_updated_at: updatedUtc,
       github_author_association: String(raw.author_association).trim().toUpperCase(),
       github_app_slug: appSlug,
       shared_account_caveat: true
@@ -2017,7 +2138,7 @@ export function buildReadOnlyGitHubRegistrySnapshot({
   return {
     ok: true,
     code: 'REGISTRY_SNAPSHOT_BUILT',
-    reason: '已從公開 GitHub 分支與 4 則固定獨立驗收留言建構唯讀去敏 registry 快照（不含原子租約／不執行派工）',
+    reason: '已從公開 GitHub 分支與 4 則固定獨立驗收留言（含精確 SHA-256 與時間核對）建構唯讀去敏 registry 快照（不含原子租約／不執行派工）',
     pureReadOnlyAdapter: true,
     callerIdentityAuthenticated: false,
     sharedGithubAccountCaveat: '共用 GitHub 帳號（momentxd-byte）不等於各 AI 獨立身分認證',

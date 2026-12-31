@@ -15,6 +15,7 @@ import {
   DEFAULT_MIN_ENQUEUE_LEAD_SECONDS,
   MAX_REGISTRY_SNAPSHOT_AGE_SECONDS,
   VERIFIED_ISSUE11_REGISTRY_SPEC,
+  sha256HexUtf8,
   parseStrictOffsetIsoMs,
   evaluateDynamicDispatchEnqueueGate,
   buildReadOnlyGitHubRegistrySnapshot,
@@ -1396,6 +1397,17 @@ test('TOWER-TEAM-001 P0-9 (DYNAMIC-DISPATCH-04 Read-Only Registry Adapter Candid
   const MAIN_SHA = '0a289b3a883884ad2f5f2e2e48bac7a998c449cb';
   const FETCHED_AT = '2026-12-31T22:29:00Z';
 
+  const VERIFIED_BODY_BY_ID = {
+    8266680422: "【Dot｜DYNAMIC-DISPATCH-01-RESULT｜1/1 06:12 第一件業務交付已驗收（唯讀研究／原型）】Google 06:07:56 START / 06:09:15 DONE（79秒），Dot直接原對話讀回唯一7類結果，作者scratch Node exit0、原prototype七類合成案例符合；現行repo僅派工後事件門禁、入隊/提前量/去重鎖NOT RUN（不冒稱已實作）。Dot GitHub核main 0a289b3a883884ad2f5f2e2e48bac7a998c449cb、dev 60ea43a1f837d5e3c0a695e48485d035e42e668b相同，獨立按SHA取得relayWorkbench/relayLifecycle/whitelist/sanitizer/statusRules，實跑Node真實模組：acked即使雙字面PASS仍next=false，single PASS false、completed雙PASS true、expired false、Codex false、空seat false、列表dedup僅留一筆；另抓實際P1安全缺口：relayWorkbench.js L129–137 normalizeRole未知非空直接返回key，L159–186 assertSeatDispatchAllowed('unregistered-agent-test') 回 allowed:true（獨立実跑exit0，非真派工）。不得將該函式直接作為可執行業務授權；下一件純門禁必須明確許可清單/已驗證能力與任務類型，未知/未接入拒絕，Muse保持固定唯讀角色、Codex禁派；30秒只是作者原型測值，此輪實際準備最少需預留可量化安全margin，預設至少120秒、用戶可批准更嚴；不將純函式的record去重冒稱原子lease/fencing。第一件動態實際交付與獨立分析驗收PASS；目前真實動態平台/跨品牌兩件業務及正式版仍NOT RUN。下一步既有dev分支最小純函式與回歸測試，無環境副作用/不自動派單，不改main/部署/Trading/LINE/額外費用/Work/Codex。",
+    8266770086: "【Dot｜DYNAMIC-DISPATCH-02-R1｜1/1 06:17 作者交付／獨立驗收 FAIL（核心門禁）】Google 06:13:25 START / 06:16:23 DONE（178秒），候選 dev 85c50ae6374dc268a1ac49ed6aca0461a1ad69e2，真實GitHub讀回僅relayWorkbench.js和tests/tower_team_001_workbench.test.mjs；作者node 8/8、npm49/49 exit0。Dot同SHA實際Node獨立10案：合法初始、未知席位拒絕、4秒拒絕、在途重複拒絕及未知seat直接拒絕均符合；但下列安全負例皆實際 allowEnqueue:true/ENQUEUE_ALLOWED（exit0）：P1-A L1440–1447 candidate.now_at優先覆蓋可信options.nowAt（逾期實際時鐘被舊caller時間遮蔽，甚至可預設preflight）。P1-B L1421–1431 上一棒不存在registry也放行，矛盾pass+acked仍放行，純caller字面雙PASS/SHA/URL不是獨立交付。P1-C Muse標fixed_approved_version_readonly但scope='Modify code and deploy a new game'仍放行（L1230–1300僅字串隱私/席位檢核，不校驗精確固定操作repo/branch/讀取責務/實際授權）。P1-D L1325–1337相同task_id歷史expired仍允許，違反唯一ID不重派；L1290–1320 existingRecordsTrusted缺省仍接受空陣列，自報無證非權威。純函式無實際派工，以上未發生真實越權；R1交付有實證但門禁不能放行，整體FAIL。R2僅原2檔修正，可信時鐘明確從控制端傳入、拒caller矛盾/缺失、不以preflight預設；registry需權威adapter輸入的明確證據且依賴必唯一、角色及完整SHA/狀態相合，缺/矛盾拒（不宣稱純函式可以驗來源身分）；所有既有task_id不可重用；Muse精確允許固定main GET資料型態或直接禁此gate動態入口，不信type標籤/自然語言；候選不接真派工，無原子lease/fencing仍NOT RUN。保留已修子項及舊回歸。main凍結、零新增費用、不部署、不動Trading/LINE、不使用Work/Codex。",
+    8266879527: "【Dot｜DYNAMIC-DISPATCH-02-R2｜1/1 06:23 純門禁候選獨立PASS】Google START06:17:58 / DONE06:21:31（213秒），新dev SHA 7ee65bfb2317ccb0fe3e889f14e29ac6223a9348，真GitHub讀回同SHA、僅relayWorkbench.js/原測試檔；作者node8/8、npm49/49 exit0。Dot取得同SHA真實5模組，獨立Node18案exit0、0失敗，正向初始+有唯一前件ALLOW；R1五個錯誤放行俱拒：caller時鐘矛盾 CALLER_CLOCK_CONFLICT、缺前件 PREVIOUS_BATON_NOT_IN_REGISTRY、矛盾registry REGISTRY_DUPLICATE_OR_CONFLICTING_TASK_ID、Muse假fixed MUSE_FIXED_READONLY_ONLY_OUTSIDE_DYNAMIC_GATE、expired重用 TASK_ID_REUSE_FORBIDDEN。另未知席位、4秒、在途、缺可信clock、缺registry契約、錯SHA、錯repo、main、低提前量、未簽空表均拒，正向只pureDecisionOnly=true/executorWired=false；main 0a289b3a883884ad2f5f2e2e48bac7a998c449cb 再核未變。R2修補候選PASS，實際控制端身份/來源驗證、真實GitHub registry adapter與原子lease/fencing、transport接線、真人Android及正式版仍NOT RUN；純函式不能認證其caller證據真假，不接受文字boolean代替實際授權。下一階段先接可信權威來源的唯讀驗證、時效與精確分支/commit約束，將真實業務成果映射到Tower（不得以未證據假綠燈），不合併main/部署/費用/Work/Codex、不擴Muse授權。",
+    8266963182: "【Dot｜DYNAMIC-DISPATCH-03-RESULT｜1/1 06:27 真實證據來源查核 PASS／adapter 兩項缺口】\nGoogle 06:24:22 START / 06:25:25 DONE（63秒）；Dot 直接讀回交付並獨立核對 #8266680422（01 PASS，22:12:28Z）、#8266770086（02 R1 FAIL，22:17:19Z）、#8266879527（02 R2 PASS，22:23:28Z）實際 GitHub ID、URL、時間和作者，均相符。共同 GitHub 帳戶不等於各 AI 的個別身分證明。02-R2 同 SHA 7ee65bfb2317ccb0fe3e889f14e29ac6223a9348，Dot 實際函數獨立 7/7 診斷符合作者回報：正常純判斷可允許、未來快照／main／錯證據 ID／重複衝突拒收；但 12 小時舊快照、dev 分支配錯 SHA 仍允許（兩項 adapter 接合缺口，不能作為真派工放行）。任務03研究交付 PASS；live authenticated registry、atomic lease、executor wiring、正式部署仍 NOT RUN。下一步最小修正：可信時間有限 freshness、真實 dev HEAD 完整比對、歷史 FAIL 保留 uniqueness、讀取證據固定 ID/內容核對；不執行外部留言文字，不改 main、不部署、不新增費用。"
+  };
+
+  for (const spec of VERIFIED_ISSUE11_REGISTRY_SPEC) {
+    assert.equal(sha256HexUtf8(VERIFIED_BODY_BY_ID[spec.commentId]), spec.expectedBodySha256);
+  }
+
   const makeMockComment = (spec, createdAt) => ({
     id: spec.commentId,
     html_url: `https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-${spec.commentId}`,
@@ -1405,7 +1417,7 @@ test('TOWER-TEAM-001 P0-9 (DYNAMIC-DISPATCH-04 Read-Only Registry Adapter Candid
     author_association: 'OWNER',
     user: { login: 'momentxd-byte' },
     performed_via_github_app: { slug: 'chatgpt-codex-connector' },
-    body: `【Dot｜${spec.requiredBodyTokens.join('｜')}】`
+    body: VERIFIED_BODY_BY_ID[spec.commentId]
   });
 
   const CREATED_BY_ID = {
@@ -1615,7 +1627,7 @@ test('TOWER-TEAM-001 P0-9 (DYNAMIC-DISPATCH-04 Read-Only Registry Adapter Candid
   assert.equal(noContract.allowEnqueue, false);
   assert.equal(noContract.code, 'REGISTRY_CONTRACT_MISSING_OR_UNTRUSTED');
 
-  // 6. Fail-closed adapter checks: missing comment, tampered body token, untrusted author_association, wrong repo URL, future comment timestamp, HTTP error
+  // 6. Fail-closed adapter integrity checks (R2): missing comment, token-preserving revocation append, timestamp edit, missing updated_at, wrong/spoofed digest, untrusted author, wrong repo, HTTP error
   const missingComment = buildReadOnlyGitHubRegistrySnapshot({
     devBranchPayload: { name: 'dev/tower-team-001', commit: { sha: DEV_SHA } },
     mainBranchPayload: { name: 'main', commit: { sha: MAIN_SHA } },
@@ -1625,12 +1637,78 @@ test('TOWER-TEAM-001 P0-9 (DYNAMIC-DISPATCH-04 Read-Only Registry Adapter Candid
   assert.equal(missingComment.ok, false);
   assert.equal(missingComment.code, 'MISSING_REQUIRED_VERIFIED_COMMENT');
 
-  const tamperedBody = await fetchReadOnlyGitHubRegistrySnapshot({
-    fetchImpl: makeInjectedFetch({ commentOverrides: { 8266963182: { body: 'fake body without SHA' } } }).fetchImpl,
+  // 6A. Token-preserving revocation append (same updated_at -> digest mismatch; bumped updated_at -> timestamp mismatch)
+  const revocationSameTs = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: makeInjectedFetch({
+      commentOverrides: {
+        8266963182: {
+          body: `${VERIFIED_BODY_BY_ID[8266963182]}\nREVOCATION: The previous result must not be accepted; FAIL.`
+        }
+      }
+    }).fetchImpl,
     nowAt: FETCHED_AT
   });
-  assert.equal(tamperedBody.ok, false);
-  assert.equal(tamperedBody.code, 'COMMENT_CONTENT_TAMPERED_OR_MISMATCH');
+  assert.equal(revocationSameTs.ok, false);
+  assert.equal(revocationSameTs.code, 'COMMENT_BODY_DIGEST_MISMATCH');
+
+  const revocationUpdatedTs = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: makeInjectedFetch({
+      commentOverrides: {
+        8266963182: {
+          body: `${VERIFIED_BODY_BY_ID[8266963182]}\nREVOCATION: The previous result must not be accepted; FAIL.`,
+          updated_at: '2026-12-31T22:28:59Z'
+        }
+      }
+    }).fetchImpl,
+    nowAt: FETCHED_AT
+  });
+  assert.equal(revocationUpdatedTs.ok, false);
+  assert.equal(revocationUpdatedTs.code, 'COMMENT_TIMESTAMP_MISMATCH');
+
+  // 6B. Modified created_at or updated_at even with exact original body -> COMMENT_TIMESTAMP_MISMATCH
+  const modifiedUpdatedAt = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: makeInjectedFetch({
+      commentOverrides: { 8266879527: { updated_at: '2026-12-31T22:23:29Z' } }
+    }).fetchImpl,
+    nowAt: FETCHED_AT
+  });
+  assert.equal(modifiedUpdatedAt.ok, false);
+  assert.equal(modifiedUpdatedAt.code, 'COMMENT_TIMESTAMP_MISMATCH');
+
+  const modifiedCreatedAt = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: makeInjectedFetch({
+      commentOverrides: { 8266680422: { created_at: '2026-12-31T22:12:27Z' } }
+    }).fetchImpl,
+    nowAt: FETCHED_AT
+  });
+  assert.equal(modifiedCreatedAt.ok, false);
+  assert.equal(modifiedCreatedAt.code, 'COMMENT_TIMESTAMP_MISMATCH');
+
+  // 6C. Missing updated_at (must NOT fall back to created_at!) -> COMMENT_TIMESTAMP_MISSING
+  const missingUpdatedAt = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: makeInjectedFetch({
+      commentOverrides: { 8266963182: { updated_at: undefined } }
+    }).fetchImpl,
+    nowAt: FETCHED_AT
+  });
+  assert.equal(missingUpdatedAt.ok, false);
+  assert.equal(missingUpdatedAt.code, 'COMMENT_TIMESTAMP_MISSING');
+
+  // 6D. Wrong digest / caller-spoofed digest field on tampered body -> COMMENT_BODY_DIGEST_MISMATCH
+  const wrongOrSpoofedDigest = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: makeInjectedFetch({
+      commentOverrides: {
+        8266963182: {
+          body: 'fake body without SHA',
+          body_sha256: VERIFIED_ISSUE11_REGISTRY_SPEC[3].expectedBodySha256,
+          digest: VERIFIED_ISSUE11_REGISTRY_SPEC[3].expectedBodySha256
+        }
+      }
+    }).fetchImpl,
+    nowAt: FETCHED_AT
+  });
+  assert.equal(wrongOrSpoofedDigest.ok, false);
+  assert.equal(wrongOrSpoofedDigest.code, 'COMMENT_BODY_DIGEST_MISMATCH');
 
   const untrustedAuthor = await fetchReadOnlyGitHubRegistrySnapshot({
     fetchImpl: makeInjectedFetch({ commentOverrides: { 8266879527: { author_association: 'NONE' } } }).fetchImpl,
