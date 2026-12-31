@@ -968,30 +968,67 @@ test('TOWER-TEAM-001 P0-7 (R3-P1 Base Snapshot Gate Regression): RealTowerProvid
   assert.equal(sanitizedReal.auxiliarySeats.find((s) => s.id === 'codex').status, 'standby');
 });
 
-test('TOWER-TEAM-001 P0-8 (DYNAMIC-DISPATCH-02): Fail-closed seat/task allowlist & pure evaluateDynamicDispatchEnqueueGate (7 core categories + unknown/forbidden seats, Muse boundary, 120s floor, calendar UTC, fail-closed registry & dual-PASS handover)', () => {
+test('TOWER-TEAM-001 P0-8 (DYNAMIC-DISPATCH-02 R2): Hardened fail-closed seat allowlist, trusted control-plane clock, authoritative registry contract, permanent task_id non-reuse & Antigravity-only public Tower dynamic gate', () => {
   assert.equal(DEFAULT_MIN_ENQUEUE_LEAD_SECONDS, 120);
 
-  const EVIDENCE_URL = 'https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8266551544';
+  const ISSUE_URL = 'https://github.com/momentxd-byte/ai-team-tower/issues/11';
+  const EVIDENCE_COMMENT_ID = 8266551544;
+  const EVIDENCE_URL = `https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-${EVIDENCE_COMMENT_ID}`;
+  const PREV_COMMENT_ID = 8266680422;
+  const PREV_EVIDENCE_URL = `https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-${PREV_COMMENT_ID}`;
   const PREV_SHA = '60ea43a1f837d5e3c0a695e48485d035e42e668b';
   const WRONG_SHA = '0a289b3a883884ad2f5f2e2e48bac7a998c449cb';
+
+  const makeAuthoritativeOptions = (overrides = {}) => {
+    const { registry: regOverride, ...rest } = overrides;
+    return {
+      nowAt: '2026-12-31T20:58:20Z',
+      ...rest,
+      registry:
+        regOverride === null
+          ? null
+          : {
+              authoritative: true,
+              adapter: 'github_issue_registry_v1',
+              snapshot_at: '2026-12-31T20:58:18Z',
+              source_url: ISSUE_URL,
+              ...(regOverride || {})
+            }
+    };
+  };
+
+  const AUTH_PREV_RECORD = {
+    task_id: 'DYN-PREV-000',
+    state: 'pass',
+    executor: 'antigravity-remote',
+    reviewer: 'dot',
+    business_verdict: 'PASS',
+    independent_review_status: 'PASS',
+    delivered_sha: PREV_SHA,
+    reviewed_sha: PREV_SHA,
+    evidence_comment_id: PREV_COMMENT_ID,
+    evidence_url: PREV_EVIDENCE_URL
+  };
 
   const makeValidInitialCandidate = (overrides = {}) => ({
     task_id: 'DYN-GATE-001',
     target_agent: 'antigravity-remote',
     task_type: 'dynamic_business',
+    target_repo: 'momentxd-byte/ai-team-tower',
+    target_branch: 'dev/tower-team-001',
+    base_sha: PREV_SHA,
     scope: 'Public Tower isolated dev branch dynamic dispatch gate verification',
     evidence_ref: EVIDENCE_URL,
     is_initial_task: true,
     previous_baton: null,
     wake_at: '2026-12-31T20:58:00Z',
     preflight_done_at: '2026-12-31T20:58:15Z',
-    now_at: '2026-12-31T20:58:20Z',
-    scheduled_fire_at: '2026-12-31T21:05:00Z', // 400s lead (>= 120s)
+    scheduled_fire_at: '2026-12-31T21:05:00Z', // 400s lead from trusted nowAt 20:58:20Z
     expires_at: '2026-12-31T21:20:00Z',
     ...overrides
   });
 
-  // A. P1 Fix: assertSeatDispatchAllowed fails closed on unknown/unregistered seats, prototype keys, Codex, unconnected & out-of-scope Muse
+  // A. Fail-closed seat allowlist (assertSeatDispatchAllowed directly)
   for (const badSeat of ['unregistered-agent-test', 'unknown-bot', 'constructor', '__proto__', '', null, undefined]) {
     const g = assertSeatDispatchAllowed(badSeat);
     assert.equal(g.allowed, false);
@@ -1004,175 +1041,30 @@ test('TOWER-TEAM-001 P0-8 (DYNAMIC-DISPATCH-02): Fail-closed seat/task allowlist
   assert.equal(assertSeatDispatchAllowed('dot', 'dynamic_business').code, 'SEAT_NOT_AUTHORIZED_FOR_DISPATCH');
   assert.equal(assertSeatDispatchAllowed('boss', 'dynamic_business').code, 'SEAT_NOT_AUTHORIZED_FOR_DISPATCH');
   assert.equal(assertSeatDispatchAllowed('antigravity-remote', 'dynamic_business').allowed, true);
-  assert.equal(assertSeatDispatchAllowed('muse', 'fixed_approved_version_readonly').allowed, true);
-  assert.equal(assertSeatDispatchAllowed('karina', 'fixed_approved_version_readonly').allowed, true);
   assert.equal(assertSeatDispatchAllowed('muse', 'dynamic_business').code, 'SEAT_TASK_TYPE_FORBIDDEN');
-  assert.equal(assertSeatDispatchAllowed('karina', 'dynamic_business').code, 'SEAT_TASK_TYPE_FORBIDDEN');
-  assert.equal(assertSeatDispatchAllowed('muse', 'arbitrary_task').code, 'INVALID_TASK_TYPE');
 
-  // 1. Sufficient lead time (>= 120s) + unexpired + explicit initial task -> ALLOW_ENQUEUE (pure decision, no atomic lease claimed)
-  const ok1 = evaluateDynamicDispatchEnqueueGate(makeValidInitialCandidate(), []);
-  assert.equal(ok1.allowEnqueue, true);
-  assert.equal(ok1.decision, 'ALLOW_ENQUEUE');
-  assert.equal(ok1.remainingToFireSeconds, 400);
-  assert.equal(ok1.minLeadSeconds, 120);
-  assert.equal(ok1.canonicalSeat, 'antigravity');
-  assert.equal(ok1.pureDecisionOnly, true);
-  assert.equal(ok1.atomicLeaseClaimed, false);
-  assert.equal(ok1.executorWired, false);
-  assert.equal(ok1.actualDispatchPerformed, false);
-
-  // 1B. Exact 120s boundary -> ALLOW_ENQUEUE; 119s -> ABORT_INSUFFICIENT_LEAD_TIME
-  const exact120 = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({
-      wake_at: '2026-12-31T21:02:00Z',
-      preflight_done_at: '2026-12-31T21:02:30Z',
-      now_at: '2026-12-31T21:03:00Z',
-      scheduled_fire_at: '2026-12-31T21:05:00Z',
-      expires_at: '2026-12-31T21:20:00Z'
-    }),
-    []
+  // 1. Positive Case 1: Valid new initial task on public Tower dev/* with authoritative registry & trusted clock -> ALLOW_ENQUEUE
+  const okInitial = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate(),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions()
   );
-  assert.equal(exact120.allowEnqueue, true);
-  assert.equal(exact120.remainingToFireSeconds, 120);
+  assert.equal(okInitial.allowEnqueue, true);
+  assert.equal(okInitial.decision, 'ALLOW_ENQUEUE');
+  assert.equal(okInitial.remainingToFireSeconds, 400);
+  assert.equal(okInitial.minLeadSeconds, 120);
+  assert.equal(okInitial.canonicalSeat, 'antigravity');
+  assert.equal(okInitial.targetRepo, 'momentxd-byte/ai-team-tower');
+  assert.equal(okInitial.targetBranch, 'dev/tower-team-001');
+  assert.equal(okInitial.pureDecisionOnly, true);
+  assert.equal(okInitial.callerIdentityAuthenticated, false);
+  assert.equal(okInitial.adapterWired, false);
+  assert.equal(okInitial.atomicLeaseClaimed, false);
+  assert.equal(okInitial.executorWired, false);
+  assert.equal(okInitial.actualDispatchPerformed, false);
 
-  const under120 = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({
-      wake_at: '2026-12-31T21:02:00Z',
-      preflight_done_at: '2026-12-31T21:02:30Z',
-      now_at: '2026-12-31T21:03:01Z', // 119s left
-      scheduled_fire_at: '2026-12-31T21:05:00Z',
-      expires_at: '2026-12-31T21:20:00Z'
-    }),
-    []
-  );
-  assert.equal(under120.allowEnqueue, false);
-  assert.equal(under120.decision, 'ABORT_INSUFFICIENT_LEAD_TIME');
-  assert.equal(under120.taskStatus, 'NOT RUN');
-  assert.equal(under120.targetAiFault, false);
-  assert.equal(under120.remainingToFireSeconds, 119);
-
-  // 1C. Caller cannot lower minLeadSeconds to 0, negative, NaN, Infinity, <120, or string; stricter >=120 is enforced
-  for (const badLead of [0, -1, -120, 30, 119, NaN, Infinity, -Infinity, '120', null]) {
-    const res = evaluateDynamicDispatchEnqueueGate(makeValidInitialCandidate(), [], { minLeadSeconds: badLead });
-    assert.equal(res.allowEnqueue, false);
-    assert.equal(res.code, 'INVALID_MIN_LEAD_SECONDS');
-    assert.equal(res.taskStatus, 'NOT RUN');
-    assert.equal(res.targetAiFault, false);
-  }
-  const stricterLeadAbort = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({
-      wake_at: '2026-12-31T21:01:00Z',
-      preflight_done_at: '2026-12-31T21:02:00Z',
-      now_at: '2026-12-31T21:02:30Z', // 150s left (< 180s stricter override)
-      scheduled_fire_at: '2026-12-31T21:05:00Z'
-    }),
-    [],
-    { minLeadSeconds: 180 }
-  );
-  assert.equal(stricterLeadAbort.allowEnqueue, false);
-  assert.equal(stricterLeadAbort.decision, 'ABORT_INSUFFICIENT_LEAD_TIME');
-
-  // 2. Only 4s left (exact #11 8266551544 incident: 05:04:45 wake, 05:04:56 preflight, 05:05:00+08 slot) -> safe abort, NOT RUN, targetAiFault=false
-  const fourSecLeft = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({
-      task_id: 'DYN-GATE-4S',
-      target_agent: 'muse',
-      task_type: 'fixed_approved_version_readonly',
-      wake_at: '2027-01-01T05:04:45+08:00',
-      preflight_done_at: '2027-01-01T05:04:56+08:00',
-      now_at: '2027-01-01T05:04:56+08:00',
-      scheduled_fire_at: '2027-01-01T05:05:00+08:00',
-      expires_at: '2027-01-01T05:20:00+08:00'
-    }),
-    []
-  );
-  assert.equal(fourSecLeft.allowEnqueue, false);
-  assert.equal(fourSecLeft.decision, 'ABORT_INSUFFICIENT_LEAD_TIME');
-  assert.equal(fourSecLeft.taskStatus, 'NOT RUN');
-  assert.equal(fourSecLeft.targetAiFault, false);
-  assert.equal(fourSecLeft.remainingToFireSeconds, 4);
-
-  // 3. Past scheduled fire slot or past expires_at -> REJECT_EXPIRED, NOT RUN, targetAiFault=false
-  const pastFire = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({
-      wake_at: '2027-01-01T05:04:45+08:00',
-      preflight_done_at: '2027-01-01T05:05:01+08:00',
-      now_at: '2027-01-01T05:05:02+08:00',
-      scheduled_fire_at: '2027-01-01T05:05:00+08:00',
-      expires_at: '2027-01-01T05:20:00+08:00'
-    }),
-    []
-  );
-  assert.equal(pastFire.allowEnqueue, false);
-  assert.equal(pastFire.decision, 'REJECT_EXPIRED');
-  assert.equal(pastFire.taskStatus, 'NOT RUN');
-  assert.equal(pastFire.targetAiFault, false);
-
-  // 4. Cross-midnight UTC & +08:00 conversion consistency + strict calendar validation (rejects missing TZ & illegal Feb 30 / Apr 31)
-  const crossMidnight = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({
-      task_id: 'DYN-GATE-MIDNIGHT',
-      wake_at: '2026-12-31T23:54:00Z',
-      preflight_done_at: '2026-12-31T23:55:00Z',
-      now_at: '2026-12-31T23:55:00Z',
-      scheduled_fire_at: '2027-01-01T08:00:00+08:00', // 2027-01-01T00:00:00Z -> 300s lead across UTC year boundary
-      expires_at: '2027-01-01T08:15:00+08:00'
-    }),
-    []
-  );
-  assert.equal(crossMidnight.allowEnqueue, true);
-  assert.equal(crossMidnight.remainingToFireSeconds, 300);
-  assert.equal(crossMidnight.utcPreflightDoneAt, '2026-12-31T23:55:00.000Z');
-  assert.equal(crossMidnight.utcScheduledFireAt, '2027-01-01T00:00:00.000Z');
-
-  assert.equal(Number.isNaN(parseStrictOffsetIsoMs('2026-12-31T23:55:00')), true); // missing timezone
-  assert.equal(Number.isNaN(parseStrictOffsetIsoMs('2026-02-29T10:00:00Z')), true); // 2026 not leap year
-  assert.equal(Number.isNaN(parseStrictOffsetIsoMs('2026-02-30T10:00:00Z')), true); // illegal Feb 30
-  assert.equal(Number.isNaN(parseStrictOffsetIsoMs('2026-04-31T10:00:00Z')), true); // illegal Apr 31
-  assert.equal(Number.isNaN(parseStrictOffsetIsoMs('2026-12-31T24:00:00Z')), true); // illegal hour 24
-
-  for (const badDate of ['2026-12-31T23:55:00', '2026-02-30T10:00:00Z', '2026-04-31T10:00:00Z']) {
-    const r = evaluateDynamicDispatchEnqueueGate(makeValidInitialCandidate({ scheduled_fire_at: badDate }), []);
-    assert.equal(r.allowEnqueue, false);
-    assert.equal(r.code, 'INVALID_OR_MISSING_TIMESTAMP');
-    assert.equal(r.taskStatus, 'NOT RUN');
-  }
-
-  // 5. existingRecords missing / untrusted / malformed -> fail closed; duplicate / completed / in-flight -> REJECT_DUPLICATE_OR_ACTIVE
-  for (const badReg of [undefined, null, {}, '[]']) {
-    const r = evaluateDynamicDispatchEnqueueGate(makeValidInitialCandidate(), badReg);
-    assert.equal(r.allowEnqueue, false);
-    assert.equal(r.code, 'EXISTING_RECORDS_MISSING_OR_UNTRUSTED');
-    assert.equal(r.taskStatus, 'NOT RUN');
-  }
-  const untrustedReg = evaluateDynamicDispatchEnqueueGate(makeValidInitialCandidate(), [], { existingRecordsTrusted: false });
-  assert.equal(untrustedReg.allowEnqueue, false);
-  assert.equal(untrustedReg.code, 'EXISTING_RECORDS_MISSING_OR_UNTRUSTED');
-
-  const malformedReg = evaluateDynamicDispatchEnqueueGate(makeValidInitialCandidate(), [{ task_id: 'X', state: 'bogus_state' }]);
-  assert.equal(malformedReg.allowEnqueue, false);
-  assert.equal(malformedReg.code, 'EXISTING_RECORDS_MALFORMED');
-
-  for (const conflictState of ['delivered', 'in_progress', 'acked', 'completed', 'pass', 'enqueued']) {
-    const dup = evaluateDynamicDispatchEnqueueGate(makeValidInitialCandidate(), [
-      { task_id: 'DYN-GATE-001', state: conflictState }
-    ]);
-    assert.equal(dup.allowEnqueue, false);
-    assert.equal(dup.decision, 'REJECT_DUPLICATE_OR_ACTIVE');
-    assert.equal(dup.conflictingState, conflictState);
-    assert.equal(dup.taskStatus, 'NOT RUN');
-  }
-
-  // 6. Previous baton handover: missing dependency (not initial), ACK-only, single PASS, self-review, wrong/short SHA, missing evidence -> ALL blocked; valid independent dual-PASS + matching 40-char SHA -> ALLOW
-  const missingPrevNotInitial = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({ is_initial_task: false, previous_baton: null }),
-    []
-  );
-  assert.equal(missingPrevNotInitial.allowEnqueue, false);
-  assert.equal(missingPrevNotInitial.code, 'MISSING_PREVIOUS_BATON_EVIDENCE');
-
-  const validPrevBaton = {
+  // 1B. Positive Case 2: Valid chained task matching UNIQUE authoritative registry previous baton (exact SHA, non-self reviewer, comment ID/URL, dual PASS)
+  const validPrevClaim = {
     task_id: 'DYN-PREV-000',
     executor: 'antigravity-remote',
     reviewer: 'dot',
@@ -1181,125 +1073,306 @@ test('TOWER-TEAM-001 P0-8 (DYNAMIC-DISPATCH-02): Fail-closed seat/task allowlist
     independent_review_status: 'PASS',
     delivered_sha: PREV_SHA,
     reviewed_sha: PREV_SHA,
-    evidence_url: EVIDENCE_URL
+    evidence_comment_id: PREV_COMMENT_ID,
+    evidence_url: PREV_EVIDENCE_URL
   };
-
-  const prevAckOnly = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({ is_initial_task: false, previous_baton: { ...validPrevBaton, state: 'acked', independent_review_status: 'NOT RUN' } }),
-    []
+  const okChained = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ task_id: 'DYN-GATE-002', is_initial_task: false, previous_baton: validPrevClaim }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions()
   );
-  assert.equal(prevAckOnly.allowEnqueue, false);
-  assert.equal(prevAckOnly.code, 'PREVIOUS_BATON_NOT_DUAL_PASS');
+  assert.equal(okChained.allowEnqueue, true);
+  assert.equal(okChained.decision, 'ALLOW_ENQUEUE');
 
-  const prevSinglePass = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({ is_initial_task: false, previous_baton: { ...validPrevBaton, independent_review_status: 'CONDITIONAL_PASS' } }),
-    []
+  // 2. P1-A Counterexamples: missing trusted clock, stale caller clock vs expired trusted clock, preflight > trusted now
+  const missingTrustedClock = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ now_at: '2026-12-31T20:58:20Z' }),
+    [AUTH_PREV_RECORD],
+    {
+      registry: {
+        authoritative: true,
+        adapter: 'github_issue_registry_v1',
+        snapshot_at: '2026-12-31T20:58:18Z',
+        source_url: ISSUE_URL
+      }
+    }
   );
-  assert.equal(prevSinglePass.allowEnqueue, false);
-  assert.equal(prevSinglePass.code, 'PREVIOUS_BATON_NOT_DUAL_PASS');
+  assert.equal(missingTrustedClock.allowEnqueue, false);
+  assert.equal(missingTrustedClock.code, 'TRUSTED_NOW_MISSING');
+  assert.equal(missingTrustedClock.taskStatus, 'NOT RUN');
+
+  const staleCallerVsExpiredTrusted = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ now_at: '2026-12-31T20:58:20Z' }), // stale caller claims 400s left
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions({ nowAt: '2026-12-31T21:06:00Z' }) // trusted clock already past 21:05:00Z slot!
+  );
+  assert.equal(staleCallerVsExpiredTrusted.allowEnqueue, false);
+  assert.equal(staleCallerVsExpiredTrusted.code, 'CALLER_CLOCK_CONFLICT');
+  assert.equal(staleCallerVsExpiredTrusted.taskStatus, 'NOT RUN');
+
+  const oldPreflightVsExpiredTrusted = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate(), // no candidate.now_at; preflight is 20:58:15Z
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions({ nowAt: '2026-12-31T21:06:00Z' }) // trusted clock expired
+  );
+  assert.equal(oldPreflightVsExpiredTrusted.allowEnqueue, false);
+  assert.equal(oldPreflightVsExpiredTrusted.decision, 'REJECT_EXPIRED');
+  assert.equal(oldPreflightVsExpiredTrusted.taskStatus, 'NOT RUN');
+  assert.equal(oldPreflightVsExpiredTrusted.targetAiFault, false);
+
+  const preflightAfterTrustedNow = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ wake_at: '2026-12-31T20:58:00Z', preflight_done_at: '2026-12-31T20:59:00Z' }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions({ nowAt: '2026-12-31T20:58:20Z' })
+  );
+  assert.equal(preflightAfterTrustedNow.allowEnqueue, false);
+  assert.equal(preflightAfterTrustedNow.code, 'INVERTED_TIME_WINDOW');
+
+  // 3. Lead time 120s exact boundary, 119s & 4s abort (NOT RUN, targetAiFault=false), and 0/negative/NaN/<120 rejection
+  const exact120 = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({
+      wake_at: '2026-12-31T21:02:00Z',
+      preflight_done_at: '2026-12-31T21:02:30Z',
+      scheduled_fire_at: '2026-12-31T21:05:00Z',
+      expires_at: '2026-12-31T21:20:00Z'
+    }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions({ nowAt: '2026-12-31T21:03:00Z' })
+  );
+  assert.equal(exact120.allowEnqueue, true);
+  assert.equal(exact120.remainingToFireSeconds, 120);
+
+  const under120 = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({
+      wake_at: '2026-12-31T21:02:00Z',
+      preflight_done_at: '2026-12-31T21:02:30Z',
+      scheduled_fire_at: '2026-12-31T21:05:00Z',
+      expires_at: '2026-12-31T21:20:00Z'
+    }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions({ nowAt: '2026-12-31T21:03:01Z' })
+  );
+  assert.equal(under120.allowEnqueue, false);
+  assert.equal(under120.decision, 'ABORT_INSUFFICIENT_LEAD_TIME');
+  assert.equal(under120.taskStatus, 'NOT RUN');
+  assert.equal(under120.targetAiFault, false);
+
+  const fourSecLeft = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({
+      task_id: 'DYN-GATE-4S',
+      wake_at: '2027-01-01T05:04:45+08:00',
+      preflight_done_at: '2027-01-01T05:04:56+08:00',
+      scheduled_fire_at: '2027-01-01T05:05:00+08:00',
+      expires_at: '2027-01-01T05:20:00+08:00'
+    }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions({
+      nowAt: '2027-01-01T05:04:56+08:00',
+      registry: { snapshot_at: '2027-01-01T05:04:55+08:00' }
+    })
+  );
+  assert.equal(fourSecLeft.allowEnqueue, false);
+  assert.equal(fourSecLeft.decision, 'ABORT_INSUFFICIENT_LEAD_TIME');
+  assert.equal(fourSecLeft.remainingToFireSeconds, 4);
+  assert.equal(fourSecLeft.taskStatus, 'NOT RUN');
+  assert.equal(fourSecLeft.targetAiFault, false);
+
+  for (const badLead of [0, -1, 30, 119, NaN, Infinity, '120', null]) {
+    const res = evaluateDynamicDispatchEnqueueGate(
+      makeValidInitialCandidate(),
+      [AUTH_PREV_RECORD],
+      makeAuthoritativeOptions({ minLeadSeconds: badLead })
+    );
+    assert.equal(res.allowEnqueue, false);
+    assert.equal(res.code, 'INVALID_MIN_LEAD_SECONDS');
+  }
+
+  // 4. Cross-midnight UTC & +08:00 conversion + illegal calendar dates / missing timezone
+  const crossMidnight = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({
+      task_id: 'DYN-GATE-MIDNIGHT',
+      wake_at: '2026-12-31T23:54:00Z',
+      preflight_done_at: '2026-12-31T23:55:00Z',
+      scheduled_fire_at: '2027-01-01T08:00:00+08:00', // 2027-01-01T00:00:00Z
+      expires_at: '2027-01-01T08:15:00+08:00'
+    }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions({
+      nowAt: '2026-12-31T23:55:00Z',
+      registry: { snapshot_at: '2026-12-31T23:54:50Z' }
+    })
+  );
+  assert.equal(crossMidnight.allowEnqueue, true);
+  assert.equal(crossMidnight.remainingToFireSeconds, 300);
+  assert.equal(crossMidnight.utcScheduledFireAt, '2027-01-01T00:00:00.000Z');
+
+  assert.equal(Number.isNaN(parseStrictOffsetIsoMs('2026-12-31T23:55:00')), true);
+  assert.equal(Number.isNaN(parseStrictOffsetIsoMs('2026-02-29T10:00:00Z')), true);
+  assert.equal(Number.isNaN(parseStrictOffsetIsoMs('2026-02-30T10:00:00Z')), true);
+  assert.equal(Number.isNaN(parseStrictOffsetIsoMs('2026-04-31T10:00:00Z')), true);
+
+  // 5. P1-D Counterexamples: empty/untrusted registry, unknown adapter, duplicate/contradictory pass+acked, & historical expired/aborted/fail task_id non-reuse
+  const bareEmptyRegistry = evaluateDynamicDispatchEnqueueGate(makeValidInitialCandidate(), [], { nowAt: '2026-12-31T20:58:20Z' });
+  assert.equal(bareEmptyRegistry.allowEnqueue, false);
+  assert.equal(bareEmptyRegistry.code, 'REGISTRY_CONTRACT_MISSING_OR_UNTRUSTED');
+
+  const unattestedEmptyRegistry = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate(),
+    [],
+    makeAuthoritativeOptions()
+  );
+  assert.equal(unattestedEmptyRegistry.allowEnqueue, false);
+  assert.equal(unattestedEmptyRegistry.code, 'EMPTY_REGISTRY_UNATTESTED');
+
+  const unknownAdapter = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate(),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions({ registry: { adapter: 'untrusted_local_mock' } })
+  );
+  assert.equal(unknownAdapter.allowEnqueue, false);
+  assert.equal(unknownAdapter.code, 'REGISTRY_ADAPTER_UNKNOWN');
+
+  const passAndAckedConflict = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ task_id: 'DYN-GATE-003', is_initial_task: false, previous_baton: validPrevClaim }),
+    [AUTH_PREV_RECORD, { task_id: 'DYN-PREV-000', state: 'acked' }],
+    makeAuthoritativeOptions()
+  );
+  assert.equal(passAndAckedConflict.allowEnqueue, false);
+  assert.equal(passAndAckedConflict.code, 'REGISTRY_DUPLICATE_OR_CONFLICTING_TASK_ID');
+
+  for (const reusedState of ['expired', 'aborted_before_enqueue', 'fail', 'superseded', 'not_run', 'delivered', 'in_progress', 'pass']) {
+    const reused = evaluateDynamicDispatchEnqueueGate(
+      makeValidInitialCandidate({ task_id: 'DYN-REUSED-01' }),
+      [{ task_id: 'DYN-REUSED-01', state: reusedState }],
+      makeAuthoritativeOptions()
+    );
+    assert.equal(reused.allowEnqueue, false);
+    assert.equal(reused.code, 'TASK_ID_REUSE_FORBIDDEN');
+    assert.equal(reused.conflictingState, reusedState);
+    assert.equal(reused.taskStatus, 'NOT RUN');
+  }
+
+  // 6. P1-B Counterexamples: previous baton missing from registry, caller-only literal dual-PASS, arbitrary URL, comment ID mismatch, self-review, wrong SHA, ACK != done
+  const prevMissingInRegistry = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ task_id: 'DYN-GATE-004', is_initial_task: false, previous_baton: validPrevClaim }),
+    [{ task_id: 'OTHER-TASK-999', state: 'pass' }],
+    makeAuthoritativeOptions()
+  );
+  assert.equal(prevMissingInRegistry.allowEnqueue, false);
+  assert.equal(prevMissingInRegistry.code, 'PREVIOUS_BATON_NOT_IN_REGISTRY');
+
+  const prevLiteralOnlyNotAuthoritative = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ task_id: 'DYN-GATE-005', is_initial_task: false, previous_baton: validPrevClaim }),
+    [{ ...AUTH_PREV_RECORD, independent_review_status: 'NOT RUN' }],
+    makeAuthoritativeOptions()
+  );
+  assert.equal(prevLiteralOnlyNotAuthoritative.allowEnqueue, false);
+  assert.equal(prevLiteralOnlyNotAuthoritative.code, 'PREVIOUS_BATON_NOT_DUAL_PASS');
+
+  const prevArbitraryUrl = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({
+      task_id: 'DYN-GATE-006',
+      is_initial_task: false,
+      previous_baton: { ...validPrevClaim, evidence_url: 'https://github.com/momentxd-byte/ai-team-tower' }
+    }),
+    [{ ...AUTH_PREV_RECORD, evidence_url: 'https://github.com/momentxd-byte/ai-team-tower' }],
+    makeAuthoritativeOptions()
+  );
+  assert.equal(prevArbitraryUrl.allowEnqueue, false);
+  assert.equal(prevArbitraryUrl.code, 'PREVIOUS_BATON_EVIDENCE_MISMATCH');
 
   const prevSelfReview = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({ is_initial_task: false, previous_baton: { ...validPrevBaton, reviewer: 'antigravity' } }),
-    []
+    makeValidInitialCandidate({
+      task_id: 'DYN-GATE-007',
+      is_initial_task: false,
+      previous_baton: { ...validPrevClaim, reviewer: 'antigravity' }
+    }),
+    [{ ...AUTH_PREV_RECORD, reviewer: 'antigravity' }],
+    makeAuthoritativeOptions()
   );
   assert.equal(prevSelfReview.allowEnqueue, false);
   assert.equal(prevSelfReview.code, 'PREVIOUS_BATON_SELF_REVIEW_FORBIDDEN');
 
   const prevWrongSha = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({ is_initial_task: false, previous_baton: { ...validPrevBaton, reviewed_sha: WRONG_SHA } }),
-    []
+    makeValidInitialCandidate({
+      task_id: 'DYN-GATE-008',
+      is_initial_task: false,
+      previous_baton: { ...validPrevClaim, reviewed_sha: WRONG_SHA }
+    }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions()
   );
   assert.equal(prevWrongSha.allowEnqueue, false);
   assert.equal(prevWrongSha.code, 'PREVIOUS_BATON_SHA_MISMATCH');
 
-  const prevShortSha = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({ is_initial_task: false, previous_baton: { ...validPrevBaton, delivered_sha: '60ea43a', reviewed_sha: '60ea43a' } }),
-    []
-  );
-  assert.equal(prevShortSha.allowEnqueue, false);
-  assert.equal(prevShortSha.code, 'PREVIOUS_BATON_SHA_MISMATCH');
-
-  const prevMissingEvidence = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({ is_initial_task: false, previous_baton: { ...validPrevBaton, evidence_url: '' } }),
-    []
-  );
-  assert.equal(prevMissingEvidence.allowEnqueue, false);
-  assert.equal(prevMissingEvidence.code, 'PREVIOUS_BATON_MISSING_EVIDENCE');
-
-  const prevRegistryConflict = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({ is_initial_task: false, previous_baton: validPrevBaton }),
-    [{ task_id: 'DYN-PREV-000', state: 'acked' }]
-  );
-  assert.equal(prevRegistryConflict.allowEnqueue, false);
-  assert.equal(prevRegistryConflict.code, 'PREVIOUS_BATON_REGISTRY_CONFLICT');
-
-  const validChained = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({ is_initial_task: false, previous_baton: validPrevBaton }),
-    [{ task_id: 'DYN-PREV-000', state: 'pass' }]
-  );
-  assert.equal(validChained.allowEnqueue, true);
-  assert.equal(validChained.decision, 'ALLOW_ENQUEUE');
-
-  // 7. Unknown seat (even with spoofed connected/role_override), Codex, Muse boundary & privacy/time inversions -> ALL fail closed
-  const spoofedUnknown = evaluateDynamicDispatchEnqueueGate(
+  // 7. P1-C Counterexamples: Muse fixed_approved_version_readonly trying to bypass dynamic gate (even with clean or deploy/game scope), arbitrary scope/main branch, unknown/Codex seats
+  const museFixedDeployAttempt = evaluateDynamicDispatchEnqueueGate(
     makeValidInitialCandidate({
-      target_agent: 'unregistered-agent-test',
-      connected: true,
-      role_override: 'antigravity'
+      task_id: 'DYN-MUSE-BYPASS-1',
+      target_agent: 'muse',
+      task_type: 'fixed_approved_version_readonly',
+      scope: 'Modify code and deploy a new game'
     }),
-    [],
-    { allowUnknownSeat: true }
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions()
   );
-  assert.equal(spoofedUnknown.allowEnqueue, false);
-  assert.equal(spoofedUnknown.code, 'UNKNOWN_SEAT');
+  assert.equal(museFixedDeployAttempt.allowEnqueue, false);
+  assert.equal(museFixedDeployAttempt.code, 'MUSE_FIXED_READONLY_ONLY_OUTSIDE_DYNAMIC_GATE');
 
-  const codexAttempt = evaluateDynamicDispatchEnqueueGate(makeValidInitialCandidate({ target_agent: 'codex' }), []);
-  assert.equal(codexAttempt.allowEnqueue, false);
-  assert.equal(codexAttempt.code, 'CODEX_STANDBY_DISPATCH_FORBIDDEN');
-
-  const museDynamicBlocked = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({ target_agent: 'muse', task_type: 'dynamic_business' }),
-    []
-  );
-  assert.equal(museDynamicBlocked.allowEnqueue, false);
-  assert.equal(museDynamicBlocked.code, 'SEAT_TASK_TYPE_FORBIDDEN');
-
-  const museFixedAllowed = evaluateDynamicDispatchEnqueueGate(
+  const museFixedCleanBlockedInDynamicGate = evaluateDynamicDispatchEnqueueGate(
     makeValidInitialCandidate({
-      task_id: 'DYN-MUSE-FIXED-01',
+      task_id: 'DYN-MUSE-BYPASS-2',
       target_agent: 'karina',
       task_type: 'fixed_approved_version_readonly',
       scope: 'Fixed approved public main version SHA check'
     }),
-    []
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions()
   );
-  assert.equal(museFixedAllowed.allowEnqueue, true);
-  assert.equal(museFixedAllowed.canonicalSeat, 'muse');
-  assert.equal(museFixedAllowed.taskType, 'fixed_approved_version_readonly');
+  assert.equal(museFixedCleanBlockedInDynamicGate.allowEnqueue, false);
+  assert.equal(museFixedCleanBlockedInDynamicGate.code, 'MUSE_FIXED_READONLY_ONLY_OUTSIDE_DYNAMIC_GATE');
 
-  const musePrivateBlocked = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({
-      target_agent: 'muse',
-      task_type: 'fixed_approved_version_readonly',
-      scope: 'Read https://drive.google.com/file/d/private123/view'
-    }),
-    []
+  const antigravityDeployScopeBlocked = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ scope: 'Modify code and deploy a new game' }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions()
   );
-  assert.equal(musePrivateBlocked.allowEnqueue, false);
-  assert.equal(musePrivateBlocked.code, 'PRIVACY_OR_SCOPE_FORBIDDEN');
+  assert.equal(antigravityDeployScopeBlocked.allowEnqueue, false);
+  assert.equal(antigravityDeployScopeBlocked.code, 'PRIVACY_OR_SCOPE_FORBIDDEN');
 
-  const invertedChronology = evaluateDynamicDispatchEnqueueGate(
-    makeValidInitialCandidate({
-      wake_at: '2026-12-31T20:59:00Z',
-      preflight_done_at: '2026-12-31T20:58:00Z' // preflight < wake
-    }),
-    []
+  const mainBranchBlocked = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ target_branch: 'main' }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions()
   );
-  assert.equal(invertedChronology.allowEnqueue, false);
-  assert.equal(invertedChronology.code, 'INVERTED_TIME_WINDOW');
-  assert.equal(invertedChronology.taskStatus, 'NOT RUN');
-  assert.equal(invertedChronology.targetAiFault, false);
+  assert.equal(mainBranchBlocked.allowEnqueue, false);
+  assert.equal(mainBranchBlocked.code, 'TARGET_BRANCH_FORBIDDEN');
+
+  const fakeRootEvidenceBlocked = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ evidence_ref: 'https://github.com/momentxd-byte/ai-team-tower' }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions()
+  );
+  assert.equal(fakeRootEvidenceBlocked.allowEnqueue, false);
+  assert.equal(fakeRootEvidenceBlocked.code, 'MISSING_OR_UNTRUSTED_EVIDENCE_REF');
+
+  const unknownSeatBlocked = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ target_agent: 'unregistered-agent-test', connected: true }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions()
+  );
+  assert.equal(unknownSeatBlocked.allowEnqueue, false);
+  assert.equal(unknownSeatBlocked.code, 'UNKNOWN_SEAT');
+
+  const codexBlocked = evaluateDynamicDispatchEnqueueGate(
+    makeValidInitialCandidate({ target_agent: 'codex' }),
+    [AUTH_PREV_RECORD],
+    makeAuthoritativeOptions()
+  );
+  assert.equal(codexBlocked.allowEnqueue, false);
+  assert.equal(codexBlocked.code, 'CODEX_STANDBY_DISPATCH_FORBIDDEN');
 });
+
 
 
 

@@ -1069,12 +1069,24 @@ export function buildWorkbenchSummary(tasks = [], floors = [], fetchedAtIso = nu
 
 export const DEFAULT_MIN_ENQUEUE_LEAD_SECONDS = 120;
 export const MIN_ALLOWED_ENQUEUE_LEAD_SECONDS = 120;
+export const DYNAMIC_GATE_ALLOWED_REPO = 'momentxd-byte/ai-team-tower';
+export const ALLOWED_REGISTRY_ADAPTERS = Object.freeze([
+  'github_issue_registry_v1',
+  'tower_control_plane_registry_v1'
+]);
 
 const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
+const DEV_BRANCH_RE = /^dev\/[a-z0-9][a-z0-9._-]{1,48}$/;
+const PUBLIC_ISSUE_OR_COMMENT_URL_RE =
+  /^https:\/\/github\.com\/momentxd-byte\/ai-team-tower\/issues\/(\d+)(?:#issuecomment-(\d+))?$/;
+const PUBLIC_ISSUE_COMMENT_URL_RE =
+  /^https:\/\/github\.com\/momentxd-byte\/ai-team-tower\/issues\/(\d+)#issuecomment-(\d+)$/;
 const STRICT_OFFSET_ISO_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|([+-])(\d{2}):(\d{2}))$/;
 const PRIVATE_DATA_OR_PATH_RE =
   /(?:https?:\/\/(?:drive|docs)\.google\.com\/|file:\/\/|(?:^|[\s"'(=])\/(?:home|Users|opt|etc|var)\/|[A-Za-z]:\\)/i;
+const FORBIDDEN_DYNAMIC_SCOPE_ACTION_RE =
+  /(?:\bdeploy(?:ment)?\b|部署|\bmerge\s+main\b|合併\s*main|\bforce[\s-]?push\b|強制推送|\btrading\b|line[\s-]?ai|work\/codex|\bnew\s+game\b|\bcreate\s+schedule\b|新增排程)/i;
 
 const KNOWN_EXISTING_RECORD_STATES = new Set([
   'enqueued',
@@ -1091,19 +1103,6 @@ const KNOWN_EXISTING_RECORD_STATES = new Set([
   'superseded',
   'expired',
   'aborted_before_enqueue'
-]);
-
-const BLOCKING_EXISTING_RECORD_STATES = new Set([
-  'enqueued',
-  'pending_ack',
-  'acked',
-  'in_progress',
-  'awaiting_approval',
-  'delivered',
-  'awaiting_review',
-  'pass',
-  'completed',
-  'fail'
 ]);
 
 const PASSED_EXISTING_RECORD_STATES = new Set(['pass', 'completed']);
@@ -1151,23 +1150,48 @@ export function parseStrictOffsetIsoMs(value) {
   return Number.isFinite(parsedMs) ? parsedMs : NaN;
 }
 
+function parsePublicEvidenceCommentUrl(url, expectedCommentId) {
+  if (typeof url !== 'string' || !isAllowedPublicUrl(url)) return null;
+  const trimmed = url.trim();
+  const m = PUBLIC_ISSUE_COMMENT_URL_RE.exec(trimmed);
+  if (!m) return null;
+  const issueNumber = Number(m[1]);
+  const commentId = Number(m[2]);
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0 || !Number.isInteger(commentId) || commentId <= 0) {
+    return null;
+  }
+  if (expectedCommentId !== undefined) {
+    if (!Number.isInteger(expectedCommentId) || expectedCommentId !== commentId) {
+      return null;
+    }
+  }
+  return { url: trimmed, issueNumber, commentId };
+}
+
 /**
- * Pure fail-closed pre-dispatch enqueue / lead-time / expiry / registry / handover gate.
+ * Pure fail-closed pre-dispatch enqueue / lead-time / expiry / registry / handover gate (R2 hardened).
  *
  * IMPORTANT BOUNDARY:
- * - Pure deterministic decision candidate ONLY: does NOT claim atomic lease/fencing,
- *   does NOT wire a live executor, and performs ZERO actual task dispatch or side effects.
- * - Default & floor `minLeadSeconds = 120` (callers may tighten >120, NEVER lower below 120, 0, negative, or NaN).
- * - Enforces positive seat & task-type allowlist (`antigravity` for dynamic_business; `muse`/`karina`
- *   strictly restricted to `fixed_approved_version_readonly` with zero private data; unknown/Codex/unconnected rejected).
- * - Fails closed when `existingRecords` is missing, untrusted, or malformed.
- * - Requires explicit `is_initial_task: true` (when no previous baton) OR independent dual-PASS previous baton
- *   with matching 40-char SHA, non-self reviewer, and allowlisted public evidence URL.
+ * - Pure deterministic decision candidate ONLY: does NOT cryptographically authenticate caller identity
+ *   (`callerIdentityAuthenticated: false`), does NOT wire a live adapter/executor (`adapterWired: false`,
+ *   `executorWired: false`), does NOT claim atomic lease/fencing (`atomicLeaseClaimed: false`),
+ *   and performs ZERO actual task dispatch (`actualDispatchPerformed: false`).
+ * - Trusted clock (`options.nowAt` or `options.nowMs`) MUST be supplied explicitly by control-plane adapter;
+ *   `candidate.now_at` can NEVER override it (and any conflict fails closed), and `preflight_done_at` is NEVER used as `now`.
+ * - Authoritative registry adapter contract (`options.registry`) MUST be supplied explicitly; empty/unattested/malformed
+ *   or duplicate/conflicting task_id records fail closed. ALL historical task_ids (including expired/aborted/fail)
+ *   are permanently non-reusable.
+ * - Dynamic dispatch gate allows ONLY verified `antigravity` on public `momentxd-byte/ai-team-tower` `dev/*` candidate branches;
+ *   Muse/Karina fixed read-only checks stay strictly in their dedicated fixed flow and cannot enter this dynamic gate.
+ * - Chained tasks require a UNIQUE matching authoritative registry record with matching 40-char SHA, non-self reviewer,
+ *   authoritative dual-PASS, and matching public GitHub comment ID/URL.
  */
 export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, options = {}) {
   const failClosed = (decision, code, reason, extra = {}) => ({
     schemaVersion: WORKBENCH_SCHEMA_VERSION,
     pureDecisionOnly: true,
+    callerIdentityAuthenticated: false,
+    adapterWired: false,
     atomicLeaseClaimed: false,
     executorWired: false,
     actualDispatchPerformed: false,
@@ -1186,7 +1210,7 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
   }
   const opts = options || {};
 
-  // 1. Validate minLeadSeconds: default 120s; callers may require stricter >=120s, NEVER lower/0/negative/NaN
+  // 1. Validate minLeadSeconds: default & floor 120s; callers may tighten >=120s, NEVER lower/0/negative/NaN
   let minLeadSeconds = DEFAULT_MIN_ENQUEUE_LEAD_SECONDS;
   if (opts.minLeadSeconds !== undefined) {
     if (
@@ -1204,7 +1228,34 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
   }
   const minLeadMs = minLeadSeconds * 1000;
 
-  // 2. Validate candidate structure, ID, scope, public evidence & privacy guard
+  // 2. Trusted control-plane clock REQUIRED explicitly via options.nowAt / options.nowMs (NEVER defaulted to preflight or candidate.now_at)
+  const hasOptNowAt = opts.nowAt !== undefined;
+  const hasOptNowMs = opts.nowMs !== undefined;
+  if (!hasOptNowAt && !hasOptNowMs) {
+    return failClosed(
+      'REJECT_NOT_RUN',
+      'TRUSTED_NOW_MISSING',
+      '缺少控制端明確傳入的可信時鐘（options.nowAt / options.nowMs），禁止以 preflight 或 caller 時間替代，一律 NOT RUN'
+    );
+  }
+  let trustedNowMs = NaN;
+  if (hasOptNowAt) {
+    trustedNowMs = parseStrictOffsetIsoMs(opts.nowAt);
+    if (!Number.isFinite(trustedNowMs)) {
+      return failClosed('REJECT_NOT_RUN', 'TRUSTED_NOW_INVALID', 'options.nowAt 非有效時區／日曆 ISO 時間，不放行');
+    }
+  }
+  if (hasOptNowMs) {
+    if (typeof opts.nowMs !== 'number' || !Number.isFinite(opts.nowMs) || opts.nowMs <= 0) {
+      return failClosed('REJECT_NOT_RUN', 'TRUSTED_NOW_INVALID', 'options.nowMs 非有效正有限毫秒數，不放行');
+    }
+    if (hasOptNowAt && trustedNowMs !== opts.nowMs) {
+      return failClosed('REJECT_NOT_RUN', 'TRUSTED_NOW_CONFLICT', 'options.nowAt 與 options.nowMs 矛盾，不放行');
+    }
+    trustedNowMs = opts.nowMs;
+  }
+
+  // 3. Validate candidate structure, ID, scope, public Tower candidate target & privacy guard
   if (!isPlainObject(candidate)) {
     return failClosed('REJECT_NOT_RUN', 'INVALID_CANDIDATE', '派工候選非有效 JSON 物件，不放行');
   }
@@ -1226,11 +1277,62 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
     );
   }
 
-  // Block explicit private-data flags, sensitive leaks, private Drive URLs, emails & local paths
+  // 4. Strict dynamic gate seat & scope allowlist: ONLY verified Antigravity on public Tower dev/* candidate branch!
+  //    Muse/Karina fixed read-only MUST stay in its dedicated fixed flow and can NEVER enter this dynamic gate.
+  const canonicalTargetSeat = resolveKnownMemberRole(targetAgent);
+  if (!canonicalTargetSeat) {
+    return failClosed('REJECT_SEAT_OR_CAPABILITY_FORBIDDEN', 'UNKNOWN_SEAT', '未註冊或未知席位，禁止派工（fail-closed）');
+  }
+  if (canonicalTargetSeat === 'muse') {
+    return failClosed(
+      'REJECT_SEAT_OR_CAPABILITY_FORBIDDEN',
+      'MUSE_FIXED_READONLY_ONLY_OUTSIDE_DYNAMIC_GATE',
+      'Muse／Karina 固定唯讀查核僅走既有專用流程，禁止透過動態派工門禁（即使自報 fixed 類型）繞過'
+    );
+  }
+  const seatGuard = assertSeatDispatchAllowed(targetAgent, taskType);
+  if (!seatGuard.allowed) {
+    return failClosed('REJECT_SEAT_OR_CAPABILITY_FORBIDDEN', seatGuard.code, seatGuard.reason);
+  }
+  if (canonicalTargetSeat !== 'antigravity' || taskType !== 'dynamic_business') {
+    return failClosed(
+      'REJECT_SEAT_OR_CAPABILITY_FORBIDDEN',
+      'DYNAMIC_GATE_ANTIGRAVITY_ONLY',
+      '本動態派工門禁目前僅允許已驗證 Antigravity 執行 dynamic_business'
+    );
+  }
+
+  // Structured public Tower candidate binding (never trust free-text scope alone)
+  const targetRepo = typeof candidate.target_repo === 'string' ? candidate.target_repo.trim() : '';
+  const targetBranch = typeof candidate.target_branch === 'string' ? candidate.target_branch.trim() : '';
+  const baseSha = typeof candidate.base_sha === 'string' ? candidate.base_sha.trim() : '';
+  if (targetRepo !== DYNAMIC_GATE_ALLOWED_REPO) {
+    return failClosed(
+      'REJECT_PRIVACY_OR_SCOPE_FORBIDDEN',
+      'TARGET_REPO_OUT_OF_SCOPE',
+      `僅允許公開 Tower 倉庫（${DYNAMIC_GATE_ALLOWED_REPO}），拒絕非授權目標倉庫`
+    );
+  }
+  if (!DEV_BRANCH_RE.test(targetBranch)) {
+    return failClosed(
+      'REJECT_PRIVACY_OR_SCOPE_FORBIDDEN',
+      'TARGET_BRANCH_FORBIDDEN',
+      '動態派工僅限公開 Tower 隔離候選分支（dev/*），嚴禁 main／release／任意分支'
+    );
+  }
+  if (!FULL_SHA_RE.test(baseSha)) {
+    return failClosed(
+      'REJECT_NOT_RUN',
+      'INVALID_OR_MISSING_BASE_SHA',
+      '缺少完整 40 碼基準 base_sha，一律 NOT RUN 不放行'
+    );
+  }
+
+  // Block explicit private-data flags, sensitive leaks, private Drive URLs, emails, local paths & forbidden actions
   if (
     candidate.private_data === true ||
     candidate.requires_private_access === true ||
-    candidate.private_url !== undefined && candidate.private_url !== null
+    (candidate.private_url !== undefined && candidate.private_url !== null)
   ) {
     return failClosed(
       'REJECT_PRIVACY_OR_SCOPE_FORBIDDEN',
@@ -1258,38 +1360,74 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
     );
   }
   const scopeCheck = sanitizePrivateProjectSummary(scope);
-  if (!scopeCheck.ok || !scopeCheck.summary) {
+  if (!scopeCheck.ok || !scopeCheck.summary || FORBIDDEN_DYNAMIC_SCOPE_ACTION_RE.test(scope)) {
     return failClosed(
       'REJECT_PRIVACY_OR_SCOPE_FORBIDDEN',
       'PRIVACY_OR_SCOPE_FORBIDDEN',
-      `scope 未通過公開安全檢核：${scopeCheck.rejectedReasons.join('；') || '空範圍'}`
+      `scope 含禁止動作或未通過公開安全檢核：${scopeCheck.rejectedReasons.join('；') || '越界操作（部署／改 main／跨專案等）'}`
     );
   }
 
-  if (!isAllowedPublicUrl(candidate.evidence_ref)) {
+  // Require real public Tower issue or issue-comment evidence URL (reject arbitrary root/other URLs)
+  const rawEvidenceRef = typeof candidate.evidence_ref === 'string' ? candidate.evidence_ref.trim() : '';
+  if (!isAllowedPublicUrl(rawEvidenceRef) || !PUBLIC_ISSUE_OR_COMMENT_URL_RE.test(rawEvidenceRef)) {
     return failClosed(
       'REJECT_NOT_RUN',
       'MISSING_OR_UNTRUSTED_EVIDENCE_REF',
-      '缺少有效公開白名單 evidence_ref，一律 NOT RUN 不放行'
+      '缺少有效公開 Tower Issue／Comment 證據連結（禁止任意 URL），一律 NOT RUN 不放行'
     );
   }
 
-  // 3. Positive seat & task-type allowlist (NEVER trusts caller-claimed connected/role overrides)
-  const seatGuard = assertSeatDispatchAllowed(targetAgent, taskType);
-  if (!seatGuard.allowed) {
-    return failClosed('REJECT_SEAT_OR_CAPABILITY_FORBIDDEN', seatGuard.code, seatGuard.reason);
+  // 5. Explicit authoritative registry adapter contract REQUIRED (fail closed on missing/unattested/empty/malformed)
+  const regContract = opts.registry;
+  if (!isPlainObject(regContract) || regContract.authoritative !== true || opts.existingRecordsTrusted === false) {
+    return failClosed(
+      'REJECT_UNTRUSTED_REGISTRY',
+      'REGISTRY_CONTRACT_MISSING_OR_UNTRUSTED',
+      '缺少控制端權威 registry adapter 契約（options.registry.authoritative !== true），採 fail-closed 拒收'
+    );
   }
-
-  // 4. Fail-closed existingRecords validation (no silent empty default!)
-  if (opts.existingRecordsTrusted === false || !Array.isArray(existingRecords)) {
+  const regAdapter = typeof regContract.adapter === 'string' ? regContract.adapter.trim() : '';
+  if (!ALLOWED_REGISTRY_ADAPTERS.includes(regAdapter)) {
+    return failClosed(
+      'REJECT_UNTRUSTED_REGISTRY',
+      'REGISTRY_ADAPTER_UNKNOWN',
+      `未知或未在白名單內的 registry adapter（${regAdapter || '空'}），採 fail-closed 拒收`
+    );
+  }
+  const regSnapshotMs = parseStrictOffsetIsoMs(regContract.snapshot_at);
+  if (!Number.isFinite(regSnapshotMs) || regSnapshotMs > trustedNowMs) {
+    return failClosed(
+      'REJECT_UNTRUSTED_REGISTRY',
+      'REGISTRY_SNAPSHOT_TIME_INVALID',
+      'registry.snapshot_at 缺失、格式無效或晚於可信時鐘，採 fail-closed 拒收'
+    );
+  }
+  const regSourceUrl = typeof regContract.source_url === 'string' ? regContract.source_url.trim() : '';
+  if (!isAllowedPublicUrl(regSourceUrl) || !PUBLIC_ISSUE_OR_COMMENT_URL_RE.test(regSourceUrl)) {
+    return failClosed(
+      'REJECT_UNTRUSTED_REGISTRY',
+      'REGISTRY_SOURCE_URL_INVALID',
+      'registry.source_url 非公開 Tower Issue 權威來源，採 fail-closed 拒收'
+    );
+  }
+  if (!Array.isArray(existingRecords)) {
     return failClosed(
       'REJECT_UNTRUSTED_REGISTRY',
       'EXISTING_RECORDS_MISSING_OR_UNTRUSTED',
-      'existingRecords 缺失、非陣列或標記為非可信來源，採 fail-closed 拒收（不宣稱原子租約）'
+      'existingRecords 缺失或非陣列，採 fail-closed 拒收'
+    );
+  }
+  if (existingRecords.length === 0 && regContract.empty_registry_attested !== true) {
+    return failClosed(
+      'REJECT_UNTRUSTED_REGISTRY',
+      'EMPTY_REGISTRY_UNATTESTED',
+      '空 registry 陣列未具明確權威空表簽署（empty_registry_attested !== true），採 fail-closed 拒收'
     );
   }
 
-  const registryByTaskId = new Map();
+  // Validate EVERY registry entry & enforce strict per-task_id uniqueness (rejects duplicate/contradictory pass+acked rows!)
+  const authoritativeRecordById = new Map();
   for (let i = 0; i < existingRecords.length; i += 1) {
     const rec = existingRecords[i];
     if (!isPlainObject(rec)) {
@@ -1301,7 +1439,7 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
     }
     const recTaskId = typeof rec.task_id === 'string' ? rec.task_id.trim() : '';
     const recState = typeof rec.state === 'string' ? rec.state.trim().toLowerCase() : '';
-    if (!recTaskId || !KNOWN_EXISTING_RECORD_STATES.has(recState)) {
+    if (!recTaskId || !TASK_ID_RE.test(recTaskId) || !KNOWN_EXISTING_RECORD_STATES.has(recState)) {
       return failClosed(
         'REJECT_UNTRUSTED_REGISTRY',
         'EXISTING_RECORDS_MALFORMED',
@@ -1309,26 +1447,29 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
       );
     }
     const key = recTaskId.toUpperCase();
-    if (!registryByTaskId.has(key)) {
-      registryByTaskId.set(key, []);
+    if (authoritativeRecordById.has(key)) {
+      return failClosed(
+        'REJECT_UNTRUSTED_REGISTRY',
+        'REGISTRY_DUPLICATE_OR_CONFLICTING_TASK_ID',
+        `權威 registry 含重複或矛盾 task_id（${recTaskId}：${authoritativeRecordById.get(key).state} vs ${recState}），採 fail-closed 拒收`
+      );
     }
-    registryByTaskId.get(key).push(recState);
+    authoritativeRecordById.set(key, { ...rec, task_id: recTaskId, state: recState });
   }
 
-  // 5. Reject duplicate task_id or already active/delivered/completed record
+  // 6. Permanent task_id non-reuse: ANY historical record (including expired/aborted/fail/delivered/in_progress) blocks reuse!
   const canonicalTaskId = taskId.toUpperCase();
-  const existingStatesForTask = registryByTaskId.get(canonicalTaskId) || [];
-  const conflictingState = existingStatesForTask.find((st) => BLOCKING_EXISTING_RECORD_STATES.has(st));
-  if (conflictingState) {
+  if (authoritativeRecordById.has(canonicalTaskId)) {
+    const existing = authoritativeRecordById.get(canonicalTaskId);
     return failClosed(
-      'REJECT_DUPLICATE_OR_ACTIVE',
-      'DUPLICATE_OR_ACTIVE_TASK',
-      `task_id ${taskId} 已存在於佇列／紀錄（狀態：${conflictingState}），拒絕重複或衝突入隊`,
-      { conflictingState }
+      'REJECT_DUPLICATE_OR_REUSED_TASK_ID',
+      'TASK_ID_REUSE_FORBIDDEN',
+      `task_id ${taskId} 已存在於歷史／佇列紀錄（狀態：${existing.state}），所有歷史 ID（含 expired/aborted/fail）皆禁止重用，重試須使用新 ID`,
+      { conflictingState: existing.state }
     );
   }
 
-  // 6. Strict previous baton verification (initial task requires explicit is_initial_task === true)
+  // 7. Strict authoritative previous baton verification (initial task requires explicit is_initial_task === true)
   const hasPrevBaton = candidate.previous_baton !== undefined && candidate.previous_baton !== null;
   if (!hasPrevBaton) {
     if (candidate.is_initial_task !== true) {
@@ -1348,11 +1489,7 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
     }
     const prev = candidate.previous_baton;
     if (!isPlainObject(prev)) {
-      return failClosed(
-        'REJECT_PREVIOUS_BATON',
-        'INVALID_PREVIOUS_BATON',
-        'previous_baton 非有效物件，禁止放行'
-      );
+      return failClosed('REJECT_PREVIOUS_BATON', 'INVALID_PREVIOUS_BATON', 'previous_baton 非有效物件，禁止放行');
     }
     const prevTaskId = typeof prev.task_id === 'string' ? prev.task_id.trim() : '';
     if (!prevTaskId || !TASK_ID_RE.test(prevTaskId) || prevTaskId.toUpperCase() === canonicalTaskId) {
@@ -1362,42 +1499,82 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
         '上一棒 task_id 缺失、無效或與本任務重複，禁止放行'
       );
     }
+
+    // Previous baton MUST exist as a UNIQUE authoritative record in existingRecords (caller literal claim alone is NEVER trusted!)
+    const authPrev = authoritativeRecordById.get(prevTaskId.toUpperCase());
+    if (!authPrev) {
+      return failClosed(
+        'REJECT_PREVIOUS_BATON',
+        'PREVIOUS_BATON_NOT_IN_REGISTRY',
+        `上一棒 ${prevTaskId} 不存在於權威 registry，禁止僅憑呼叫端字面宣告交棒`
+      );
+    }
+
+    // Verify roles on BOTH authoritative registry record and candidate claim (non-self-review, known roles, exact match)
     const prevExecutor = resolveKnownMemberRole(prev.executor);
     const prevReviewer = resolveKnownMemberRole(prev.reviewer);
-    if (!prevExecutor || !prevReviewer) {
+    const authExecutor = resolveKnownMemberRole(authPrev.executor);
+    const authReviewer = resolveKnownMemberRole(authPrev.reviewer);
+    if (!prevExecutor || !prevReviewer || !authExecutor || !authReviewer) {
       return failClosed(
         'REJECT_PREVIOUS_BATON',
         'PREVIOUS_BATON_INVALID_ROLES',
-        '上一棒缺少可信已知 executor 或 reviewer 角色，禁止放行'
+        '上一棒或權威紀錄缺少可信已知 executor／reviewer 角色，禁止交棒'
       );
     }
-    if (prevExecutor === prevReviewer) {
+    if (prevExecutor === prevReviewer || authExecutor === authReviewer) {
       return failClosed(
         'REJECT_PREVIOUS_BATON',
         'PREVIOUS_BATON_SELF_REVIEW_FORBIDDEN',
-        `上一棒禁止作者自審（executor === reviewer: ${prevExecutor}），禁止交棒`
+        `上一棒禁止作者自審（executor === reviewer），禁止交棒`
       );
     }
+    if (prevExecutor !== authExecutor || prevReviewer !== authReviewer) {
+      return failClosed(
+        'REJECT_PREVIOUS_BATON',
+        'PREVIOUS_BATON_ROLE_MISMATCH',
+        '上一棒宣告角色與權威 registry 紀錄不一致，禁止交棒'
+      );
+    }
+
+    // Verify exact 40-char SHA match across delivered_sha, reviewed_sha, AND authoritative registry record
     const deliveredSha = typeof prev.delivered_sha === 'string' ? prev.delivered_sha.trim() : '';
     const reviewedSha = typeof prev.reviewed_sha === 'string' ? prev.reviewed_sha.trim() : '';
+    const authDeliveredSha = typeof authPrev.delivered_sha === 'string' ? authPrev.delivered_sha.trim() : '';
+    const authReviewedSha = typeof authPrev.reviewed_sha === 'string' ? authPrev.reviewed_sha.trim() : '';
     if (
       !FULL_SHA_RE.test(deliveredSha) ||
       !FULL_SHA_RE.test(reviewedSha) ||
-      deliveredSha.toLowerCase() !== reviewedSha.toLowerCase()
+      !FULL_SHA_RE.test(authDeliveredSha) ||
+      !FULL_SHA_RE.test(authReviewedSha) ||
+      deliveredSha.toLowerCase() !== reviewedSha.toLowerCase() ||
+      deliveredSha.toLowerCase() !== authDeliveredSha.toLowerCase() ||
+      reviewedSha.toLowerCase() !== authReviewedSha.toLowerCase()
     ) {
       return failClosed(
         'REJECT_PREVIOUS_BATON',
         'PREVIOUS_BATON_SHA_MISMATCH',
-        '上一棒 delivered_sha 與 reviewed_sha 須為完整 40 碼 SHA 且完全一致，否則禁止交棒'
+        '上一棒完整 40 碼 delivered_sha／reviewed_sha 與權威 registry 紀錄缺失或不一致，禁止交棒'
       );
     }
-    if (!isAllowedPublicUrl(prev.evidence_url)) {
+
+    // Verify real evidence identity (exact public GitHub issuecomment URL + matching positive integer comment ID on both)
+    const prevEvidenceCheck = parsePublicEvidenceCommentUrl(prev.evidence_url, prev.evidence_comment_id);
+    const authEvidenceCheck = parsePublicEvidenceCommentUrl(authPrev.evidence_url, authPrev.evidence_comment_id);
+    if (
+      !prevEvidenceCheck ||
+      !authEvidenceCheck ||
+      prevEvidenceCheck.commentId !== authEvidenceCheck.commentId ||
+      prevEvidenceCheck.url !== authEvidenceCheck.url
+    ) {
       return failClosed(
         'REJECT_PREVIOUS_BATON',
-        'PREVIOUS_BATON_MISSING_EVIDENCE',
-        '上一棒缺少公開白名單 evidence_url，禁止交棒'
+        'PREVIOUS_BATON_EVIDENCE_MISMATCH',
+        '上一棒缺少可核對的公開 issuecomment 證據識別（URL 與 comment_id 須與權威 registry 完全一致），禁止交棒'
       );
     }
+
+    // Verify dual-PASS on BOTH caller claim AND authoritative registry record (ACK != done, single/conditional PASS blocked)
     const prevResolved = resolveWorkbenchTaskStage({
       id: prevTaskId,
       state: prev.state,
@@ -1405,51 +1582,41 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
       independentReviewStatus: prev.independent_review_status,
       acceptance: prev.acceptance || ''
     });
+    const authResolved = resolveWorkbenchTaskStage({
+      id: authPrev.task_id,
+      state: PASSED_EXISTING_RECORD_STATES.has(authPrev.state) ? 'completed' : authPrev.state,
+      businessVerdict: authPrev.business_verdict,
+      independentReviewStatus: authPrev.independent_review_status,
+      acceptance: authPrev.acceptance || ''
+    });
     if (
       String(prev.state || '').trim().toLowerCase() !== 'completed' ||
+      !PASSED_EXISTING_RECORD_STATES.has(authPrev.state) ||
       !prevResolved ||
       prevResolved.stage !== 'pass' ||
-      prevResolved.nextTaskReady !== true
+      prevResolved.nextTaskReady !== true ||
+      !authResolved ||
+      authResolved.stage !== 'pass' ||
+      authResolved.nextTaskReady !== true
     ) {
       return failClosed(
         'REJECT_PREVIOUS_BATON',
         'PREVIOUS_BATON_NOT_DUAL_PASS',
-        '上一棒未達雙 PASS（業務 PASS ＋ 獨立審查 PASS），ACK 或單方通過不得交棒',
-        { previousStage: prevResolved?.stage || 'unknown' }
-      );
-    }
-    const prevRegistryStates = registryByTaskId.get(prevTaskId.toUpperCase()) || [];
-    if (
-      prevRegistryStates.length > 0 &&
-      !prevRegistryStates.some((st) => PASSED_EXISTING_RECORD_STATES.has(st))
-    ) {
-      return failClosed(
-        'REJECT_PREVIOUS_BATON',
-        'PREVIOUS_BATON_REGISTRY_CONFLICT',
-        `上一棒 ${prevTaskId} 在既有紀錄中尚未通過（${prevRegistryStates.join(', ')}），禁止交棒`
+        '上一棒或權威 registry 未達獨立雙 PASS（業務 PASS ＋ 獨立審查 PASS），ACK 或單方通過不得交棒',
+        { previousStage: authResolved?.stage || prevResolved?.stage || 'unknown' }
       );
     }
   }
 
-  // 7. Strict calendar-valid ISO-8601 UTC/offset parsing & chronology: wake <= preflight <= now < fire < expires
+  // 8. Strict calendar-valid ISO-8601 UTC/offset parsing & chronology: wake <= preflight <= trustedNow < fire < expires
   const wakeMs = parseStrictOffsetIsoMs(candidate.wake_at);
   const preflightMs = parseStrictOffsetIsoMs(candidate.preflight_done_at);
   const fireMs = parseStrictOffsetIsoMs(candidate.scheduled_fire_at);
   const expiresMs = parseStrictOffsetIsoMs(candidate.expires_at);
 
-  let nowMs = preflightMs;
-  if (candidate.now_at !== undefined) {
-    nowMs = parseStrictOffsetIsoMs(candidate.now_at);
-  } else if (opts.nowAt !== undefined) {
-    nowMs = parseStrictOffsetIsoMs(opts.nowAt);
-  } else if (opts.nowMs !== undefined) {
-    nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : NaN;
-  }
-
   if (
     !Number.isFinite(wakeMs) ||
     !Number.isFinite(preflightMs) ||
-    !Number.isFinite(nowMs) ||
     !Number.isFinite(fireMs) ||
     !Number.isFinite(expiresMs)
   ) {
@@ -1460,32 +1627,51 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
     );
   }
 
-  if (wakeMs > preflightMs || preflightMs > nowMs || fireMs >= expiresMs) {
+  // Reject any caller-supplied candidate.now_at that is invalid or contradicts trusted control-plane clock
+  if (candidate.now_at !== undefined) {
+    const callerNowMs = parseStrictOffsetIsoMs(candidate.now_at);
+    if (!Number.isFinite(callerNowMs)) {
+      return failClosed('REJECT_NOT_RUN', 'INVALID_OR_MISSING_TIMESTAMP', 'candidate.now_at 格式無效，一律 NOT RUN');
+    }
+    if (callerNowMs !== trustedNowMs) {
+      return failClosed(
+        'REJECT_NOT_RUN',
+        'CALLER_CLOCK_CONFLICT',
+        'candidate.now_at 與控制端可信時鐘矛盾（不得以舊／自報 caller 時間覆蓋可信時鐘），一律 NOT RUN',
+        {
+          utcCallerNowAt: new Date(callerNowMs).toISOString(),
+          utcTrustedNowAt: new Date(trustedNowMs).toISOString()
+        }
+      );
+    }
+  }
+
+  if (wakeMs > preflightMs || preflightMs > trustedNowMs || fireMs >= expiresMs) {
     return failClosed(
       'REJECT_NOT_RUN',
       'INVERTED_TIME_WINDOW',
-      '時間序違反 wake <= preflight <= now 且 fire < expires，一律 NOT RUN 不放行'
+      '時間序違反 wake <= preflight <= trustedNow 且 fire < expires，一律 NOT RUN 不放行'
     );
   }
 
-  // 8. Reject past scheduled slot or expired deadline (NOT RUN, targetAiFault: false)
-  if (nowMs >= expiresMs || nowMs >= fireMs) {
+  // 9. Reject past scheduled slot or expired deadline based strictly on trustedNowMs (NOT RUN, targetAiFault: false)
+  if (trustedNowMs >= expiresMs || trustedNowMs >= fireMs) {
     return failClosed(
       'REJECT_EXPIRED',
-      nowMs >= expiresMs ? 'PAST_EXPIRES_AT' : 'PAST_SCHEDULED_SLOT',
-      '目前時間已達或超過預定槽／有效期限，安全拒收（NOT RUN，非受派 AI 失敗）',
+      trustedNowMs >= expiresMs ? 'PAST_EXPIRES_AT' : 'PAST_SCHEDULED_SLOT',
+      '控制端可信時鐘已達或超過預定槽／有效期限，安全拒收（NOT RUN，非受派 AI 失敗）',
       {
-        remainingToFireSeconds: Math.floor((fireMs - nowMs) / 1000),
-        remainingToExpirySeconds: Math.floor((expiresMs - nowMs) / 1000),
-        utcNowAt: new Date(nowMs).toISOString(),
+        remainingToFireSeconds: Math.floor((fireMs - trustedNowMs) / 1000),
+        remainingToExpirySeconds: Math.floor((expiresMs - trustedNowMs) / 1000),
+        utcNowAt: new Date(trustedNowMs).toISOString(),
         utcScheduledFireAt: new Date(fireMs).toISOString(),
         utcExpiresAt: new Date(expiresMs).toISOString()
       }
     );
   }
 
-  // 9. Enforce safety lead-time floor (default >= 120s; e.g. 4s left aborts safely as NOT RUN, targetAiFault: false)
-  const remainingLeadMs = fireMs - nowMs;
+  // 10. Enforce safety lead-time floor (default >= 120s; e.g. 4s left aborts safely as NOT RUN, targetAiFault: false)
+  const remainingLeadMs = fireMs - trustedNowMs;
   if (remainingLeadMs < minLeadMs) {
     return failClosed(
       'ABORT_INSUFFICIENT_LEAD_TIME',
@@ -1494,10 +1680,10 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
       {
         minLeadSeconds,
         remainingToFireSeconds: Math.floor(remainingLeadMs / 1000),
-        remainingToExpirySeconds: Math.floor((expiresMs - nowMs) / 1000),
+        remainingToExpirySeconds: Math.floor((expiresMs - trustedNowMs) / 1000),
         utcWakeAt: new Date(wakeMs).toISOString(),
         utcPreflightDoneAt: new Date(preflightMs).toISOString(),
-        utcNowAt: new Date(nowMs).toISOString(),
+        utcNowAt: new Date(trustedNowMs).toISOString(),
         utcScheduledFireAt: new Date(fireMs).toISOString(),
         utcExpiresAt: new Date(expiresMs).toISOString()
       }
@@ -1507,6 +1693,8 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
   return {
     schemaVersion: WORKBENCH_SCHEMA_VERSION,
     pureDecisionOnly: true,
+    callerIdentityAuthenticated: false,
+    adapterWired: false,
     atomicLeaseClaimed: false,
     executorWired: false,
     actualDispatchPerformed: false,
@@ -1519,14 +1707,19 @@ export function evaluateDynamicDispatchEnqueueGate(candidate, existingRecords, o
     taskId,
     canonicalSeat: seatGuard.canonicalSeat,
     taskType: seatGuard.taskType,
+    targetRepo,
+    targetBranch,
+    baseSha,
+    registryAdapter: regAdapter,
     minLeadSeconds,
     remainingToFireSeconds: Math.floor(remainingLeadMs / 1000),
-    remainingToExpirySeconds: Math.floor((expiresMs - nowMs) / 1000),
+    remainingToExpirySeconds: Math.floor((expiresMs - trustedNowMs) / 1000),
     utcWakeAt: new Date(wakeMs).toISOString(),
     utcPreflightDoneAt: new Date(preflightMs).toISOString(),
-    utcNowAt: new Date(nowMs).toISOString(),
+    utcNowAt: new Date(trustedNowMs).toISOString(),
     utcScheduledFireAt: new Date(fireMs).toISOString(),
     utcExpiresAt: new Date(expiresMs).toISOString()
   };
 }
+
 
