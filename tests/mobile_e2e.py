@@ -376,7 +376,7 @@ def run_e2e():
             )
             assert sw_info.get("active") is True, f"SW not active: {sw_info}"
             assert sw_info.get("cacheKey") == "ai-team-tower-v0.3.4-r2", f"Bad cache key: {sw_info}"
-            assert sw_info.get("cachedCount") == 26, f"Expected 26 cached assets, got {sw_info}"
+            assert sw_info.get("cachedCount") == 27, f"Expected 27 cached assets, got {sw_info}"
             assert sw_info.get("hasRelayWorkbench") is True, f"relayWorkbench.js missing from SW cache: {sw_info}"
 
             # Real browser old->new SW cache transition check: seed ai-team-tower-v0.3.4-r1 & v0.3.3-r1 before SW registers

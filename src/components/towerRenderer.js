@@ -6,6 +6,7 @@ import {
   formatTimestampTpe,
   formatShortSha
 } from '../data/statusRules.js';
+import { deriveRooftopStatus } from '../data/centralStatus.js';
 
 /**
  * Architectural color palettes per room & theme (daylight vs twilight night-shift).
@@ -439,7 +440,8 @@ export function renderTowerView({
   nowMs
 }) {
   const { counts, completedToday, activeTasks, alertCount } = summary;
-  const hasAlert = alertCount > 0;
+  const rooftop = deriveRooftopStatus({ summary, snapshot, nowMs });
+  const hasAlert = rooftop.hasAlert;
 
   // Elevator Y-position mapped cleanly to selected floor (7F top -> 1F bottom)
   const floorIndex = Math.max(0, Math.min(6, 7 - (selectedFloor || 5)));
@@ -621,7 +623,7 @@ export function renderTowerView({
             data-action="goto-monitor"
             id="rooftop-alert-btn"
           >
-            ${hasAlert ? `⚠ ${alertCount} 項警示` : '✓ 運作平穩'}
+            ${rooftop.label}
           </button>
         </div>
         <div class="rooftop-stats tabular">

@@ -1832,13 +1832,14 @@ test('TOWER-CACHE-01 P0-10: Candidate 0.3.4 version parity, relayWorkbench.js SW
   assert.notEqual(versionReply.cacheName, oldR1CacheName);
   assert.notEqual(versionReply.cacheName, oldProdCacheName);
 
-  // 2) install pre-caches all 26 CORE_ASSETS including ./src/data/relayWorkbench.js and every listed file exists
+  // 2) install pre-caches all 27 CORE_ASSETS including ./src/data/relayWorkbench.js & ./src/data/centralStatus.js and every listed file exists
   let installPromise = null;
   listeners.get('install')({ waitUntil(p) { installPromise = p; } });
   await installPromise;
   const cachedNewAssets = [...(cacheStore.get(expectedCacheName) || [])];
-  assert.equal(cachedNewAssets.length, 26);
+  assert.equal(cachedNewAssets.length, 27);
   assert.ok(cachedNewAssets.includes('./src/data/relayWorkbench.js'), 'relayWorkbench.js must stay pre-cached');
+  assert.ok(cachedNewAssets.includes('./src/data/centralStatus.js'), 'centralStatus.js must be pre-cached');
   for (const asset of cachedNewAssets) {
     if (asset === './') continue;
     assert.ok(existsSync(new URL(`../${asset.replace(/^\.\//, '')}`, import.meta.url)), `Missing SW asset on disk: ${asset}`);

@@ -17,6 +17,7 @@ const CORE_ASSETS = [
   './src/data/relayLifecycle.js',
   './src/data/relayWorkbench.js',
   './src/data/dotMonitor.js',
+  './src/data/centralStatus.js',
   './src/data/mockData.js',
   './src/data/provider.js',
   './src/renderers/sceneAdapter.js',
