@@ -462,3 +462,236 @@ test('TOWER-LIVE-MONITOR-01-R2: Rejects missing URL/created_at, non-OWNER, dupli
   assert.equal(r7.commentId, 9100000010);
   assert.equal(r7.rejectedCount.duplicate, 1);
 });
+
+function makeSyntheticMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    dump: () => Object.fromEntries(map.entries())
+  };
+}
+
+function makePlainComments(count, { startId = 8300000001, startIso = '2026-12-30T11:00:00Z' } = {}) {
+  const startMs = Date.parse(startIso);
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const id = startId + i;
+    out.push({
+      id,
+      html_url: `https://github.com/${REPO}/issues/11#issuecomment-${id}`,
+      user: { login: 'momentxd-byte' },
+      author_association: 'OWNER',
+      created_at: new Date(startMs + i * 60_000).toISOString(),
+      body: `regular comment #${i + 1}`
+    });
+  }
+  return out;
+}
+
+test('TOWER-LIVE-MONITOR-FINAL-RELEASE-01: Two consecutive refreshes handle normal 55 and normal 101 comments with zero extra API calls on unchanged metadata', async () => {
+  const baseMs = Date.parse('2027-01-01T10:10:00Z');
+  const headers = (ms) =>
+    new Headers({
+      'content-type': 'application/json',
+      'x-ratelimit-limit': '60',
+      'x-ratelimit-remaining': '50',
+      'x-ratelimit-reset': String(Math.floor(ms / 1000) + 3600)
+    });
+
+  // Case A: 55 comments -> 1 GET on refresh 1, 0 comment GETs on refresh 2
+  const comments55 = makePlainComments(55);
+  const urls55 = [];
+  const provider55 = new RealTowerProvider('https://example.invalid/base.json', {
+    storage: makeSyntheticMemoryStorage(),
+    minLiveGapMs: 0,
+    minManualCooldownMs: 0,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      urls55.push(u);
+      if (u.includes('/rate_limit')) {
+        return new Response(JSON.stringify({ resources: { core: { limit: 60, remaining: 50, reset: Math.floor(baseMs / 1000) + 3600 } } }), { status: 200, headers: headers(baseMs) });
+      }
+      if (u.includes('/issues?')) {
+        return new Response(JSON.stringify([{ ...ISSUE_11, comments: 55, updated_at: '2027-01-01T10:00:00Z' }]), { status: 200, headers: headers(baseMs) });
+      }
+      if (u.includes('/issues/11/comments?per_page=100&page=1')) {
+        return new Response(JSON.stringify(comments55), { status: 200, headers: headers(baseMs) });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: headers(baseMs) });
+    }
+  });
+  const r55a = await provider55.fetchLiveGitHub(baseMs, { manual: true });
+  assert.equal(r55a.partialSync, false);
+  assert.deepEqual(r55a.staleIssueNumbers, []);
+  assert.equal(r55a.commentsByIssue[11].length, 55);
+  assert.equal(urls55.filter((u) => u.includes('/issues/11/comments')).length, 1);
+
+  const r55b = await provider55.fetchLiveGitHub(baseMs + 60_000, { manual: true });
+  assert.equal(r55b.partialSync, false);
+  assert.deepEqual(r55b.staleIssueNumbers, []);
+  assert.equal(urls55.filter((u) => u.includes('/issues/11/comments')).length, 1, 'Unchanged complete 55-comment issue must reuse cache');
+
+  // Case B: 101 comments -> 2 GETs on refresh 1, 0 comment GETs on refresh 2
+  const comments101 = makePlainComments(101);
+  const urls101 = [];
+  const provider101 = new RealTowerProvider('https://example.invalid/base.json', {
+    storage: makeSyntheticMemoryStorage(),
+    minLiveGapMs: 0,
+    minManualCooldownMs: 0,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      urls101.push(u);
+      if (u.includes('/rate_limit')) {
+        return new Response(JSON.stringify({ resources: { core: { limit: 60, remaining: 50, reset: Math.floor(baseMs / 1000) + 3600 } } }), { status: 200, headers: headers(baseMs) });
+      }
+      if (u.includes('/issues?')) {
+        return new Response(JSON.stringify([{ ...ISSUE_11, comments: 101, updated_at: '2027-01-01T10:00:00Z' }]), { status: 200, headers: headers(baseMs) });
+      }
+      if (u.includes('/issues/11/comments?per_page=100&page=1')) {
+        return new Response(JSON.stringify(comments101.slice(0, 100)), { status: 200, headers: headers(baseMs) });
+      }
+      if (u.includes('/issues/11/comments?per_page=100&page=2')) {
+        return new Response(JSON.stringify(comments101.slice(100)), { status: 200, headers: headers(baseMs) });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: headers(baseMs) });
+    }
+  });
+  const r101a = await provider101.fetchLiveGitHub(baseMs, { manual: true });
+  assert.equal(r101a.partialSync, false);
+  assert.deepEqual(r101a.staleIssueNumbers, []);
+  assert.equal(r101a.commentsByIssue[11].length, 101);
+  assert.equal(urls101.filter((u) => u.includes('/issues/11/comments')).length, 2);
+
+  const r101b = await provider101.fetchLiveGitHub(baseMs + 60_000, { manual: true });
+  assert.equal(r101b.partialSync, false);
+  assert.deepEqual(r101b.staleIssueNumbers, []);
+  assert.equal(urls101.filter((u) => u.includes('/issues/11/comments')).length, 2, 'Unchanged complete 101-comment issue must reuse cache');
+});
+
+test('TOWER-LIVE-MONITOR-FINAL-RELEASE-01: Truncated 101-comment fetch (page 2 HTTP 500) preserves stale/partial across 2nd refresh & cache reload until recovered', async () => {
+  const baseMs = Date.parse('2027-01-01T10:12:00Z');
+  const storage = makeSyntheticMemoryStorage();
+  const comments101 = makePlainComments(101);
+  comments101[100] = makeMonitorComment({
+    issueNumber: 11,
+    commentId: 8300000101,
+    createdAt: '2027-01-01T10:05:00Z',
+    observedAt: '2027-01-01T10:02:00Z',
+    taskId: 'TOWER-LIVE-101-LATEST',
+    verdict: 'PASS'
+  });
+
+  let page2Status = 500;
+  let commentFetches = 0;
+  const makeFetch = () => async (url) => {
+    const u = String(url);
+    const headers = new Headers({
+      'content-type': 'application/json',
+      'x-ratelimit-limit': '60',
+      'x-ratelimit-remaining': '50',
+      'x-ratelimit-reset': String(Math.floor(baseMs / 1000) + 3600)
+    });
+    if (u.includes('/rate_limit')) {
+      return new Response(JSON.stringify({ resources: { core: { limit: 60, remaining: 50, reset: Math.floor(baseMs / 1000) + 3600 } } }), { status: 200, headers });
+    }
+    if (u.includes('/issues?')) {
+      return new Response(JSON.stringify([{ ...ISSUE_11, comments: 101, updated_at: '2027-01-01T10:05:00Z' }]), { status: 200, headers });
+    }
+    if (u.includes('/issues/11/comments?per_page=100&page=1')) {
+      commentFetches += 1;
+      return new Response(JSON.stringify(comments101.slice(0, 100)), { status: 200, headers });
+    }
+    if (u.includes('/issues/11/comments?per_page=100&page=2')) {
+      commentFetches += 1;
+      if (page2Status !== 200) {
+        return new Response(JSON.stringify({ message: 'upstream error' }), { status: page2Status, headers });
+      }
+      return new Response(JSON.stringify(comments101.slice(100)), { status: 200, headers });
+    }
+    return new Response(JSON.stringify([]), { status: 200, headers });
+  };
+
+  const provider = new RealTowerProvider('https://example.invalid/base.json', {
+    storage,
+    minLiveGapMs: 0,
+    minManualCooldownMs: 0,
+    fetchImpl: makeFetch()
+  });
+
+  // 1st refresh: page 1 HTTP 200, page 2 HTTP 500 -> stale=[11], partialSync=true, truncated page 1 NOT saved
+  const r1 = await provider.fetchLiveGitHub(baseMs, { manual: true });
+  assert.equal(r1.partialSync, true);
+  assert.deepEqual(r1.staleIssueNumbers, [11]);
+  assert.equal(r1.commentsByIssue[11], undefined, 'Truncated comments must not overwrite or populate accepted cache');
+  assert.equal(commentFetches, 2);
+
+  // 2nd refresh with IDENTICAL issue metadata -> MUST re-attempt & stay stale=[11], partialSync=true
+  const r2 = await provider.fetchLiveGitHub(baseMs + 60_000, { manual: true });
+  assert.equal(r2.partialSync, true);
+  assert.deepEqual(r2.staleIssueNumbers, [11]);
+  assert.equal(r2.commentsByIssue[11], undefined);
+  assert.equal(commentFetches, 4, 'Incomplete issue must be re-fetched on 2nd refresh even when issue metadata is unchanged');
+
+  // Fresh provider restored from persistent storage MUST preserve incomplete stale state
+  const reloaded = new RealTowerProvider('https://example.invalid/base.json', {
+    storage,
+    minLiveGapMs: 0,
+    minManualCooldownMs: 0,
+    fetchImpl: makeFetch()
+  });
+  const degraded = reloaded._buildCachedDegradedBundle('offline cache fallback');
+  assert.equal(degraded.partialSync, true);
+  assert.deepEqual(degraded.staleIssueNumbers, [11]);
+
+  // 3rd refresh: page 2 recovers with HTTP 200 -> complete 101 comments, stale=[], partialSync=false
+  page2Status = 200;
+  const r3 = await reloaded.fetchLiveGitHub(baseMs + 120_000, { manual: true });
+  assert.equal(r3.partialSync, false);
+  assert.deepEqual(r3.staleIssueNumbers, []);
+  assert.equal(r3.commentsByIssue[11].length, 101);
+  assert.equal(r3.commentsByIssue[11][100].id, 8300000101);
+});
+
+test('TOWER-LIVE-MONITOR-FINAL-RELEASE-01: Cross-page same-comment-ID conflict is rejected as incomplete/stale instead of silently overwriting', async () => {
+  const baseMs = Date.parse('2027-01-01T10:15:00Z');
+  const commentsPage1 = makePlainComments(100);
+  const conflictingComment = {
+    ...commentsPage1[99],
+    body: 'CONFLICTING MUTATED BODY ON PAGE 2'
+  };
+  const headers = new Headers({
+    'content-type': 'application/json',
+    'x-ratelimit-limit': '60',
+    'x-ratelimit-remaining': '50',
+    'x-ratelimit-reset': String(Math.floor(baseMs / 1000) + 3600)
+  });
+
+  const provider = new RealTowerProvider('https://example.invalid/base.json', {
+    storage: makeSyntheticMemoryStorage(),
+    minLiveGapMs: 0,
+    minManualCooldownMs: 0,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/rate_limit')) {
+        return new Response(JSON.stringify({ resources: { core: { limit: 60, remaining: 50, reset: Math.floor(baseMs / 1000) + 3600 } } }), { status: 200, headers });
+      }
+      if (u.includes('/issues?')) {
+        return new Response(JSON.stringify([{ ...ISSUE_11, comments: 101, updated_at: '2027-01-01T10:05:00Z' }]), { status: 200, headers });
+      }
+      if (u.includes('/issues/11/comments?per_page=100&page=1')) {
+        return new Response(JSON.stringify(commentsPage1), { status: 200, headers });
+      }
+      if (u.includes('/issues/11/comments?per_page=100&page=2')) {
+        return new Response(JSON.stringify([conflictingComment]), { status: 200, headers });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers });
+    }
+  });
+
+  const res = await provider.fetchLiveGitHub(baseMs, { manual: true });
+  assert.equal(res.partialSync, true);
+  assert.deepEqual(res.staleIssueNumbers, [11]);
+  assert.equal(res.commentsByIssue[11], undefined, 'Conflicting cross-page payload must not be promoted into accepted cache');
+});
+

@@ -943,6 +943,18 @@ export class RealTowerProvider {
       if (parsed.lastLiveBundle && typeof parsed.lastLiveBundle === 'object') {
         this.lastLiveBundle = parsed.lastLiveBundle;
       }
+      if (parsed.issueCommentsMeta && typeof parsed.issueCommentsMeta === 'object') {
+        for (const [issueKey, meta] of Object.entries(parsed.issueCommentsMeta)) {
+          const issueNum = Number(issueKey);
+          if (Number.isInteger(issueNum) && issueNum > 0 && meta && typeof meta === 'object') {
+            this.issueCommentsMeta.set(issueNum, {
+              commentsCount: Number(meta.commentsCount) || 0,
+              updatedAt: typeof meta.updatedAt === 'string' ? meta.updatedAt : '',
+              incomplete: Boolean(meta.incomplete)
+            });
+          }
+        }
+      }
       if (parsed.etags && typeof parsed.etags === 'object') {
         for (const [url, entry] of Object.entries(parsed.etags)) {
           if (entry && typeof entry === 'object' && entry.data !== undefined) {
@@ -967,12 +979,21 @@ export class RealTowerProvider {
           data: entry.data
         };
       }
+      const metaObj = {};
+      for (const [issueNum, meta] of this.issueCommentsMeta.entries()) {
+        metaObj[String(issueNum)] = {
+          commentsCount: Number(meta?.commentsCount) || 0,
+          updatedAt: typeof meta?.updatedAt === 'string' ? meta.updatedAt : '',
+          incomplete: Boolean(meta?.incomplete)
+        };
+      }
       const payload = {
-        version: 'v0.3.3',
+        version: 'v0.3.4-r2',
         backoffUntilMs: this.backoffUntilMs,
         lastLiveFetchMs: this.lastLiveFetchMs,
         lastRateLimit: this.lastRateLimit,
         lastLiveBundle: this.lastLiveBundle,
+        issueCommentsMeta: metaObj,
         etags: etagsObj
       };
       this.storage.setItem(PUBLIC_CACHE_STORAGE_KEY, JSON.stringify(payload));
@@ -1162,13 +1183,22 @@ export class RealTowerProvider {
     const cached = this.lastLiveBundle;
     const backoffIso =
       this.backoffUntilMs && this.backoffUntilMs > 0 ? new Date(this.backoffUntilMs).toISOString() : null;
+    const incompleteIssueNumbers = [];
+    for (const [issueNum, meta] of this.issueCommentsMeta.entries()) {
+      if (meta?.incomplete) incompleteIssueNumbers.push(issueNum);
+    }
+    const mergedStale = [...new Set([
+      ...(Array.isArray(staleIssueNumbers) ? staleIssueNumbers : []),
+      ...(Array.isArray(cached?.staleIssueNumbers) ? cached.staleIssueNumbers : []),
+      ...incompleteIssueNumbers
+    ])];
     if (cached) {
       return {
         liveConnected: false,
         liveError: reasonText,
         cacheFallback: true,
-        partialSync: Boolean(partialSync || staleIssueNumbers.length > 0),
-        staleIssueNumbers,
+        partialSync: Boolean(partialSync || cached.partialSync || mergedStale.length > 0),
+        staleIssueNumbers: mergedStale,
         backoffUntil: backoffIso,
         dedupedRequestsCount: this.dedupedRequestsCount,
         throttleNote: reasonText,
@@ -1185,8 +1215,8 @@ export class RealTowerProvider {
       liveConnected: false,
       liveError: reasonText,
       cacheFallback: false,
-      partialSync: Boolean(partialSync || staleIssueNumbers.length > 0),
-      staleIssueNumbers,
+      partialSync: Boolean(partialSync || mergedStale.length > 0),
+      staleIssueNumbers: mergedStale,
       backoffUntil: backoffIso,
       dedupedRequestsCount: this.dedupedRequestsCount,
       throttleNote: reasonText,
@@ -1351,13 +1381,47 @@ export class RealTowerProvider {
     const toFetchComments = issuesWithComments.filter((i) => {
       const prevMeta = this.issueCommentsMeta.get(i.number);
       const hasCached = Array.isArray(commentsByIssue[i.number]);
-      if (!prevMeta || !hasCached) return true;
+      if (!prevMeta || !hasCached || prevMeta.incomplete === true) return true;
       return prevMeta.commentsCount !== i.comments || prevMeta.updatedAt !== i.updated_at;
     });
 
     const staleIssueNumbers = [];
     let commentsAbortedStatus = null;
     let commentsStoppedByQuota = false;
+
+    const mergeCommentsWithConflictCheck = (lists) => {
+      const byId = new Map();
+      let conflict = false;
+      for (const list of lists) {
+        for (const item of list) {
+          const id = Number(item?.id);
+          if (!item || !Number.isFinite(id)) {
+            conflict = true;
+            continue;
+          }
+          const prev = byId.get(id);
+          if (prev) {
+            const same =
+              String(prev.body ?? '') === String(item.body ?? '') &&
+              String(prev.created_at ?? '') === String(item.created_at ?? '') &&
+              String(prev.updated_at ?? '') === String(item.updated_at ?? '') &&
+              String(prev.html_url ?? '') === String(item.html_url ?? '') &&
+              String(prev.user?.login ?? '') === String(item.user?.login ?? '');
+            if (!same) {
+              conflict = true;
+              continue;
+            }
+          }
+          byId.set(id, item);
+        }
+      }
+      const merged = [...byId.values()].sort((a, b) => {
+        const am = Date.parse(a?.created_at || '') || 0;
+        const bm = Date.parse(b?.created_at || '') || 0;
+        return am !== bm ? am - bm : (Number(a?.id) || 0) - (Number(b?.id) || 0);
+      });
+      return { merged, conflict };
+    };
 
     if (toFetchComments.length > 0) {
       let nextIndex = 0;
@@ -1403,50 +1467,64 @@ export class RealTowerProvider {
           if (res.ok && Array.isArray(res.data)) {
             let mergedComments = res.data;
             let incompletePagination = false;
-            if (isLiveMonitorIssue && totalComments > perPage) {
-              const lastPage = Math.ceil(totalComments / perPage);
-              if (this._getAvailableQuotaBudget(nowMs, activeInFlight) < 1) {
-                commentsStoppedByQuota = true;
-                incompletePagination = true;
-              } else {
-                activeInFlight += 1;
-                let lastRes;
-                try {
-                  lastRes = await this.fetchJsonWithEtag(
-                    `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=${perPage}&page=${lastPage}`,
-                    nowMs
-                  );
-                } finally {
-                  activeInFlight -= 1;
-                }
-                if (lastRes.rateLimited) {
-                  commentsAbortedStatus = lastRes.status;
+            if (isLiveMonitorIssue) {
+              if (totalComments > perPage) {
+                const lastPage = Math.ceil(totalComments / perPage);
+                if (this._getAvailableQuotaBudget(nowMs, activeInFlight) < 1) {
+                  commentsStoppedByQuota = true;
                   incompletePagination = true;
-                } else if (lastRes.ok && Array.isArray(lastRes.data)) {
-                  const byId = new Map();
-                  for (const item of [...res.data, ...lastRes.data]) {
-                    if (item && Number.isFinite(Number(item.id))) byId.set(Number(item.id), item);
-                  }
-                  mergedComments = [...byId.values()].sort((a, b) => {
-                    const am = Date.parse(a?.created_at || '') || 0;
-                    const bm = Date.parse(b?.created_at || '') || 0;
-                    return am !== bm ? am - bm : (Number(a?.id) || 0) - (Number(b?.id) || 0);
-                  });
-                  if (lastRes.notModified) notModifiedCount += 1;
-                  // Transparently mark incomplete if intermediate pages (between 1 and lastPage) were omitted
-                  if (lastPage > 2) incompletePagination = true;
                 } else {
+                  activeInFlight += 1;
+                  let lastRes;
+                  try {
+                    lastRes = await this.fetchJsonWithEtag(
+                      `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=${perPage}&page=${lastPage}`,
+                      nowMs
+                    );
+                  } finally {
+                    activeInFlight -= 1;
+                  }
+                  if (lastRes.rateLimited) {
+                    commentsAbortedStatus = lastRes.status;
+                    incompletePagination = true;
+                  } else if (lastRes.ok && Array.isArray(lastRes.data)) {
+                    const { merged, conflict } = mergeCommentsWithConflictCheck([res.data, lastRes.data]);
+                    mergedComments = merged;
+                    if (lastRes.notModified) notModifiedCount += 1;
+                    // Transparently mark incomplete on cross-page conflict, omitted intermediate pages, or total count mismatch
+                    if (conflict || lastPage > 2 || mergedComments.length !== totalComments) {
+                      incompletePagination = true;
+                    }
+                  } else {
+                    incompletePagination = true;
+                  }
+                }
+              } else {
+                const { merged, conflict } = mergeCommentsWithConflictCheck([res.data]);
+                mergedComments = merged;
+                if (conflict || mergedComments.length !== totalComments) {
                   incompletePagination = true;
                 }
               }
             }
-            commentsByIssue[issue.number] = mergedComments;
-            this.issueCommentsMeta.set(issue.number, {
-              commentsCount: issue.comments,
-              updatedAt: issue.updated_at
-            });
             if (incompletePagination) {
-              staleIssueNumbers.push(issue.number);
+              // Do NOT overwrite prior complete cached comments with truncated/conflicting data,
+              // and persist incomplete=true so subsequent refreshes stay stale until fully fetched.
+              this.issueCommentsMeta.set(issue.number, {
+                commentsCount: issue.comments,
+                updatedAt: issue.updated_at,
+                incomplete: true
+              });
+              if (!staleIssueNumbers.includes(issue.number)) {
+                staleIssueNumbers.push(issue.number);
+              }
+            } else {
+              commentsByIssue[issue.number] = mergedComments;
+              this.issueCommentsMeta.set(issue.number, {
+                commentsCount: issue.comments,
+                updatedAt: issue.updated_at,
+                incomplete: false
+              });
             }
             if (res.notModified) notModifiedCount += 1;
             handledIssueNumbers.add(issue.number);
@@ -1474,6 +1552,13 @@ export class RealTowerProvider {
       }
     }
 
+    // Preserve staleness for any issue still marked incomplete in metadata (e.g. skipped by quota/backoff or restored from cache)
+    for (const iss of issuesWithComments) {
+      if (this.issueCommentsMeta.get(iss.number)?.incomplete && !staleIssueNumbers.includes(iss.number)) {
+        staleIssueNumbers.push(iss.number);
+      }
+    }
+
     const partialSync = staleIssueNumbers.length > 0 || commentsAbortedStatus !== null || commentsStoppedByQuota;
     const savedBundle = {
       rateLimit: this.lastRateLimit || prevBundle.rateLimit || null,
@@ -1481,7 +1566,9 @@ export class RealTowerProvider {
       commits,
       issues,
       commentsByIssue,
-      tags
+      tags,
+      partialSync,
+      staleIssueNumbers: [...staleIssueNumbers]
     };
     this.lastLiveBundle = savedBundle;
     this._persistPublicCache();

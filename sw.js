@@ -1,5 +1,5 @@
 const APP_VERSION = '0.3.4';
-const CACHE_NAME = `ai-team-tower-v${APP_VERSION}-r1`;
+const CACHE_NAME = `ai-team-tower-v${APP_VERSION}-r2`;
 
 const CORE_ASSETS = [
   './',
