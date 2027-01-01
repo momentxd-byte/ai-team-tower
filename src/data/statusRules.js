@@ -12,6 +12,8 @@
 export const VALID_STATUSES = Object.freeze([
   'working',
   'idle',
+  'acked',
+  'awaiting_approval',
   'awaiting_review',
   'pending_ack',
   'blocked',
@@ -23,7 +25,7 @@ export const STATUS_META = Object.freeze({
   working: {
     label: '執行中',
     shortLabel: '執行中',
-    activityDesc: '正在電腦前專注作業',
+    activityDesc: '已驗證業務 START 證據，正在電腦前作業',
     tone: 'ok'
   },
   idle: {
@@ -31,6 +33,18 @@ export const STATUS_META = Object.freeze({
     shortLabel: '待命',
     activityDesc: '正常待命（休息／走動）',
     tone: 'idle'
+  },
+  acked: {
+    label: '已接收',
+    shortLabel: '已接收',
+    activityDesc: '已收到可信 ACK，尚未回報業務 START 證據（非執行中、非完成）',
+    tone: 'idle'
+  },
+  awaiting_approval: {
+    label: '等待批准',
+    shortLabel: '待批准',
+    activityDesc: '等待老闆或協調窗口正式授權批准（非故障）',
+    tone: 'warn'
   },
   awaiting_review: {
     label: '待獨立審查',
@@ -109,6 +123,24 @@ export function evaluateStallStatus(agent, nowMs = Date.now()) {
       isStalled: false,
       code: 'PENDING_RECEPTION',
       reason: '任務尚未收到可信 ACK，屬「等待接收」狀態（非執行中、非阻塞故障、不計入停滯）'
+    };
+  }
+
+  // P0 Workbench: Awaiting explicit approval is not stalled and not a fault
+  if (agent.status === 'awaiting_approval' || agent.currentTask?.state === 'awaiting_approval') {
+    return {
+      isStalled: false,
+      code: 'AWAITING_APPROVAL',
+      reason: '任務等待老闆或協調窗口正式批准（非阻塞故障、不計入停滯）'
+    };
+  }
+
+  // P0 Workbench: ACK alone without business START evidence is distinct from working (`in_progress`)
+  if (agent.status === 'acked' || agent.currentTask?.state === 'acked') {
+    return {
+      isStalled: false,
+      code: 'ACKED_AWAITING_START',
+      reason: '已收到可信 ACK，尚未回報業務 START 證據（非執行中、非故障）'
     };
   }
 
@@ -280,6 +312,8 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
     totalSeats: floors.length,
     working: 0,
     idle: 0,
+    acked: 0,
+    awaiting_approval: 0,
     awaiting_review: 0,
     pending_ack: 0,
     blocked: 0,
@@ -296,14 +330,22 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
       floor.status === 'pending_ack' ||
       (floor.status === 'blocked' &&
         (floor.ackStatus === 'PENDING_ACK' || floor.currentTask?.ack === 'PENDING_ACK'));
+    const isAwaitingApproval = floor.status === 'awaiting_approval';
+    const isAcked = floor.status === 'acked';
     const isAwaitingReview =
       !isPendingAck &&
+      !isAwaitingApproval &&
+      !isAcked &&
       (floor.status === 'awaiting_review' ||
         (floor.status === 'blocked' &&
           (floor.currentTask?.state === 'awaiting_review' || floor.reviewPending === true)));
 
     if (isAwaitingReview) {
       counts.awaiting_review += 1;
+    } else if (isAwaitingApproval) {
+      counts.awaiting_approval += 1;
+    } else if (isAcked) {
+      counts.acked += 1;
     } else if (isPendingAck) {
       counts.pending_ack += 1;
     } else if (Object.prototype.hasOwnProperty.call(counts, floor.status)) {
@@ -322,6 +364,22 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
         agentName: floor.name,
         title: `${floor.floor}F ${floor.name} 發生異常`,
         detail: floor.blockerReason || '未提供異常詳情'
+      });
+    } else if (isAwaitingApproval) {
+      waitingNotices.push({
+        severity: 'awaiting_approval',
+        floorNumber: floor.floor,
+        agentName: floor.name,
+        title: `${floor.floor}F ${floor.name} 等待批准`,
+        detail: floor.blockerReason || '等待老闆或協調窗口正式授權批准（非故障）'
+      });
+    } else if (isAcked) {
+      waitingNotices.push({
+        severity: 'acked',
+        floorNumber: floor.floor,
+        agentName: floor.name,
+        title: `${floor.floor}F ${floor.name} 已接收（待業務 START）`,
+        detail: floor.blockerReason || '已送出可信 ACK，尚未回報業務 START 證據（非執行中、非故障）'
       });
     } else if (isAwaitingReview) {
       waitingNotices.push({
@@ -364,6 +422,8 @@ export function computeTowerSummary(floors, tasks = [], nowMs = Date.now()) {
   const activeTasks = tasks.filter(
     (t) =>
       t.state === 'in_progress' ||
+      t.state === 'acked' ||
+      t.state === 'awaiting_approval' ||
       t.state === 'pending_ack' ||
       t.state === 'awaiting_review' ||
       t.state === 'blocked' ||

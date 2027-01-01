@@ -971,6 +971,8 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
   });
 
   let ackComment = null;
+  let startComment = null;
+  let approvalComment = null;
   let completionComment = null;
   let authorDeliveryComment = null;
   let agentReportComment = null;
@@ -987,6 +989,7 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
   let expiredRepliesRejected = 0;
   let untrustedRepliesRejected = 0;
   let invalidRepliesRejected = 0;
+  let transportOnlyRepliesCount = 0;
   let legacyIncompatibleRepliesCount = 0;
   const legacyIncompatibilityReasons = [];
   const seenCommentIds = new Set();
@@ -1064,10 +1067,12 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
       continue;
     }
 
-    // Non-relay prose issue (e.g. Issue #6 [TOWER-V032], Issue #9 [TOWER-V033]) with structured ACK / delivery / review comment.
-    // STRICT V0.3.3:
+    // Non-relay prose issue (e.g. Issue #6 [TOWER-V032], Issue #9 [TOWER-V033], Issue #11 [TOWER-TEAM-001])
+    // STRICT:
+    // - TRANSPORT_DONE never impersonates ACK, business START, or business completion.
+    // - ACK alone transitions only to `acked` (NEVER `in_progress`).
+    // - START requires verifiable business start evidence (branch / scope / artifact_ref / commit_sha) to enter `in_progress`.
     // - Validate reply direction & executed_at window; reject invalid rounds without overwriting prior valid rounds.
-    // - Support multi-round author deliveries: preserve full deliveryHistory, select latest valid delivery SHA & time.
     // - NEVER count author delivery as independent review PASS, and NEVER mark awaiting_review as in_progress!
     if (!dispatch) {
       const cStatus = typeof payload.status === 'string' ? payload.status.trim().toUpperCase() : '';
@@ -1091,6 +1096,12 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
       const isDispatcherToAuthor =
         pSender === expectedNonRelayDispatcher && pReceiver === targetReceiver;
 
+      if (cStatus === 'TRANSPORT_DONE' || cStatus === 'DELIVERY_RECEIPT' || cStatus === 'GITHUB_READ') {
+        transportOnlyRepliesCount += 1;
+        invalidRepliesRejected += 1;
+        continue;
+      }
+
       if (cStatus === 'ACK' || cStatus === 'ACKED') {
         if (!isAuthorToDispatcher) {
           invalidRepliesRejected += 1;
@@ -1104,6 +1115,46 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
         } else {
           duplicateRepliesIgnored += 1;
         }
+        continue;
+      }
+
+      if (cStatus === 'START' || cStatus === 'STARTED' || cStatus === 'BUSINESS_START') {
+        if (!isAuthorToDispatcher) {
+          invalidRepliesRejected += 1;
+          continue;
+        }
+        const evObj = isPlainObject(payload.evidence)
+          ? payload.evidence
+          : isPlainObject(payload.result)
+            ? payload.result
+            : {};
+        const hasStartEvidence = Boolean(
+          (typeof evObj.branch === 'string' && evObj.branch.trim()) ||
+            (typeof evObj.scope === 'string' && evObj.scope.trim()) ||
+            (typeof evObj.artifact_ref === 'string' && evObj.artifact_ref.trim()) ||
+            sanitizeSha(evObj.commit_sha)
+        );
+        if (!hasStartEvidence) {
+          invalidRepliesRejected += 1;
+          continue;
+        }
+        if (!startComment) {
+          startComment = { comment: c, payload };
+          const idCheck = evaluateAgentIdentityAttestation(c, pSender);
+          identityAttestation = idCheck.attestation;
+          identityNote = idCheck.note;
+        } else {
+          duplicateRepliesIgnored += 1;
+        }
+        continue;
+      }
+
+      if (cStatus === 'AWAITING_APPROVAL') {
+        if (!isAuthorToDispatcher && !isDispatcherToAuthor) {
+          invalidRepliesRejected += 1;
+          continue;
+        }
+        approvalComment = { comment: c, payload };
         continue;
       }
 
@@ -1296,7 +1347,7 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
 
   const hasLegacyIncompatibleOnly = !completionComment && legacyIncompatibleRepliesCount > 0;
   const hasNonRelayActivity = Boolean(
-    ackComment || authorDeliveryComment || agentReportComment || nonRelayReviewComment
+    ackComment || startComment || approvalComment || authorDeliveryComment || agentReportComment || nonRelayReviewComment
   );
   const authorDeliveryMs = authorDeliveryComment
     ? Date.parse(authorDeliveryComment.comment?.created_at || '')
@@ -1309,19 +1360,22 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
   let ackStatus = 'PENDING_ACK';
   if (completionComment || hasNonRelayActivity) {
     ackStatus = 'ACKED';
-    if (!completionComment && !authorDeliveryComment && !agentReportComment && !nonRelayReviewComment && ackComment) {
-      const ackMode = String(ackComment.payload?.execution_mode || ackComment.payload?.result?.execution_mode || '').trim();
+    if (!completionComment && !authorDeliveryComment && !agentReportComment && !nonRelayReviewComment && (startComment || ackComment)) {
+      const refComment = startComment || ackComment;
+      const ackMode = String(refComment.payload?.execution_mode || refComment.payload?.result?.execution_mode || '').trim();
       if (ackMode === 'scheduled_unattended') {
         const ackSched = verifyScheduleExecutionEvidence(
-          { result: { execution_mode: ackMode, schedule_evidence: ackComment.payload?.schedule_evidence || ackComment.payload?.result?.schedule_evidence } },
-          ackComment.comment,
+          { result: { execution_mode: ackMode, schedule_evidence: refComment.payload?.schedule_evidence || refComment.payload?.result?.schedule_evidence } },
+          refComment.comment,
           options
         );
         receptionMode = ackSched.receptionMode;
         scheduleEvidenceNote = ackSched.reason;
       } else {
         receptionMode = 'manual_github';
-        scheduleEvidenceNote = '已於 GitHub 收到人工觸發 ACK（與自動排程分開標示）';
+        scheduleEvidenceNote = startComment
+          ? '已於 GitHub 驗證人工觸發 ACK 與業務 START 證據（與自動排程分開標示）'
+          : '已於 GitHub 收到人工觸發 ACK（尚未驗證業務 START 證據，與自動排程分開標示）';
       }
     }
   } else if (hasLegacyIncompatibleOnly) {
@@ -1338,11 +1392,12 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     receptionMode = 'not_applicable';
   }
 
-  // V0.3.3 Task State:
+  // P0 Workbench Task State:
   // - Un-ACKed open task is STRICTLY `pending_ack` ("等待接收"), NEVER `in_progress` and NEVER blocked fault.
+  // - ACK alone (without verifiable business START evidence) is STRICTLY `acked` ("已接收"), NEVER `in_progress`!
+  // - `in_progress` requires verifiable business `START` evidence (or task-linked post-ACK commit at hydration time).
   // - Non-relay author delivery (ai-relay/v1 or tower-agent-report/v1) is `awaiting_review` ("待審查"),
   //   NEVER `in_progress` and NEVER strict `completed`/independent `PASS`!
-  // - Non-relay independent review without nonce marks FAIL as `error`, otherwise `awaiting_review` (not strict relay PASS).
   let taskState = 'pending_ack';
   if (completionComment) {
     taskState = verifiedVerdict === 'FAIL' ? 'error' : 'completed';
@@ -1358,8 +1413,12 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     taskState = 'expired';
   } else if (isClosed) {
     taskState = 'closed_unverified';
-  } else if (ackComment) {
+  } else if (approvalComment) {
+    taskState = 'awaiting_approval';
+  } else if (startComment) {
     taskState = 'in_progress';
+  } else if (ackComment) {
+    taskState = 'acked';
   } else {
     taskState = 'pending_ack';
   }
@@ -1374,8 +1433,13 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     null;
   const ackedAt =
     ackTs.ackedAt ||
+    startComment?.comment?.created_at ||
     firstDeliveryAt ||
     completionComment?.comment?.created_at ||
+    null;
+  const startedAt =
+    startComment?.payload?.started_at ||
+    startComment?.comment?.created_at ||
     null;
 
   // V0.3.3 STRICT: Distinguish 3 time concepts —
@@ -1386,6 +1450,7 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     verifiedExecutedAt ||
     (authorDeliveryComment ? authorDeliveryComment.executedAt : null) ||
     (agentReportComment ? agentReportComment.clean.executedAt : null) ||
+    (isValidIso(startComment?.payload?.started_at) ? startComment.payload.started_at.trim() : null) ||
     ackTs.selfReportedAt ||
     null;
   const replyContinuousHeartbeatAt = null;
@@ -1395,6 +1460,7 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     completionComment?.comment?.created_at ||
     authorDeliveryComment?.comment?.created_at ||
     agentReportComment?.clean?.githubWrittenAt ||
+    startComment?.comment?.created_at ||
     ackComment?.comment?.created_at ||
     null;
 
@@ -1406,7 +1472,7 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
 
   const commitSha =
     deliveredCommitSha ||
-    extractOwnCommitSha(dispatch, verifiedReplyPayload, ackComment?.payload);
+    extractOwnCommitSha(dispatch, verifiedReplyPayload, startComment?.payload || ackComment?.payload);
 
   const compatibilityNote = hasLegacyIncompatibleOnly
     ? `偵測到 ${legacyIncompatibleRepliesCount} 則不相容舊格式歷史回覆（${legacyIncompatibilityReasons.join('；')}）；已保留原始留言且不默認 PASS`
@@ -1433,6 +1499,10 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
       : `Issue #${issue.number}（${derivedTaskId}）已收到 ${targetFloorInfo.name} 作者交付（${agentReportComment.clean.answer}），待獨立驗收（非執行中、非獨立審查 PASS）`;
   } else if (taskState === 'awaiting_review') {
     blockerReason = `Issue #${issue.number}（${derivedTaskId}）已完成作者交付${authorDeliveries.length > 1 ? `（共 ${authorDeliveries.length} 輪，最新 ${shortDeliveredSha || '無 SHA'}）` : shortDeliveredSha ? `（${shortDeliveredSha}）` : ''}，目前「待獨立審查」（非執行中、非獨立審查 PASS）`;
+  } else if (taskState === 'awaiting_approval') {
+    blockerReason = `Issue #${issue.number}（${derivedTaskId}）目前「等待批准」，須取得老闆或協調窗口正式授權`;
+  } else if (taskState === 'acked') {
+    blockerReason = `Issue #${issue.number}（${derivedTaskId}）已收到 ${targetFloorInfo.name} 可信 ACK，尚未驗證業務 START 證據（不冒充執行中或完成）`;
   } else if (taskState === 'pending_ack' && targetFloorInfo.floor === null) {
     blockerReason = `Issue #${issue.number}（${derivedTaskId}）尚未明確指派負責代理／樓層（owner 未知，不預設歸屬 5F）`;
   } else if (taskState === 'pending_ack' && targetFloorInfo.floor === 3) {
@@ -1461,7 +1531,8 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
   const latestNonRelayTime = latestIsoTimestamp(
     nonRelayReviewComment?.comment?.created_at,
     authorDeliveryComment?.comment?.created_at,
-    agentReportComment?.clean?.githubWrittenAt
+    agentReportComment?.clean?.githubWrittenAt,
+    startComment?.comment?.created_at
   );
 
   const acceptance =
@@ -1488,9 +1559,13 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
               ? '已逾期'
               : isClosed
                 ? '已關閉（未驗證）'
-                : ackComment
-                  ? '已接收（執行中）'
-                  : '等待接收');
+                : approvalComment
+                  ? '等待批准'
+                  : startComment
+                    ? '執行中（已驗證業務 START）'
+                    : ackComment
+                      ? '已接收（待業務 START）'
+                      : '等待接收');
 
   return {
     issueNumber: issue.number,
@@ -1500,6 +1575,9 @@ export function evaluateRelayIssue(issue, comments = [], nowMs = Date.now(), opt
     commentsCount: comments.length || issue.comments || 0,
     isRelay: Boolean(dispatch),
     isExpired,
+    businessStarted: Boolean(startComment || authorDeliveryComment || agentReportComment || completionComment),
+    startedAt,
+    transportOnlyRepliesCount,
     duplicateRepliesIgnored,
     expiredRepliesRejected,
     untrustedRepliesRejected,

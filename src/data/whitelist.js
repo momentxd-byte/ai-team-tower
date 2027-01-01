@@ -79,6 +79,9 @@ export const ALLOWED_TASK_KEYS = Object.freeze([
   'deliverable',
   'blocker',
   'acceptance',
+  'businessVerdict',
+  'independentReviewStatus',
+  'nextTaskReady',
   'supersededBy',
   'compatibilityNote',
   'scheduleEvidenceNote',
@@ -278,7 +281,9 @@ const ACK_STATES = ['ACKED', 'PENDING_ACK', 'EXPIRED', 'UNVERIFIED', 'NONE'];
 
 const TASK_STATES = [
   'pending_ack',
+  'acked',
   'in_progress',
+  'awaiting_approval',
   'awaiting_review',
   'completed',
   'blocked',
@@ -478,7 +483,7 @@ const FLOOR_SCHEMA = {
     role: { kind: 'string', maxLen: 80, fallback: '' },
     status: {
       kind: 'enum',
-      values: ['working', 'idle', 'awaiting_review', 'pending_ack', 'blocked', 'error', 'no_data'],
+      values: ['working', 'idle', 'acked', 'awaiting_approval', 'awaiting_review', 'pending_ack', 'blocked', 'error', 'no_data'],
       fallback: 'no_data'
     },
     avatarTheme: { kind: 'string', maxLen: 32, fallback: 'grok' },
@@ -510,6 +515,110 @@ const FLOOR_SCHEMA = {
   }
 };
 
+const AUXILIARY_SEAT_SCHEMA = {
+  kind: 'object',
+  nullable: true,
+  fields: {
+    id: { kind: 'string', maxLen: 32, fallback: 'unknown' },
+    name: { kind: 'string', maxLen: 64, fallback: '未知' },
+    role: { kind: 'string', maxLen: 120, fallback: '' },
+    seatType: { kind: 'enum', values: ['reserve_standby', 'unconnected_role'], fallback: 'unconnected_role' },
+    status: { kind: 'enum', values: ['standby', 'unconnected'], fallback: 'unconnected' },
+    statusLabel: { kind: 'string', maxLen: 48, fallback: '未接入／未知' },
+    dispatchAllowed: { kind: 'boolean', fallback: false },
+    dispatchPolicy: { kind: 'string', maxLen: 180, fallback: '禁止派工' },
+    quotaLabel: { kind: 'string', maxLen: 120, fallback: '未知' },
+    connectionEvidence: { kind: 'string', maxLen: 120, fallback: '無' }
+  }
+};
+
+const WORKBENCH_STAGE_COUNTS_SCHEMA = {
+  kind: 'object',
+  nullable: false,
+  defaultValue: {
+    standby: 0,
+    unconnected: 0,
+    pending_ack: 0,
+    acked: 0,
+    in_progress: 0,
+    awaiting_approval: 0,
+    awaiting_review: 0,
+    pass: 0,
+    fail: 0,
+    not_run: 0,
+    expired_or_blocked: 0
+  },
+  fields: {
+    standby: { kind: 'number', min: 0, max: 100, fallback: 0 },
+    unconnected: { kind: 'number', min: 0, max: 100, fallback: 0 },
+    pending_ack: { kind: 'number', min: 0, max: 100, fallback: 0 },
+    acked: { kind: 'number', min: 0, max: 100, fallback: 0 },
+    in_progress: { kind: 'number', min: 0, max: 100, fallback: 0 },
+    awaiting_approval: { kind: 'number', min: 0, max: 100, fallback: 0 },
+    awaiting_review: { kind: 'number', min: 0, max: 100, fallback: 0 },
+    pass: { kind: 'number', min: 0, max: 100, fallback: 0 },
+    fail: { kind: 'number', min: 0, max: 100, fallback: 0 },
+    not_run: { kind: 'number', min: 0, max: 100, fallback: 0 },
+    expired_or_blocked: { kind: 'number', min: 0, max: 100, fallback: 0 }
+  }
+};
+
+const WORKBENCH_PIPELINE_TASK_SCHEMA = {
+  kind: 'object',
+  nullable: true,
+  fields: {
+    id: { kind: 'string', maxLen: 64, fallback: '' },
+    ownerName: { kind: 'string', maxLen: 48, fallback: '未知' },
+    stage: {
+      kind: 'enum',
+      values: [
+        'standby',
+        'unconnected',
+        'pending_ack',
+        'acked',
+        'in_progress',
+        'awaiting_approval',
+        'awaiting_review',
+        'pass',
+        'fail',
+        'not_run',
+        'expired_or_blocked'
+      ],
+      fallback: 'pending_ack'
+    },
+    stageLabel: { kind: 'string', maxLen: 48, fallback: '待 ACK' },
+    businessVerdict: { kind: 'enum', values: ['PASS', 'FAIL', 'NOT RUN'], fallback: null },
+    independentReviewStatus: {
+      kind: 'enum',
+      values: ['PASS', 'CONDITIONAL_PASS', 'FAIL', 'NOT RUN', 'UNVERIFIED'],
+      fallback: null
+    },
+    nextTaskReady: { kind: 'boolean', fallback: false },
+    sha: { kind: 'sha', fallback: null },
+    triggerMode: { kind: 'enum', values: RECEPTION_MODES, fallback: 'unreceived' },
+    observedAt: { kind: 'iso', fallback: null }
+  }
+};
+
+const WORKBENCH_SCHEMA = {
+  kind: 'object',
+  nullable: true,
+  fields: {
+    schemaVersion: { kind: 'string', maxLen: 32, fallback: 'tower-workbench/v1' },
+    transportSuccessIsNotBusinessSuccess: { kind: 'boolean', fallback: true },
+    githubReadIsNotAutoWake: { kind: 'boolean', fallback: true },
+    codexStandbyDispatchBlocked: { kind: 'boolean', fallback: true },
+    museKarinaSingleMember: { kind: 'boolean', fallback: true },
+    uniqueMemberCount: { kind: 'number', min: 0, max: 50, fallback: 0 },
+    twoRoundAutoRelayStatus: { kind: 'enum', values: ['NOT RUN', 'PASS', 'FAIL'], fallback: 'NOT RUN' },
+    twoRoundAutoRelayNote: { kind: 'string', maxLen: 220, fallback: '尚未執行（NOT RUN）' },
+    realAndroidStatus: { kind: 'enum', values: ['NOT RUN', 'PASS', 'FAIL'], fallback: 'NOT RUN' },
+    stageCounts: WORKBENCH_STAGE_COUNTS_SCHEMA,
+    pipelineTasks: { kind: 'array', maxItems: 20, itemSchema: WORKBENCH_PIPELINE_TASK_SCHEMA },
+    updatedAt: { kind: 'iso', fallback: null }
+  }
+};
+
 const TASK_SCHEMA = {
   kind: 'object',
   nullable: true,
@@ -529,7 +638,14 @@ const TASK_SCHEMA = {
     sha: { kind: 'sha', fallback: null },
     deliverable: { kind: 'string', maxLen: 260, fallback: null },
     blocker: { kind: 'string', maxLen: 260, fallback: null },
-    acceptance: { kind: 'string', maxLen: 80, fallback: '等待接收' },
+    acceptance: { kind: 'string', maxLen: 120, fallback: '等待接收' },
+    businessVerdict: { kind: 'enum', values: ['PASS', 'FAIL', 'NOT RUN'], fallback: null },
+    independentReviewStatus: {
+      kind: 'enum',
+      values: ['PASS', 'CONDITIONAL_PASS', 'FAIL', 'NOT RUN', 'UNVERIFIED'],
+      fallback: null
+    },
+    nextTaskReady: { kind: 'boolean', fallback: false },
     supersededBy: { kind: 'string', maxLen: 80, fallback: null },
     compatibilityNote: { kind: 'string', maxLen: 260, fallback: null },
     scheduleEvidenceNote: { kind: 'string', maxLen: 240, fallback: null },
@@ -560,6 +676,8 @@ const SNAPSHOT_SCHEMA = {
     preservedRelease: RELEASE_SCHEMA,
     connection: CONNECTION_SCHEMA,
     reviewHandoff: REVIEW_HANDOFF_SCHEMA,
+    auxiliarySeats: { kind: 'array', maxItems: 10, itemSchema: AUXILIARY_SEAT_SCHEMA },
+    workbench: WORKBENCH_SCHEMA,
     floors: { kind: 'array', maxItems: 7, itemSchema: FLOOR_SCHEMA },
     tasks: { kind: 'array', maxItems: 50, itemSchema: TASK_SCHEMA }
   }

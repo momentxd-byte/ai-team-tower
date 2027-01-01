@@ -6,6 +6,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,10 +14,142 @@ import { fileURLToPath } from 'node:url';
 import { resolveRealAgentQuota } from '../src/data/quotaRegistry.js';
 import { sanitizePublicSnapshot } from '../src/data/whitelist.js';
 import { mergeLiveGitHubIntoRealSnapshot } from '../src/data/provider.js';
+import {
+  fetchReadOnlyGitHubRegistrySnapshot,
+  VERIFIED_ISSUE11_REGISTRY_SPEC
+} from '../src/data/relayWorkbench.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 const REPO = 'momentxd-byte/ai-team-tower';
+const REGISTRY_ALLOWED_URLS = new Set([
+  `https://api.github.com/repos/${REPO}/branches/dev/tower-team-001`,
+  `https://api.github.com/repos/${REPO}/branches/main`,
+  ...VERIFIED_ISSUE11_REGISTRY_SPEC.map(
+    (s) => `https://api.github.com/repos/${REPO}/issues/comments/${s.commentId}`
+  )
+]);
+const MAX_REGISTRY_GETS = 6;
+const REGISTRY_GET_TIMEOUT_MS = 10_000;
+
+async function runRegistryReadOnlyMode() {
+  const observedAt = new Date().toISOString();
+  const getRequests = [];
+  let requestCount = 0;
+
+  const strictPublicGetFetch = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase();
+    if (method !== 'GET') {
+      throw new Error(`FORBIDDEN_HTTP_METHOD_${method}`);
+    }
+    if (!REGISTRY_ALLOWED_URLS.has(url)) {
+      throw new Error(`DISALLOWED_PUBLIC_URL_${url}`);
+    }
+    requestCount += 1;
+    if (requestCount > MAX_REGISTRY_GETS) {
+      throw new Error(`EXCEEDED_MAX_GET_BUDGET_${MAX_REGISTRY_GETS}`);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException(`TIMEOUT_AFTER_${REGISTRY_GET_TIMEOUT_MS}MS`, 'TimeoutError'));
+    }, REGISTRY_GET_TIMEOUT_MS);
+    let res;
+    let bodyText;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        redirect: 'error',
+        signal: controller.signal,
+        headers: { Accept: 'application/vnd.github+json' }
+      });
+      if (res?.redirected === true) {
+        throw new Error(`FORBIDDEN_REDIRECT_RESPONSE_${url}`);
+      }
+      if (typeof res?.url === 'string' && res.url !== '' && res.url !== url) {
+        throw new Error(`UNEXPECTED_RESPONSE_URL_${res.url}`);
+      }
+      if (typeof res?.text === 'function') {
+        bodyText = await res.text();
+      } else {
+        bodyText = JSON.stringify(await res.json());
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    getRequests.push({ url, http_status: res.status });
+    return {
+      ok: Boolean(res.ok),
+      status: res.status,
+      redirected: Boolean(res.redirected),
+      url: res.url || '',
+      json: async () => JSON.parse(bodyText)
+    };
+  };
+
+  const result = await fetchReadOnlyGitHubRegistrySnapshot({
+    fetchImpl: strictPublicGetFetch,
+    nowAt: observedAt
+  });
+
+  const branchHeads = result.registryContract?.branch_heads || null;
+  const sanitizedRecords = Array.isArray(result.records)
+    ? result.records.map((r) => ({
+        task_id: r.task_id,
+        state: r.state,
+        business_verdict: r.business_verdict,
+        independent_review_status: r.independent_review_status,
+        delivered_sha: r.delivered_sha,
+        reviewed_sha: r.reviewed_sha,
+        evidence_comment_id: r.evidence_comment_id,
+        evidence_url: r.evidence_url,
+        evidence_body_sha256: r.evidence_body_sha256,
+        github_created_at: r.github_created_at,
+        github_updated_at: r.github_updated_at,
+        shared_account_caveat: Boolean(r.shared_account_caveat)
+      }))
+    : [];
+
+  const payloadWithoutHash = {
+    schema: 'tower-registry-readonly-evidence/v1',
+    observed_at: observedAt,
+    repo: REPO,
+    ok: Boolean(result.ok),
+    code: result.code || 'UNKNOWN',
+    branch_heads: branchHeads,
+    records: sanitizedRecords,
+    get_requests_count: getRequests.length,
+    get_requests: getRequests.sort((a, b) => a.url.localeCompare(b.url)),
+    candidate_only: true,
+    dot_formal_acceptance: false,
+    actualDispatchPerformed: false,
+    executorWired: false,
+    published: false,
+    callerIdentityAuthenticated: false,
+    sharedGithubAccountCaveat: '共用 GitHub 帳號（momentxd-byte）不等於各 AI 獨立身分認證',
+    evidence_hash_scope: 'full_sanitized_payload_excluding_evidence_sha256',
+    evidence_hash_is_signature: false,
+    real_external_dispatch_status: 'NOT RUN',
+    real_identity_auth_status: 'NOT RUN',
+    real_stop_isolation_status: 'NOT RUN',
+    cross_platform_fencing_status: 'NOT RUN'
+  };
+  const evidenceSha256 = createHash('sha256')
+    .update(JSON.stringify(payloadWithoutHash), 'utf8')
+    .digest('hex');
+
+  const payload = {
+    ...payloadWithoutHash,
+    evidence_sha256: evidenceSha256
+  };
+
+  process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
+  return result.ok ? 0 : 1;
+}
+
+if (process.argv.includes('--registry-read-only')) {
+  const exitCode = await runRegistryReadOnlyMode();
+  process.exit(exitCode);
+}
 
 function ghApiJson(endpoint) {
   const out = execFileSync('gh', ['api', endpoint], { encoding: 'utf-8' });
