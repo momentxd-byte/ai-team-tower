@@ -23,6 +23,7 @@ from scripts.dynamic_dispatch_lease_lab import (
     mark_task_unknown,
     record_ack,
     recovery_claim_task,
+    register_lab_isolation_proof,
     run_lab_demo,
     submit_result,
 )
@@ -50,6 +51,8 @@ class DynamicDispatchLeaseLabTest(unittest.TestCase):
         self.assertEqual(race["loser_code"], "LEASE_HELD_BY_OTHER")
 
         fencing = summary["expiry_reclaim_and_fencing"]
+        self.assertIs(fencing["bare_reclaim_blocked"]["claimed"], False)
+        self.assertEqual(fencing["bare_reclaim_blocked"]["code"], "LEASE_EXPIRED_REQUIRES_RECOVERY_GATE")
         self.assertEqual(fencing["old_fencing_token"], 1)
         self.assertEqual(fencing["new_fencing_token"], 2)
         self.assertIs(fencing["stale_submit_result"]["accepted"], False)
@@ -68,7 +71,8 @@ class DynamicDispatchLeaseLabTest(unittest.TestCase):
         reopen = summary["restarted_process_db_reopen"]
         self.assertEqual(reopen["lab_lease_001"]["status"], "completed")
         self.assertEqual(reopen["lab_lease_001"]["fencing_token"], 2)
-        self.assertIn("RECLAIMED_AFTER_EXPIRY", reopen["lab_lease_001"]["history_events"])
+        self.assertIn("EXPIRED_RECLAIM_BLOCKED_NEEDS_RECOVERY_GATE", reopen["lab_lease_001"]["history_events"])
+        self.assertIn("RECLAIMED_AFTER_VERIFIED_ISOLATION", reopen["lab_lease_001"]["history_events"])
         self.assertIn("STALE_TOKEN_REJECTED", reopen["lab_lease_001"]["history_events"])
         self.assertIn("COMPLETED", reopen["lab_lease_001"]["history_events"])
         self.assertEqual(reopen["lab_lease_fail_002"]["status"], "failed")
@@ -239,7 +243,17 @@ class DynamicDispatchLeaseLabTest(unittest.TestCase):
         ack1 = record_ack(self.db_path, "FAULT-CASE-03", "worker-a", 1, t0 + 2_000)
         self.assertIs(ack1["acked"], True)
 
-        # Confirmed isolated takeover -> strictly higher fencing_token=2
+        # Confirmed isolated takeover with registered single-use proof -> strictly higher fencing_token=2
+        reg_p3 = register_lab_isolation_proof(
+            self.db_path,
+            "lab-proof-worker-a-isolated-001",
+            "FAULT-CASE-03",
+            "worker-a",
+            1,
+            "confirmed_isolated",
+            t0 + 40_000,
+        )
+        self.assertIs(reg_p3["ok"], True)
         takeover = recovery_claim_task(
             self.db_path,
             "FAULT-CASE-03",
@@ -328,7 +342,19 @@ class DynamicDispatchLeaseLabTest(unittest.TestCase):
         self.assertIs(no_proof["claimed"], False)
         self.assertEqual(no_proof["code"], "UNKNOWN_FROZEN_NO_DUAL_EXECUTION")
 
-        # 4b) Claimed stopped BUT unfenced external side-effect -> blocked
+        # Register local synthetic proof bound to (FAULT-CASE-04, worker-a, token=1, confirmed_stopped)
+        reg_p4 = register_lab_isolation_proof(
+            self.db_path,
+            "lab-proof-worker-a-stopped-004",
+            "FAULT-CASE-04",
+            "worker-a",
+            1,
+            "confirmed_stopped",
+            t0 + 11_000,
+        )
+        self.assertIs(reg_p4["ok"], True)
+
+        # 4b) Confirmed stopped proof BUT unfenced external side-effect -> blocked (proof NOT consumed!)
         unfenced = recovery_claim_task(
             self.db_path,
             "FAULT-CASE-04",
@@ -385,6 +411,154 @@ class DynamicDispatchLeaseLabTest(unittest.TestCase):
         )
         self.assertIs(reclaim_done["claimed"], False)
         self.assertEqual(reclaim_done["code"], "ALREADY_COMPLETED")
+
+    def test_7_r2_bare_claim_cannot_reclaim_expired_lease(self) -> None:
+        t0 = 1_767_220_600_000
+        enqueue_task(self.db_path, "R2-BARE-EXPIRY-01", ALLOWED_REPO, "tower_public_readonly_check", t0)
+        c1 = claim_task(self.db_path, "R2-BARE-EXPIRY-01", "worker-a", t0 + 1_000, 30_000)
+        self.assertIs(c1["claimed"], True)
+        self.assertEqual(c1["fencing_token"], 1)
+
+        # TTL expired (+35s > 30s) but < 10min ACK timeout and NO proof -> bare claim_task MUST refuse
+        bare = claim_task(self.db_path, "R2-BARE-EXPIRY-01", "worker-b", t0 + 36_000, 30_000)
+        self.assertIs(bare["claimed"], False)
+        self.assertEqual(bare["code"], "LEASE_EXPIRED_REQUIRES_RECOVERY_GATE")
+        self.assertEqual(bare["state"], "UNKNOWN")
+        self.assertIs(bare["dual_execution_forbidden"], True)
+
+        inspected = inspect_task(self.db_path, "R2-BARE-EXPIRY-01")
+        self.assertEqual(inspected["task"]["owner_worker"], "worker-a")
+        self.assertEqual(inspected["task"]["fencing_token"], 1)
+        self.assertIn("EXPIRED_RECLAIM_BLOCKED_NEEDS_RECOVERY_GATE", [h["event_type"] for h in inspected["history"]])
+
+    def test_8_r2_single_use_bound_isolation_proof_rejects_replay_and_mismatch(self) -> None:
+        t0 = 1_767_220_700_000
+        enqueue_task(self.db_path, "R2-PROOF-01", ALLOWED_REPO, "tower_public_readonly_check", t0)
+        c1 = claim_task(self.db_path, "R2-PROOF-01", "worker-a", t0 + 1_000, 30_000)
+        self.assertEqual(c1["fencing_token"], 1)
+
+        # 8a) Arbitrary unregistered 4-char string -> REJECTED
+        fake = recovery_claim_task(
+            self.db_path,
+            "R2-PROOF-01",
+            "worker-b",
+            t0 + 40_000,
+            30_000,
+            clock_trusted=True,
+            prior_worker_state="confirmed_stopped",
+            isolation_proof_ref="abcd",
+            external_write_mode="readonly_only",
+        )
+        self.assertIs(fake["claimed"], False)
+        self.assertEqual(fake["code"], "UNKNOWN_FROZEN_NO_DUAL_EXECUTION")
+        self.assertEqual(fake["reason_code"], "ISOLATION_PROOF_NOT_FOUND")
+
+        # 8b) Proof bound to wrong task/worker/token -> REJECTED
+        register_lab_isolation_proof(
+            self.db_path,
+            "lab-proof-wrong-binding",
+            "R2-PROOF-01",
+            "worker-other",
+            99,
+            "confirmed_stopped",
+            t0 + 40_000,
+        )
+        mismatch = recovery_claim_task(
+            self.db_path,
+            "R2-PROOF-01",
+            "worker-b",
+            t0 + 40_500,
+            30_000,
+            clock_trusted=True,
+            prior_worker_state="confirmed_stopped",
+            isolation_proof_ref="lab-proof-wrong-binding",
+            external_write_mode="readonly_only",
+        )
+        self.assertIs(mismatch["claimed"], False)
+        self.assertEqual(mismatch["code"], "UNKNOWN_FROZEN_NO_DUAL_EXECUTION")
+        self.assertEqual(mismatch["reason_code"], "ISOLATION_PROOF_BINDING_MISMATCH")
+
+        # 8c) Valid proof bound to (R2-PROOF-01, worker-a, token=1, confirmed_stopped) -> worker-b gets token=2
+        register_lab_isolation_proof(
+            self.db_path,
+            "lab-proof-worker-a-stopped",
+            "R2-PROOF-01",
+            "worker-a",
+            1,
+            "confirmed_stopped",
+            t0 + 41_000,
+        )
+        ok_b = recovery_claim_task(
+            self.db_path,
+            "R2-PROOF-01",
+            "worker-b",
+            t0 + 41_000,
+            30_000,
+            clock_trusted=True,
+            prior_worker_state="confirmed_stopped",
+            isolation_proof_ref="lab-proof-worker-a-stopped",
+            external_write_mode="readonly_only",
+        )
+        self.assertIs(ok_b["claimed"], True)
+        self.assertEqual(ok_b["fencing_token"], 2)
+        self.assertEqual(ok_b["proof_id_consumed"], "lab-proof-worker-a-stopped")
+
+        # 8d) Immediate replay of SAME proof by worker-c -> REJECTED (never mints token=3)
+        replay_c = recovery_claim_task(
+            self.db_path,
+            "R2-PROOF-01",
+            "worker-c",
+            t0 + 42_000,
+            30_000,
+            clock_trusted=True,
+            prior_worker_state="confirmed_stopped",
+            isolation_proof_ref="lab-proof-worker-a-stopped",
+            external_write_mode="readonly_only",
+        )
+        self.assertIs(replay_c["claimed"], False)
+        self.assertEqual(replay_c["code"], "UNKNOWN_FROZEN_NO_DUAL_EXECUTION")
+        self.assertEqual(replay_c["reason_code"], "ISOLATION_PROOF_ALREADY_CONSUMED")
+        self.assertIs(replay_c["dual_execution_forbidden"], True)
+
+        inspected = inspect_task(self.db_path, "R2-PROOF-01")
+        self.assertEqual(inspected["task"]["owner_worker"], "worker-b")
+        self.assertEqual(inspected["task"]["fencing_token"], 2)
+
+    def test_9_r2_record_ack_rejects_pre_lease_and_expired_ack(self) -> None:
+        t0 = 1_767_220_800_000
+        enqueue_task(self.db_path, "R2-ACK-BOUNDS-01", ALLOWED_REPO, "tower_public_readonly_check", t0)
+        c1 = claim_task(self.db_path, "R2-ACK-BOUNDS-01", "worker-a", t0 + 1_000, 30_000)
+        self.assertEqual(c1["leased_at_ms"], t0 + 1_000)
+        self.assertEqual(c1["lease_expires_at_ms"], t0 + 31_000)
+
+        # 9a) Pre-lease ACK (now < leased_at_ms) -> REJECTED, does NOT pollute acked_at_ms or updated_at_ms
+        early_ack = record_ack(self.db_path, "R2-ACK-BOUNDS-01", "worker-a", 1, t0 + 500)
+        self.assertIs(early_ack["acked"], False)
+        self.assertEqual(early_ack["code"], "ACK_BEFORE_LEASE_START")
+        s1 = inspect_task(self.db_path, "R2-ACK-BOUNDS-01")["task"]
+        self.assertIsNone(s1["acked_at_ms"])
+        self.assertEqual(s1["updated_at_ms"], t0 + 1_000)
+
+        # 9b) Expired ACK (now >= lease_expires_at_ms) -> REJECTED, does NOT pollute acked_at_ms or updated_at_ms
+        expired_ack = record_ack(self.db_path, "R2-ACK-BOUNDS-01", "worker-a", 1, t0 + 31_000)
+        self.assertIs(expired_ack["acked"], False)
+        self.assertEqual(expired_ack["code"], "LEASE_EXPIRED")
+        s2 = inspect_task(self.db_path, "R2-ACK-BOUNDS-01")["task"]
+        self.assertIsNone(s2["acked_at_ms"])
+        self.assertEqual(s2["updated_at_ms"], t0 + 1_000)
+
+        # 9c) Valid ACK inside [leased_at_ms, lease_expires_at_ms) -> ACCEPTED
+        valid_ack = record_ack(self.db_path, "R2-ACK-BOUNDS-01", "worker-a", 1, t0 + 10_000)
+        self.assertIs(valid_ack["acked"], True)
+        self.assertEqual(valid_ack["code"], "ACK_RECORDED")
+
+        # 9d) Late expired ACK after valid ACK -> REJECTED and does NOT overwrite valid acked_at_ms
+        late_overwrite = record_ack(self.db_path, "R2-ACK-BOUNDS-01", "worker-a", 1, t0 + 35_000)
+        self.assertIs(late_overwrite["acked"], False)
+        self.assertEqual(late_overwrite["code"], "LEASE_EXPIRED")
+        s3 = inspect_task(self.db_path, "R2-ACK-BOUNDS-01")["task"]
+        self.assertEqual(s3["acked_at_ms"], t0 + 10_000)
+        self.assertEqual(s3["updated_at_ms"], t0 + 10_000)
 
 
 if __name__ == "__main__":

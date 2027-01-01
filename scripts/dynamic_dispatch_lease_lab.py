@@ -71,6 +71,7 @@ def init_db(db_path: str) -> None:
                 owner_worker TEXT,
                 owner_pid INTEGER,
                 fencing_token INTEGER NOT NULL DEFAULT 0,
+                leased_at_ms INTEGER,
                 lease_expires_at_ms INTEGER,
                 not_before_ms INTEGER,
                 acked_at_ms INTEGER,
@@ -91,6 +92,21 @@ def init_db(db_path: str) -> None:
                 fencing_token INTEGER,
                 at_ms INTEGER NOT NULL,
                 detail TEXT
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS isolation_proofs (
+                proof_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                target_worker TEXT NOT NULL,
+                target_fencing_token INTEGER NOT NULL,
+                verified_state TEXT NOT NULL CHECK(verified_state IN ('confirmed_never_started', 'confirmed_stopped', 'confirmed_isolated')),
+                issued_at_ms INTEGER NOT NULL,
+                consumed_at_ms INTEGER,
+                consumed_by_worker TEXT,
+                consumed_for_new_token INTEGER
             );
             """
         )
@@ -175,9 +191,9 @@ def enqueue_task(
             """
             INSERT INTO tasks (
                 task_id, repo, operation, status, owner_worker, owner_pid,
-                fencing_token, lease_expires_at_ms, not_before_ms, acked_at_ms,
+                fencing_token, leased_at_ms, lease_expires_at_ms, not_before_ms, acked_at_ms,
                 created_at_ms, updated_at_ms, result_summary
-            ) VALUES (?, ?, ?, 'queued', NULL, NULL, 0, NULL, ?, NULL, ?, ?, NULL);
+            ) VALUES (?, ?, ?, 'queued', NULL, NULL, 0, NULL, NULL, ?, NULL, ?, ?, NULL);
             """,
             (clean_id, repo, operation, not_before_ms, now_ms, now_ms),
         )
@@ -317,8 +333,7 @@ def claim_task(
                 "fencing_token": current_token,
             }
 
-        is_expired_lease = status == "leased" and expires_at is not None and now_ms >= int(expires_at)
-        if status == "queued" or is_expired_lease:
+        if status == "queued":
             new_token = current_token + 1
             new_expires_at = now_ms + lease_ttl_ms
             cur = conn.execute(
@@ -328,11 +343,13 @@ def claim_task(
                     owner_worker = ?,
                     owner_pid = ?,
                     fencing_token = ?,
+                    leased_at_ms = ?,
                     lease_expires_at_ms = ?,
+                    acked_at_ms = NULL,
                     updated_at_ms = ?
-                WHERE task_id = ? AND fencing_token = ?;
+                WHERE task_id = ? AND status = 'queued' AND fencing_token = ?;
                 """,
-                (clean_worker, caller_pid, new_token, new_expires_at, now_ms, clean_id, current_token),
+                (clean_worker, caller_pid, new_token, now_ms, new_expires_at, now_ms, clean_id, current_token),
             )
             if cur.rowcount != 1:
                 conn.execute("ROLLBACK;")
@@ -343,11 +360,10 @@ def claim_task(
                     "worker_id": clean_worker,
                     "pid": caller_pid,
                 }
-            event = "RECLAIMED_AFTER_EXPIRY" if is_expired_lease else "CLAIMED"
             _log_history(
                 conn,
                 clean_id,
-                event,
+                "CLAIMED",
                 clean_worker,
                 caller_pid,
                 new_token,
@@ -357,13 +373,41 @@ def claim_task(
             conn.execute("COMMIT;")
             return {
                 "claimed": True,
-                "code": event,
+                "code": "CLAIMED",
                 "task_id": clean_id,
                 "worker_id": clean_worker,
                 "pid": caller_pid,
                 "fencing_token": new_token,
+                "leased_at_ms": now_ms,
                 "lease_expires_at_ms": new_expires_at,
                 "actual_agent_dispatch": False,
+            }
+
+        is_expired_lease = status == "leased" and expires_at is not None and now_ms >= int(expires_at)
+        if is_expired_lease:
+            _log_history(
+                conn,
+                clean_id,
+                "EXPIRED_RECLAIM_BLOCKED_NEEDS_RECOVERY_GATE",
+                clean_worker,
+                caller_pid,
+                current_token,
+                now_ms,
+                f"held_by={row['owner_worker']}(pid={row['owner_pid']}),expired_at={expires_at}",
+            )
+            conn.execute("COMMIT;")
+            return {
+                "claimed": False,
+                "code": "LEASE_EXPIRED_REQUIRES_RECOVERY_GATE",
+                "state": "UNKNOWN",
+                "dual_execution_forbidden": True,
+                "task_id": clean_id,
+                "worker_id": clean_worker,
+                "pid": caller_pid,
+                "active_owner_worker": row["owner_worker"],
+                "active_owner_pid": row["owner_pid"],
+                "active_fencing_token": current_token,
+                "lease_expires_at_ms": expires_at,
             }
 
         _log_history(
@@ -525,6 +569,83 @@ def submit_result(
         conn.close()
 
 
+def register_lab_isolation_proof(
+    db_path: str,
+    proof_id: str,
+    task_id: str,
+    target_worker: str,
+    target_fencing_token: int,
+    verified_state: str,
+    issued_at_ms: int,
+    *,
+    clock_trusted: bool = True,
+) -> dict:
+    """
+    LOCAL SYNTHETIC LAB FIXTURE ONLY.
+    Registers a single-use proof bound strictly to (task_id, target_worker, target_fencing_token, verified_state).
+    Does NOT prove real external cross-platform worker isolation (real distributed fencing remains NOT RUN).
+    """
+    if not clock_trusted or not _is_valid_ms(issued_at_ms):
+        return {"ok": False, "code": "UNKNOWN_CLOCK", "state": "UNKNOWN"}
+    clean_proof = str(proof_id or "").strip()
+    if len(clean_proof) < 4 or FORBIDDEN_SUMMARY_RE.search(clean_proof):
+        return {"ok": False, "code": "INVALID_PROOF_ID"}
+    if not isinstance(task_id, str) or not TASK_ID_RE.match(task_id.strip()):
+        return {"ok": False, "code": "INVALID_TASK_ID"}
+    if not isinstance(target_worker, str) or not WORKER_ID_RE.match(target_worker.strip()):
+        return {"ok": False, "code": "INVALID_WORKER_ID"}
+    if not isinstance(target_fencing_token, int) or isinstance(target_fencing_token, bool) or target_fencing_token <= 0:
+        return {"ok": False, "code": "INVALID_FENCING_TOKEN"}
+    if verified_state not in VERIFIED_PRIOR_STATES:
+        return {"ok": False, "code": "INVALID_VERIFIED_STATE"}
+
+    clean_id = task_id.strip()
+    clean_worker = target_worker.strip()
+    conn = _open_conn(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute(
+            """
+            INSERT INTO isolation_proofs (
+                proof_id, task_id, target_worker, target_fencing_token,
+                verified_state, issued_at_ms, consumed_at_ms, consumed_by_worker, consumed_for_new_token
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL);
+            """,
+            (clean_proof, clean_id, clean_worker, target_fencing_token, verified_state, issued_at_ms),
+        )
+        _log_history(
+            conn,
+            clean_id,
+            "LAB_ISOLATION_PROOF_REGISTERED",
+            clean_worker,
+            os.getpid(),
+            target_fencing_token,
+            issued_at_ms,
+            f"proof={clean_proof[:60]},verified_state={verified_state}",
+        )
+        conn.execute("COMMIT;")
+        return {
+            "ok": True,
+            "code": "LAB_ISOLATION_PROOF_REGISTERED",
+            "proof_id": clean_proof,
+            "task_id": clean_id,
+            "target_worker": clean_worker,
+            "target_fencing_token": target_fencing_token,
+            "verified_state": verified_state,
+            "synthetic_lab_fixture_only": True,
+        }
+    except sqlite3.IntegrityError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
+        return {"ok": False, "code": "DUPLICATE_PROOF_ID", "proof_id": clean_proof}
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+
 def record_ack(
     db_path: str,
     task_id: str,
@@ -556,6 +677,30 @@ def record_ack(
             _log_history(conn, clean_id, "STALE_ACK_REJECTED", clean_worker, caller_pid, fencing_token, now_ms, f"expected_token={row['fencing_token']}")
             conn.execute("COMMIT;")
             return {"acked": False, "code": "STALE_FENCING_TOKEN", "task_id": clean_id}
+
+        leased_at_ms = row["leased_at_ms"]
+        expires_at = row["lease_expires_at_ms"]
+        if leased_at_ms is not None and now_ms < int(leased_at_ms):
+            _log_history(conn, clean_id, "INVALID_ACK_BEFORE_LEASE", clean_worker, caller_pid, fencing_token, now_ms, f"now_ms={now_ms} < leased_at_ms={int(leased_at_ms)}")
+            conn.execute("COMMIT;")
+            return {
+                "acked": False,
+                "code": "ACK_BEFORE_LEASE_START",
+                "task_id": clean_id,
+                "leased_at_ms": int(leased_at_ms),
+                "now_ms": now_ms,
+            }
+        if expires_at is None or now_ms >= int(expires_at):
+            _log_history(conn, clean_id, "STALE_ACK_REJECTED", clean_worker, caller_pid, fencing_token, now_ms, f"lease_expired_at={expires_at}")
+            conn.execute("COMMIT;")
+            return {
+                "acked": False,
+                "code": "LEASE_EXPIRED",
+                "task_id": clean_id,
+                "lease_expires_at_ms": expires_at,
+                "now_ms": now_ms,
+            }
+
         conn.execute(
             "UPDATE tasks SET acked_at_ms = ?, updated_at_ms = ? WHERE task_id = ? AND status = 'leased' AND fencing_token = ?;",
             (now_ms, now_ms, clean_id, fencing_token),
@@ -710,10 +855,10 @@ def recovery_claim_task(
                 """
                 UPDATE tasks
                 SET status = 'leased', owner_worker = ?, owner_pid = ?, fencing_token = ?,
-                    lease_expires_at_ms = ?, acked_at_ms = NULL, updated_at_ms = ?
+                    leased_at_ms = ?, lease_expires_at_ms = ?, acked_at_ms = NULL, updated_at_ms = ?
                 WHERE task_id = ? AND status = 'queued' AND fencing_token = ?;
                 """,
-                (clean_worker, caller_pid, new_token, new_expires_at, now_ms, clean_id, current_token),
+                (clean_worker, caller_pid, new_token, now_ms, new_expires_at, now_ms, clean_id, current_token),
             )
             _log_history(conn, clean_id, "CLAIMED", clean_worker, caller_pid, new_token, now_ms, f"recovery_gate_first_claim,expires_at_ms={new_expires_at}")
             conn.execute("COMMIT;")
@@ -724,12 +869,34 @@ def recovery_claim_task(
                 "worker_id": clean_worker,
                 "pid": caller_pid,
                 "fencing_token": new_token,
+                "leased_at_ms": now_ms,
                 "lease_expires_at_ms": new_expires_at,
                 "real_distributed_fencing_status": "NOT RUN",
             }
 
-        # status is 'leased' or 'unknown': require verified stop/isolation proof before ANY failover
+        # status is 'leased' or 'unknown': require verified stop/isolation proof bound to (task_id, current owner, current token, verified_state)
+        proof_row = None
+        proof_error = None
         if prior_worker_state not in VERIFIED_PRIOR_STATES or not proof_ok:
+            proof_error = "ISOLATION_PROOF_MISSING_OR_INVALID"
+        else:
+            proof_row = conn.execute(
+                "SELECT * FROM isolation_proofs WHERE proof_id = ?;",
+                (clean_proof,),
+            ).fetchone()
+            if proof_row is None:
+                proof_error = "ISOLATION_PROOF_NOT_FOUND"
+            elif proof_row["consumed_at_ms"] is not None:
+                proof_error = "ISOLATION_PROOF_ALREADY_CONSUMED"
+            elif (
+                proof_row["task_id"] != clean_id
+                or proof_row["target_worker"] != row["owner_worker"]
+                or int(proof_row["target_fencing_token"]) != current_token
+                or proof_row["verified_state"] != prior_worker_state
+            ):
+                proof_error = "ISOLATION_PROOF_BINDING_MISMATCH"
+
+        if proof_error is not None:
             if status == "leased" and ack_timeout_reached:
                 conn.execute("UPDATE tasks SET status = 'unknown', updated_at_ms = ? WHERE task_id = ?;", (now_ms, clean_id))
             _log_history(
@@ -740,12 +907,13 @@ def recovery_claim_task(
                 caller_pid,
                 current_token,
                 now_ms,
-                f"prior_worker_state={prior_worker_state},proof_ok={proof_ok},ack_timeout_reached={ack_timeout_reached}",
+                f"reason={proof_error},prior_worker_state={prior_worker_state},proof_ok={proof_ok},ack_timeout_reached={ack_timeout_reached}",
             )
             conn.execute("COMMIT;")
             return {
                 "claimed": False,
                 "code": "UNKNOWN_FROZEN_NO_DUAL_EXECUTION",
+                "reason_code": proof_error,
                 "state": "UNKNOWN",
                 "task_id": clean_id,
                 "worker_id": clean_worker,
@@ -757,7 +925,7 @@ def recovery_claim_task(
                 "real_distributed_fencing_status": "NOT RUN",
             }
 
-        # Even if prior worker state is claimed stopped/isolated, unfenced external writes CANNOT be claimed safe
+        # Even if prior worker state is verified stopped/isolated, unfenced external writes CANNOT be claimed safe
         if external_write_mode not in SAFE_EXTERNAL_WRITE_MODES:
             _log_history(
                 conn,
@@ -786,14 +954,36 @@ def recovery_claim_task(
 
         new_token = current_token + 1
         new_expires_at = now_ms + lease_ttl_ms
+        cur_proof = conn.execute(
+            """
+            UPDATE isolation_proofs
+            SET consumed_at_ms = ?, consumed_by_worker = ?, consumed_for_new_token = ?
+            WHERE proof_id = ? AND consumed_at_ms IS NULL AND task_id = ? AND target_worker = ? AND target_fencing_token = ?;
+            """,
+            (now_ms, clean_worker, new_token, clean_proof, clean_id, row["owner_worker"], current_token),
+        )
+        if cur_proof.rowcount != 1:
+            conn.execute("ROLLBACK;")
+            return {
+                "claimed": False,
+                "code": "UNKNOWN_FROZEN_NO_DUAL_EXECUTION",
+                "reason_code": "ISOLATION_PROOF_ALREADY_CONSUMED",
+                "state": "UNKNOWN",
+                "task_id": clean_id,
+                "pid": caller_pid,
+                "safe_to_failover": False,
+                "dual_execution_forbidden": True,
+                "real_distributed_fencing_status": "NOT RUN",
+            }
+
         cur = conn.execute(
             """
             UPDATE tasks
             SET status = 'leased', owner_worker = ?, owner_pid = ?, fencing_token = ?,
-                lease_expires_at_ms = ?, acked_at_ms = NULL, updated_at_ms = ?
+                leased_at_ms = ?, lease_expires_at_ms = ?, acked_at_ms = NULL, updated_at_ms = ?
             WHERE task_id = ? AND status IN ('leased', 'unknown') AND fencing_token = ?;
             """,
-            (clean_worker, caller_pid, new_token, new_expires_at, now_ms, clean_id, current_token),
+            (clean_worker, caller_pid, new_token, now_ms, new_expires_at, now_ms, clean_id, current_token),
         )
         if cur.rowcount != 1:
             conn.execute("ROLLBACK;")
@@ -818,8 +1008,10 @@ def recovery_claim_task(
             "pid": caller_pid,
             "old_fencing_token": current_token,
             "fencing_token": new_token,
+            "leased_at_ms": now_ms,
             "lease_expires_at_ms": new_expires_at,
             "prior_worker_state": prior_worker_state,
+            "proof_id_consumed": clean_proof,
             "external_write_mode": external_write_mode,
             "safe_to_failover": True,
             "real_distributed_fencing_status": "NOT RUN",
@@ -877,6 +1069,40 @@ def _spawn_claim_worker(
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
+def _spawn_recovery_worker(
+    db_path: str,
+    task_id: str,
+    worker_id: str,
+    now_ms: int,
+    lease_ttl_ms: int,
+    prior_worker_state: str,
+    proof_id: str,
+    external_write_mode: str = "readonly_only",
+) -> subprocess.Popen:
+    cmd = [
+        sys.executable,
+        os.path.abspath(__file__),
+        "--worker-recovery-claim",
+        "--db",
+        db_path,
+        "--task-id",
+        task_id,
+        "--worker-id",
+        worker_id,
+        "--now-ms",
+        str(now_ms),
+        "--lease-ttl-ms",
+        str(lease_ttl_ms),
+        "--prior-worker-state",
+        prior_worker_state,
+        "--proof-id",
+        proof_id,
+        "--external-write-mode",
+        external_write_mode,
+    ]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
 def run_lab_demo(db_path: str | None = None) -> dict:
     cleanup_dir = None
     if db_path is None:
@@ -913,16 +1139,43 @@ def run_lab_demo(db_path: str | None = None) -> dict:
         assert winner["fencing_token"] == 1
         assert loser["code"] == "LEASE_HELD_BY_OTHER"
 
-        # 3. Advance controlled local clock past TTL (+35s > 30s) -> losing worker reclaims in a fresh OS process with fencing_token=2
+        # 3a. Bare claim_task after TTL expiry MUST be blocked (no recovery bypass)
         t_expired = t0 + 35_000
-        p_reclaim = _spawn_claim_worker(db_path, "LAB-LEASE-001", loser["worker_id"], t_expired, ttl, None)
+        bare_reclaim = claim_task(db_path, "LAB-LEASE-001", loser["worker_id"], t_expired, ttl)
+        assert bare_reclaim["claimed"] is False
+        assert bare_reclaim["code"] == "LEASE_EXPIRED_REQUIRES_RECOVERY_GATE"
+
+        # 3b. Register local synthetic single-use isolation proof bound to (LAB-LEASE-001, winner, token=1, confirmed_isolated)
+        proof_id = "lab-demo-proof-lease-001-t1"
+        reg_proof = register_lab_isolation_proof(
+            db_path,
+            proof_id,
+            "LAB-LEASE-001",
+            winner["worker_id"],
+            winner["fencing_token"],
+            "confirmed_isolated",
+            t_expired,
+        )
+        assert reg_proof["ok"] is True
+
+        # 3c. Losing worker reclaims in a fresh OS process through unified recovery_claim_task -> fencing_token=2
+        p_reclaim = _spawn_recovery_worker(
+            db_path,
+            "LAB-LEASE-001",
+            loser["worker_id"],
+            t_expired,
+            ttl,
+            "confirmed_isolated",
+            proof_id,
+            "readonly_only",
+        )
         out_reclaim, err_reclaim = p_reclaim.communicate(timeout=15)
         if p_reclaim.returncode != 0:
             raise RuntimeError(f"Reclaim worker failed: {err_reclaim}")
         reclaim_res = json.loads(out_reclaim)
         assert reclaim_res["claimed"] is True
         assert reclaim_res["fencing_token"] == 2
-        assert reclaim_res["code"] == "RECLAIMED_AFTER_EXPIRY"
+        assert reclaim_res["code"] == "RECLAIMED_AFTER_VERIFIED_ISOLATION"
 
         # 4. Original winner attempts submit with stale fencing_token=1 -> REJECTED
         stale_submit = submit_result(
@@ -1011,10 +1264,12 @@ def run_lab_demo(db_path: str | None = None) -> dict:
                 "loser_code": loser["code"],
             },
             "expiry_reclaim_and_fencing": {
+                "bare_reclaim_blocked": bare_reclaim,
                 "reclaim_worker": reclaim_res["worker_id"],
                 "reclaim_pid": reclaim_res["pid"],
                 "old_fencing_token": winner["fencing_token"],
                 "new_fencing_token": reclaim_res["fencing_token"],
+                "proof_id_consumed": reclaim_res["proof_id_consumed"],
                 "stale_submit_result": stale_submit,
                 "valid_submit_result": valid_submit,
             },
@@ -1052,6 +1307,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Local SQLite persistent queue/lease/fencing lab (DYNAMIC-DISPATCH-05)")
     parser.add_argument("--run-demo", action="store_true", help="Run full multi-process SQLite lease/fencing lab experiment")
     parser.add_argument("--worker-claim", action="store_true", help="Internal child-process worker claim mode")
+    parser.add_argument("--worker-recovery-claim", action="store_true", help="Internal child-process recovery gate claim mode")
     parser.add_argument("--inspect-task", action="store_true", help="Reopen DB in a fresh process and inspect task + history")
     parser.add_argument("--db", type=str, default=None, help="Path to temporary SQLite DB file")
     parser.add_argument("--task-id", type=str, default=None)
@@ -1059,6 +1315,9 @@ def main() -> int:
     parser.add_argument("--now-ms", type=int, default=None)
     parser.add_argument("--lease-ttl-ms", type=int, default=30_000)
     parser.add_argument("--barrier-epoch", type=float, default=None)
+    parser.add_argument("--prior-worker-state", type=str, default="unknown")
+    parser.add_argument("--proof-id", type=str, default=None)
+    parser.add_argument("--external-write-mode", type=str, default="unfenced_external_write")
     args = parser.parse_args()
 
     if args.worker_claim:
@@ -1067,6 +1326,22 @@ def main() -> int:
             if delay > 0:
                 time.sleep(delay)
         res = claim_task(args.db, args.task_id, args.worker_id, args.now_ms, args.lease_ttl_ms, pid=os.getpid())
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if args.worker_recovery_claim:
+        res = recovery_claim_task(
+            args.db,
+            args.task_id,
+            args.worker_id,
+            args.now_ms,
+            args.lease_ttl_ms,
+            clock_trusted=True,
+            prior_worker_state=args.prior_worker_state,
+            isolation_proof_ref=args.proof_id,
+            external_write_mode=args.external_write_mode,
+            pid=os.getpid(),
+        )
         print(json.dumps(res, ensure_ascii=False))
         return 0
 
