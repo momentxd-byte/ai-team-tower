@@ -18,8 +18,11 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from scripts.result_publication_lab import (
+    dot_verify_and_advance_candidate,
+    enqueue_registry_candidate,
     init_publication_db,
     inspect_publication_state,
+    inspect_registry_candidate,
     publish_verified_result,
     register_lab_principal,
     seed_leased_task,
@@ -361,6 +364,125 @@ class ResultPublicationLabTest(unittest.TestCase):
             self.assertEqual(res["code"], "INVALID_EPOCH_OR_TOKEN")
 
         self.assertEqual(inspect_publication_state(self.db_path, "PUB-TYPE-11")["candidates"], [])
+
+    def _make_synthetic_registry_output(self, head_sha: str, main_sha: str, observed_at: str, **overrides) -> bytes:
+        base = {
+            "schema": "tower-registry-readonly-evidence/v1",
+            "observed_at": observed_at,
+            "repo": "momentxd-byte/ai-team-tower",
+            "ok": True,
+            "code": "REGISTRY_SNAPSHOT_BUILT",
+            "branch_heads": {
+                "dev/tower-team-001": head_sha,
+                "main": main_sha,
+            },
+            "records": [],
+            "get_requests_count": 6,
+            "get_requests": [
+                {"url": f"https://api.github.com/repos/momentxd-byte/ai-team-tower/branches/main", "http_status": 200},
+                {"url": f"https://api.github.com/repos/momentxd-byte/ai-team-tower/branches/dev/tower-team-001", "http_status": 200},
+                {"url": "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/1", "http_status": 200},
+                {"url": "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/2", "http_status": 200},
+                {"url": "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/3", "http_status": 200},
+                {"url": "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/4", "http_status": 200},
+            ],
+            "candidate_only": True,
+            "dot_formal_acceptance": False,
+            "actualDispatchPerformed": False,
+            "executorWired": False,
+            "published": False,
+            "callerIdentityAuthenticated": False,
+            "sharedGithubAccountCaveat": "shared",
+            "evidence_hash_scope": "full_sanitized_payload_excluding_evidence_sha256",
+            "evidence_hash_is_signature": False,
+            "real_external_dispatch_status": "NOT RUN",
+            "real_identity_auth_status": "NOT RUN",
+            "real_stop_isolation_status": "NOT RUN",
+            "cross_platform_fencing_status": "NOT RUN",
+        }
+        base.update(overrides)
+        digest = hashlib.sha256(
+            json.dumps(base, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        base["evidence_sha256"] = digest
+        return (json.dumps(base, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    def test_12_merge_gate_candidate_queue_and_dot_verify_advance(self) -> None:
+        head_sha = "c80e5e82ea1efd2831b461f3106862e0f5aa278e"
+        main_sha = "0a289b3a883884ad2f5f2e2e48bac7a998c449cb"
+        issue_url = "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8276616085"
+        observed_at = "2027-01-01T08:40:00.000Z"
+        now_utc = "2027-01-01T08:40:30.000Z"
+
+        raw_ok = self._make_synthetic_registry_output(head_sha, main_sha, observed_at)
+        raw_sha = hashlib.sha256(raw_ok).hexdigest()
+
+        # 12a) Enqueue valid candidate -> CANDIDATE_PENDING_DOT, next task stays BLOCKED_PENDING_REVIEW
+        enq = enqueue_registry_candidate(
+            self.db_path, "GATE-CAND-01", raw_ok, head_sha, main_sha, issue_url, now_utc, next_task_id="GATE-NEXT-02"
+        )
+        self.assertIs(enq["queued"], True)
+        self.assertEqual(enq["state"], "CANDIDATE_PENDING_DOT")
+        self.assertEqual(enq["next_task_state"], "BLOCKED_PENDING_REVIEW")
+        self.assertIs(enq["dot_formal_acceptance"], False)
+        self.assertIs(enq["evidence_hash_is_signature"], False)
+        self.assertEqual(enq["raw_output_sha256"], raw_sha)
+
+        # 12b) Duplicate rejected
+        dup = enqueue_registry_candidate(
+            self.db_path, "GATE-CAND-01", raw_ok, head_sha, main_sha, issue_url, now_utc, next_task_id="GATE-NEXT-02"
+        )
+        self.assertIs(dup["queued"], False)
+        self.assertEqual(dup["code"], "DUPLICATE_TASK_ID")
+
+        # 12c) Stale / future / UNKNOWN / missing evidence URL / SHA mismatch / tampered hash rejected
+        stale = enqueue_registry_candidate(
+            self.db_path, "GATE-STALE", raw_ok, head_sha, main_sha, issue_url, "2027-01-01T08:50:00.000Z"
+        )
+        self.assertEqual(stale["code"], "STALE_CANDIDATE_OUTPUT")
+        future = enqueue_registry_candidate(
+            self.db_path, "GATE-FUTURE", raw_ok, head_sha, main_sha, issue_url, "2027-01-01T08:39:00.000Z"
+        )
+        self.assertEqual(future["code"], "FUTURE_OBSERVED_AT")
+        raw_unk = self._make_synthetic_registry_output(head_sha, main_sha, observed_at, ok=False, code="UNKNOWN")
+        unk = enqueue_registry_candidate(self.db_path, "GATE-UNK", raw_unk, head_sha, main_sha, issue_url, now_utc)
+        self.assertEqual(unk["code"], "CANDIDATE_NOT_OK_OR_UNKNOWN")
+        bad_url = enqueue_registry_candidate(
+            self.db_path, "GATE-URL", raw_ok, head_sha, main_sha, "https://example.invalid/not-issue-11", now_utc
+        )
+        self.assertEqual(bad_url["code"], "INVALID_ISSUE_EVIDENCE_URL")
+        bad_sha = enqueue_registry_candidate(
+            self.db_path, "GATE-SHA", raw_ok, "0" * 40, main_sha, issue_url, now_utc
+        )
+        self.assertEqual(bad_sha["code"], "BRANCH_SHA_MISMATCH")
+
+        # 12d) Dot verify without explicit confirm or with same next_task_id -> REJECTED
+        no_confirm = dot_verify_and_advance_candidate(
+            self.db_path, "GATE-CAND-01", head_sha, raw_sha, "GATE-NEXT-02", issue_url, now_utc, dot_authorized_confirm=False
+        )
+        self.assertIs(no_confirm["verified"], False)
+        self.assertEqual(no_confirm["code"], "MISSING_DOT_CONFIRMATION")
+
+        same_next = dot_verify_and_advance_candidate(
+            self.db_path, "GATE-CAND-01", head_sha, raw_sha, "GATE-CAND-01", issue_url, now_utc, dot_authorized_confirm=True
+        )
+        self.assertIs(same_next["verified"], False)
+        self.assertEqual(same_next["code"], "INVALID_TASK_OR_NEXT_TASK_ID")
+
+        # 12e) Explicit Dot verify with matching SHA, raw hash & different next_task_id -> READY
+        ok_adv = dot_verify_and_advance_candidate(
+            self.db_path, "GATE-CAND-01", head_sha, raw_sha, "GATE-NEXT-02", issue_url, now_utc, dot_authorized_confirm=True
+        )
+        self.assertIs(ok_adv["verified"], True)
+        self.assertEqual(ok_adv["state"], "DOT_VERIFIED")
+        self.assertEqual(ok_adv["next_task_state"], "READY")
+        self.assertIs(ok_adv["published"], False)
+
+        # Readback from disk confirms persisted state & audit trail
+        persisted = inspect_registry_candidate(self.db_path, "GATE-CAND-01")
+        self.assertEqual(persisted["candidate"]["state"], "DOT_VERIFIED")
+        self.assertEqual(persisted["candidate"]["next_task_state"], "READY")
+        self.assertIn("DOT_VERIFIED_NEXT_READY", [a["event_type"] for a in persisted["audit_log"]])
 
 
 if __name__ == "__main__":

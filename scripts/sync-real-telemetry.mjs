@@ -54,6 +54,7 @@ async function runRegistryReadOnlyMode() {
       controller.abort(new DOMException(`TIMEOUT_AFTER_${REGISTRY_GET_TIMEOUT_MS}MS`, 'TimeoutError'));
     }, REGISTRY_GET_TIMEOUT_MS);
     let res;
+    let bodyText;
     try {
       res = await fetch(url, {
         method: 'GET',
@@ -61,17 +62,28 @@ async function runRegistryReadOnlyMode() {
         signal: controller.signal,
         headers: { Accept: 'application/vnd.github+json' }
       });
+      if (res?.redirected === true) {
+        throw new Error(`FORBIDDEN_REDIRECT_RESPONSE_${url}`);
+      }
+      if (typeof res?.url === 'string' && res.url !== '' && res.url !== url) {
+        throw new Error(`UNEXPECTED_RESPONSE_URL_${res.url}`);
+      }
+      if (typeof res?.text === 'function') {
+        bodyText = await res.text();
+      } else {
+        bodyText = JSON.stringify(await res.json());
+      }
     } finally {
       clearTimeout(timer);
     }
-    if (res?.redirected === true) {
-      throw new Error(`FORBIDDEN_REDIRECT_RESPONSE_${url}`);
-    }
-    if (typeof res?.url === 'string' && res.url !== '' && res.url !== url) {
-      throw new Error(`UNEXPECTED_RESPONSE_URL_${res.url}`);
-    }
     getRequests.push({ url, http_status: res.status });
-    return res;
+    return {
+      ok: Boolean(res.ok),
+      status: res.status,
+      redirected: Boolean(res.redirected),
+      url: res.url || '',
+      json: async () => JSON.parse(bodyText)
+    };
   };
 
   const result = await fetchReadOnlyGitHubRegistrySnapshot({

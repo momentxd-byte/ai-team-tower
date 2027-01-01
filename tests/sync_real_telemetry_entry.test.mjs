@@ -130,3 +130,24 @@ test('TOWER-BACKEND-ENTRY-01-R2 (synthetic): evidence_sha256 covers full payload
   };
   assert.notEqual(computeFullPayloadHash(tamperedRequests), originalHash);
 });
+
+test('TOWER-MERGE-GATE-01 (synthetic): timeout AbortSignal remains active during response body read (res.text)', () => {
+  const preloadSlowBody = `
+    globalThis.fetch = async (url, init) => ({
+      ok: true,
+      status: 200,
+      redirected: false,
+      url,
+      text: async () => {
+        if (init.signal.aborted) throw new Error('PREMATURE_ABORT');
+        throw new DOMException('BODY_TIMEOUT_AFTER_10000MS', 'TimeoutError');
+      },
+      json: async () => ({})
+    });
+  `;
+  const { exitCode, parsed } = runWithPreload(preloadSlowBody);
+  assert.equal(exitCode, 1);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.code, 'GITHUB_READ_FAILED');
+  assert.equal(parsed.get_requests_count, 0, 'body read timeout must fail closed before recording GET success');
+});
