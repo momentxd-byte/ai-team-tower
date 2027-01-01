@@ -30,6 +30,7 @@ const REGISTRY_ALLOWED_URLS = new Set([
   )
 ]);
 const MAX_REGISTRY_GETS = 6;
+const REGISTRY_GET_TIMEOUT_MS = 10_000;
 
 async function runRegistryReadOnlyMode() {
   const observedAt = new Date().toISOString();
@@ -48,10 +49,27 @@ async function runRegistryReadOnlyMode() {
     if (requestCount > MAX_REGISTRY_GETS) {
       throw new Error(`EXCEEDED_MAX_GET_BUDGET_${MAX_REGISTRY_GETS}`);
     }
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: { Accept: 'application/vnd.github+json' }
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException(`TIMEOUT_AFTER_${REGISTRY_GET_TIMEOUT_MS}MS`, 'TimeoutError'));
+    }, REGISTRY_GET_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        redirect: 'error',
+        signal: controller.signal,
+        headers: { Accept: 'application/vnd.github+json' }
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (res?.redirected === true) {
+      throw new Error(`FORBIDDEN_REDIRECT_RESPONSE_${url}`);
+    }
+    if (typeof res?.url === 'string' && res.url !== '' && res.url !== url) {
+      throw new Error(`UNEXPECTED_RESPONSE_URL_${res.url}`);
+    }
     getRequests.push({ url, http_status: res.status });
     return res;
   };
@@ -79,22 +97,14 @@ async function runRegistryReadOnlyMode() {
       }))
     : [];
 
-  const coreForHash = {
+  const payloadWithoutHash = {
     schema: 'tower-registry-readonly-evidence/v1',
     observed_at: observedAt,
     repo: REPO,
     ok: Boolean(result.ok),
     code: result.code || 'UNKNOWN',
     branch_heads: branchHeads,
-    records: sanitizedRecords
-  };
-  const evidenceSha256 = createHash('sha256')
-    .update(JSON.stringify(coreForHash), 'utf8')
-    .digest('hex');
-
-  const payload = {
-    ...coreForHash,
-    evidence_sha256: evidenceSha256,
+    records: sanitizedRecords,
     get_requests_count: getRequests.length,
     get_requests: getRequests.sort((a, b) => a.url.localeCompare(b.url)),
     candidate_only: true,
@@ -104,10 +114,20 @@ async function runRegistryReadOnlyMode() {
     published: false,
     callerIdentityAuthenticated: false,
     sharedGithubAccountCaveat: '共用 GitHub 帳號（momentxd-byte）不等於各 AI 獨立身分認證',
+    evidence_hash_scope: 'full_sanitized_payload_excluding_evidence_sha256',
+    evidence_hash_is_signature: false,
     real_external_dispatch_status: 'NOT RUN',
     real_identity_auth_status: 'NOT RUN',
     real_stop_isolation_status: 'NOT RUN',
     cross_platform_fencing_status: 'NOT RUN'
+  };
+  const evidenceSha256 = createHash('sha256')
+    .update(JSON.stringify(payloadWithoutHash), 'utf8')
+    .digest('hex');
+
+  const payload = {
+    ...payloadWithoutHash,
+    evidence_sha256: evidenceSha256
   };
 
   process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
