@@ -1735,9 +1735,10 @@ test('TOWER-TEAM-001 P0-9 (DYNAMIC-DISPATCH-04 Read-Only Registry Adapter Candid
   assert.equal(httpFail.code, 'GITHUB_READ_FAILED');
 });
 
-test('TOWER-CACHE-01 P0-10: Candidate 0.3.4 version parity, relayWorkbench.js SW pre-cache, and old v0.3.4-r2 / v0.3.4-r1 / v0.3.3-r1 -> v0.3.4-r3 cache eviction', async () => {
+test('TOWER-CACHE-01 P0-10: Candidate 0.3.4 version parity, relayWorkbench.js SW pre-cache, and old r3/r2/r1/v0.3.3-r1 -> v0.3.4-r4 cache eviction', async () => {
   const expectedVersion = '0.3.4';
-  const expectedCacheName = 'ai-team-tower-v0.3.4-r3';
+  const expectedCacheName = 'ai-team-tower-v0.3.4-r4';
+  const oldR3CacheName = 'ai-team-tower-v0.3.4-r3';
   const oldR2CacheName = 'ai-team-tower-v0.3.4-r2';
   const oldR1CacheName = 'ai-team-tower-v0.3.4-r1';
   const oldProdCacheName = 'ai-team-tower-v0.3.3-r1';
@@ -1772,6 +1773,7 @@ test('TOWER-CACHE-01 P0-10: Candidate 0.3.4 version parity, relayWorkbench.js SW
   // Execute real sw.js inside an isolated sandbox to verify install, activate old->new cache cleanup & GET_VERSION
   const listeners = new Map();
   const cacheStore = new Map([
+    [oldR3CacheName, new Set(['./index.html', './sw.js'])],
     [oldR2CacheName, new Set(['./index.html', './sw.js'])],
     [oldR1CacheName, new Set(['./index.html', './sw.js'])],
     [oldProdCacheName, new Set(['./index.html', './sw.js'])],
@@ -1823,7 +1825,7 @@ test('TOWER-CACHE-01 P0-10: Candidate 0.3.4 version parity, relayWorkbench.js SW
   };
   vm.runInNewContext(swSource, sandbox, { filename: 'sw.js' });
 
-  // 1) GET_VERSION reports 0.3.4 & ai-team-tower-v0.3.4-r3 (distinct from old r2/r1 & prod v0.3.3-r1)
+  // 1) GET_VERSION reports 0.3.4 & ai-team-tower-v0.3.4-r4 (distinct from old r3/r2/r1 & prod v0.3.3-r1)
   let versionReply = null;
   listeners.get('message')({
     data: { type: 'GET_VERSION' },
@@ -1831,6 +1833,7 @@ test('TOWER-CACHE-01 P0-10: Candidate 0.3.4 version parity, relayWorkbench.js SW
   });
   assert.equal(versionReply?.version, expectedVersion);
   assert.equal(versionReply?.cacheName, expectedCacheName);
+  assert.notEqual(versionReply.cacheName, oldR3CacheName);
   assert.notEqual(versionReply.cacheName, oldR2CacheName);
   assert.notEqual(versionReply.cacheName, oldR1CacheName);
   assert.notEqual(versionReply.cacheName, oldProdCacheName);
@@ -1848,16 +1851,17 @@ test('TOWER-CACHE-01 P0-10: Candidate 0.3.4 version parity, relayWorkbench.js SW
     assert.ok(existsSync(new URL(`../${asset.replace(/^\.\//, '')}`, import.meta.url)), `Missing SW asset on disk: ${asset}`);
   }
 
-  // 3) activate evicts old ai-team-tower-v0.3.4-r2, v0.3.4-r1, v0.3.3-r1 & v0.3.2-r1, keeps v0.3.4-r3 and unrelated cache
+  // 3) activate evicts old ai-team-tower-v0.3.4-r3, r2, r1, v0.3.3-r1 & v0.3.2-r1, keeps v0.3.4-r4 and unrelated cache
   let activatePromise = null;
   listeners.get('activate')({ waitUntil(p) { activatePromise = p; } });
   await activatePromise;
   assert.equal(claimed, true);
+  assert.equal(cacheStore.has(oldR3CacheName), false, 'Old v0.3.4-r3 cache must be deleted on activate');
   assert.equal(cacheStore.has(oldR2CacheName), false, 'Old v0.3.4-r2 cache must be deleted on activate');
   assert.equal(cacheStore.has(oldR1CacheName), false, 'Old v0.3.4-r1 cache must be deleted on activate');
   assert.equal(cacheStore.has(oldProdCacheName), false, 'Old v0.3.3-r1 cache must be deleted on activate');
   assert.equal(cacheStore.has('ai-team-tower-v0.3.2-r1'), false, 'Old v0.3.2-r1 cache must be deleted on activate');
-  assert.equal(cacheStore.has(expectedCacheName), true, 'New v0.3.4-r3 cache must remain active');
+  assert.equal(cacheStore.has(expectedCacheName), true, 'New v0.3.4-r4 cache must remain active');
   assert.equal(cacheStore.has('unrelated-origin-cache-v1'), true, 'Unrelated cache must stay untouched');
-  assert.deepEqual(deletedKeys.sort(), ['ai-team-tower-v0.3.2-r1', oldProdCacheName, oldR1CacheName, oldR2CacheName]);
+  assert.deepEqual(deletedKeys.sort(), ['ai-team-tower-v0.3.2-r1', oldProdCacheName, oldR1CacheName, oldR2CacheName, oldR3CacheName]);
 });

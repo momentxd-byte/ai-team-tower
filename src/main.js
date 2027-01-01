@@ -13,19 +13,10 @@ const SW_UPDATE_MIN_INTERVAL_MS = 5 * 60_000;
 const providers = createProviders();
 const sceneAdapter = createTowerSceneAdapter('2.5d');
 
-function isCentralOptInEnabled() {
-  try {
-    return new URLSearchParams(window.location.search).get('central') === '1';
-  } catch {
-    return false;
-  }
-}
-
 const state = {
   tab: 'tower',
   theme: getInitialTheme(),
   dataMode: getInitialDataMode(), // 'real' | 'mock' (strictly isolated, never mixed)
-  centralOptIn: isCentralOptInEnabled(),
   selectedFloor: 5,
   statusFilter: 'all',
   taskFilter: 'all',
@@ -132,7 +123,7 @@ function syncModeChrome() {
       const updatedStr = formatTimestampTpe(conn.fetchedAt || state.snapshot.generatedAt);
       if (isMock) {
         bannerText.textContent = `模擬展示模式（完全隔離）· ${updatedStr}`;
-      } else if (state.centralOptIn) {
+      } else {
         const cs = state.snapshot.centralStatus || {};
         const obsStr = formatTimestampTpe(cs.observedAt || conn.syncedAt || state.snapshot.syncedAt);
         const centralLabel = !cs.ok
@@ -145,26 +136,6 @@ function syncModeChrome() {
                 ? '中央唯讀（1 GET）· 部分不完整'
                 : '中央唯讀（1 GET）· 零 REST';
         bannerText.textContent = `${centralLabel} · 觀測 ${obsStr}`;
-      } else {
-        const syncKind = conn.liveConnected
-          ? '即時同步'
-          : conn.cacheFallback
-            ? '快取降級'
-            : '驗證快照';
-        const cadence =
-          state.pollPlan?.reason === 'normal_60s'
-            ? '60s 自動'
-            : state.pollPlan?.reason === 'throttled_medium'
-              ? '180s 節流'
-              : state.pollPlan?.reason === 'throttled_low' || state.pollPlan?.reason === 'throttled_reset_paced'
-                ? '低額度節流'
-                : state.pollPlan?.reason === 'backoff_403_429'
-                  ? '403/429 退避'
-                  : state.pollPlan?.reason === 'rate_limit_guard'
-                    ? '額度暫停'
-                    : '背景暫停';
-        const guardSuffix = conn.manualRefreshBlockedReason ? ' · 節流保護' : '';
-        bannerText.textContent = `${syncKind} · ${cadence}${guardSuffix} · ${updatedStr}`;
       }
     }
   }
@@ -175,8 +146,7 @@ function reschedulePolling() {
     rateLimit: state.snapshot?.connection?.rateLimit || null,
     isVisible: !document.hidden,
     dataMode: state.dataMode,
-    backoffUntilMs:
-      state.dataMode === 'real' && !state.centralOptIn ? providers.real.getBackoffUntilMs() : 0
+    backoffUntilMs: 0
   });
 }
 
@@ -199,12 +169,8 @@ async function refreshData({ silent = false, manual = false } = {}) {
   state.loading = true;
   if (!silent) syncModeChrome();
 
-  const activeProvider =
-    state.dataMode === 'mock'
-      ? providers.mock
-      : state.centralOptIn
-        ? providers.central
-        : providers.real;
+  // Real mode ALWAYS uses single-GET read-only central source; no query param bypass to legacy REST.
+  const activeProvider = state.dataMode === 'mock' ? providers.mock : providers.central;
   const nowMs = Date.now();
   try {
     state.snapshot = await activeProvider.fetchSnapshot(nowMs, { manual });

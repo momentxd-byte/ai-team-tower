@@ -449,4 +449,13 @@ test('TOWER-CENTRAL-PUBLISH-01: Fixed tower-status-data URL rejects dev/main/HTT
   assert.equal(fetchedUrls.some((u) => u.includes('api.github.com')), false);
 });
 
+test('TOWER-CENTRAL-PUBLISH-02: main.js unconditionally routes real mode to providers.central (no ?central=1 opt-in, no query bypass to legacy REST)', () => {
+  const mainJs = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(mainJs, /isCentralOptInEnabled/);
+  assert.doesNotMatch(mainJs, /centralOptIn/);
+  assert.doesNotMatch(mainJs, /providers\.real/);
+  assert.match(mainJs, /const activeProvider = state\.dataMode === 'mock' \? providers\.mock : providers\.central;/);
+});
+
+
 
