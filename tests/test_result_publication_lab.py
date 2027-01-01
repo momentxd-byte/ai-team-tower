@@ -297,6 +297,71 @@ class ResultPublicationLabTest(unittest.TestCase):
 
         self.assertIsNone(inspect_publication_state(self.db_path, "PUB-TIME-08")["published_result"])
 
+    def test_9_r2_causal_order_and_candidate_window_enforced(self) -> None:
+        payload = b"causal-order-bytes"
+        sha = hashlib.sha256(payload).hexdigest()
+        # Candidate submitted at t_start + 5000
+        sub = self._seed_and_submit("PUB-CAUSAL-09", payload)
+
+        # Publish at t_start + 1000 (< submitted_at_ms t_start + 5000) -> REJECTED
+        reversed_pub = publish_verified_result(
+            self.db_path, "PUB-CAUSAL-09", sub["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha, "worker-a", 1, 1, payload, self.t_start + 1_000
+        )
+        self.assertIs(reversed_pub["published"], False)
+        self.assertEqual(reversed_pub["code"], "INVALID_CAUSAL_ORDER")
+
+        # Corrupted DB candidate submitted_at_ms outside lease window -> REJECTED
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "UPDATE candidate_submissions SET submitted_at_ms = ? WHERE submission_id = ?;",
+            (self.t_start - 10, sub["submission_id"]),
+        )
+        conn.commit()
+        conn.close()
+        out_of_win = publish_verified_result(
+            self.db_path, "PUB-CAUSAL-09", sub["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha, "worker-a", 1, 1, payload, self.t_start + 10_000
+        )
+        self.assertIs(out_of_win["published"], False)
+        self.assertEqual(out_of_win["code"], "SUBMISSION_TIMESTAMP_OUT_OF_WINDOW")
+
+        self.assertIsNone(inspect_publication_state(self.db_path, "PUB-CAUSAL-09")["published_result"])
+
+    def test_10_r2_publish_rejects_bool_float_str_and_negative_ids(self) -> None:
+        payload = b"strict-types-pub"
+        sha = hashlib.sha256(payload).hexdigest()
+        sub = self._seed_and_submit("PUB-TYPE-10", payload)
+
+        # expected_epoch / expected_fencing_token: bool, float, str, <= 0
+        for bad_epoch, bad_tok in [(True, True), (True, 1), (1, True), (1.0, 1), (1, 1.0), ("1", 1), (1, "1"), (0, 1), (1, -2)]:
+            res = publish_verified_result(
+                self.db_path, "PUB-TYPE-10", sub["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha, "worker-a", bad_epoch, bad_tok, payload, self.t_start + 10_000
+            )
+            self.assertIs(res["published"], False, f"Should reject epoch={bad_epoch!r}, tok={bad_tok!r}")
+            self.assertEqual(res["code"], "INVALID_EPOCH_OR_TOKEN")
+
+        # submission_id: bool, float, str, <= 0
+        for bad_sub_id in (True, False, 1.0, "1", 0, -1, None):
+            res = publish_verified_result(
+                self.db_path, "PUB-TYPE-10", bad_sub_id, "reviewer-dot-a", PUB_A_TOKEN, sha, "worker-a", 1, 1, payload, self.t_start + 10_000
+            )
+            self.assertIs(res["published"], False, f"Should reject submission_id={bad_sub_id!r}")
+            self.assertEqual(res["code"], "INVALID_SUBMISSION_ID")
+
+        self.assertIsNone(inspect_publication_state(self.db_path, "PUB-TYPE-10")["published_result"])
+
+    def test_11_r2_submit_candidate_rejects_bool_float_str_epoch_and_token(self) -> None:
+        seed_leased_task(self.db_path, "PUB-TYPE-11", "worker-a", 1, 1, self.t_start, self.t_end)
+        payload = b"strict-types-sub"
+
+        for bad_epoch, bad_tok in [(True, 1.0), (True, 1), (1, True), (1.0, 1), (1, 1.0), ("1", 1), (1, "1"), (0, 1), (1, -1)]:
+            res = submit_candidate_artifact(
+                self.db_path, "PUB-TYPE-11", "worker-a", WORKER_TOKEN, bad_epoch, bad_tok, payload, self.t_start + 5_000
+            )
+            self.assertIs(res["accepted"], False, f"Should reject epoch={bad_epoch!r}, tok={bad_tok!r}")
+            self.assertEqual(res["code"], "INVALID_EPOCH_OR_TOKEN")
+
+        self.assertEqual(inspect_publication_state(self.db_path, "PUB-TYPE-11")["candidates"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

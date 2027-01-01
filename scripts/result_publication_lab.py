@@ -262,6 +262,8 @@ def submit_candidate_artifact(
     """
     if not clock_trusted or not _is_valid_ms(now_ms):
         return {**BASE_META, "accepted": False, "code": "UNKNOWN_CLOCK", "state": "UNKNOWN"}
+    if not _is_valid_pos_int(epoch) or not _is_valid_pos_int(fencing_token):
+        return {**BASE_META, "accepted": False, "code": "INVALID_EPOCH_OR_TOKEN"}
     if not isinstance(artifact_bytes, (bytes, bytearray)) or len(artifact_bytes) == 0:
         return {**BASE_META, "accepted": False, "code": "INVALID_ARTIFACT_BYTES"}
     raw = bytes(artifact_bytes)
@@ -381,6 +383,10 @@ def publish_verified_result(
     """
     if not clock_trusted or not _is_valid_ms(now_ms):
         return {**BASE_META, "published": False, "code": "UNKNOWN_CLOCK", "state": "UNKNOWN"}
+    if not _is_valid_pos_int(submission_id):
+        return {**BASE_META, "published": False, "code": "INVALID_SUBMISSION_ID"}
+    if not _is_valid_pos_int(expected_epoch) or not _is_valid_pos_int(expected_fencing_token):
+        return {**BASE_META, "published": False, "code": "INVALID_EPOCH_OR_TOKEN"}
     if not isinstance(artifact_bytes_for_verify, (bytes, bytearray)) or len(artifact_bytes_for_verify) == 0:
         return {**BASE_META, "published": False, "code": "INVALID_VERIFY_BYTES"}
 
@@ -474,6 +480,16 @@ def publish_verified_result(
             _audit(conn, clean_id, "PUBLISH_REJECTED", clean_pub, expected_epoch, expected_fencing_token, now_ms, "SUBMISSION_STALE_TOKEN")
             conn.execute("COMMIT;")
             return {**BASE_META, "published": False, "code": "STALE_FENCING_TOKEN", "pid": caller_pid}
+
+        sub_ts = sub["submitted_at_ms"]
+        if not _is_valid_ms(sub_ts) or int(sub_ts) < int(task["leased_at_ms"]) or int(sub_ts) >= int(task["lease_expires_at_ms"]):
+            _audit(conn, clean_id, "PUBLISH_REJECTED", clean_pub, expected_epoch, expected_fencing_token, now_ms, f"SUBMISSION_TIMESTAMP_OUT_OF_WINDOW:sub_ts={sub_ts}")
+            conn.execute("COMMIT;")
+            return {**BASE_META, "published": False, "code": "SUBMISSION_TIMESTAMP_OUT_OF_WINDOW", "pid": caller_pid}
+        if int(sub_ts) > now_ms:
+            _audit(conn, clean_id, "PUBLISH_REJECTED", clean_pub, expected_epoch, expected_fencing_token, now_ms, f"INVALID_CAUSAL_ORDER:sub_ts={sub_ts}>pub_ts={now_ms}")
+            conn.execute("COMMIT;")
+            return {**BASE_META, "published": False, "code": "INVALID_CAUSAL_ORDER", "pid": caller_pid}
 
         if clean_pub == sub["owner_worker"]:
             _audit(conn, clean_id, "PUBLISH_REJECTED", clean_pub, expected_epoch, expected_fencing_token, now_ms, "SELF_PUBLICATION_FORBIDDEN")
