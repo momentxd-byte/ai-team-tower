@@ -64,7 +64,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.endsWith('/data/central-status-candidate.json')) return;
+  if (url.pathname.endsWith('/data/central-status.json') || url.pathname.endsWith('/data/central-status-candidate.json')) return;
 
   // Navigation and real-snapshot.json: network-first with offline cache fallback
   if (request.mode === 'navigate' || url.pathname.endsWith('/data/real-snapshot.json')) {

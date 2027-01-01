@@ -432,8 +432,8 @@ def run_e2e():
             assert len(page_errors) == 0, f"Page errors: {page_errors}"
             results.append(("12. P0 Workbench panel & Codex standby / Cursor unconnected / Muse-Karina single-member UI (0px overflow, 0 errors)", "PASS"))
 
-            # Check 13: Warm PWA old cache -> opt-in ?central=1 uses exact fixed raw GitHub URL (1 GET/load, 0 GitHub REST GETs, honest rooftop)
-            RAW_CENTRAL_URL = "https://raw.githubusercontent.com/momentxd-byte/ai-team-tower/dev/tower-central-sync/data/central-status-candidate.json"
+            # Check 13: Warm PWA old cache -> opt-in ?central=1 uses exact fixed tower-status-data raw GitHub URL (1 GET/load, 0 GitHub REST GETs, honest rooftop)
+            RAW_CENTRAL_URL = "https://raw.githubusercontent.com/momentxd-byte/ai-team-tower/tower-status-data/data/central-status.json"
             with open(os.path.join(ROOT, "data", "central-status-candidate.json"), "r", encoding="utf-8") as cf:
                 local_central_body = cf.read()
             ctx_central = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, locale="zh-TW")

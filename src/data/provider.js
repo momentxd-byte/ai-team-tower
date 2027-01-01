@@ -27,8 +27,7 @@ import {
   resolveWorkbenchTaskStage
 } from './relayWorkbench.js';
 import {
-  DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH,
-  DEFAULT_CENTRAL_RAW_CANDIDATE_URL,
+  DEFAULT_CENTRAL_STATUS_DATA_URL,
   fetchCentralStatusSnapshot
 } from './centralStatus.js';
 
@@ -1808,19 +1807,17 @@ export class RemoteJsonProvider {
 
 /**
  * Opt-in read-only central status provider.
- * Fires strictly 1 GET to the fixed same-repo candidate JSON path (`./data/central-status-candidate.json`),
+ * Fires strictly 1 GET to the fixed data-only branch URL (`tower-status-data/data/central-status.json`),
  * zero GitHub REST API calls, zero credentials, zero silent fallback to 10-12 REST GETs.
  * Identical re-reads are idempotent (`UNCHANGED_SNAPSHOT`, not a fault and not a new patrol);
  * older or conflicting snapshots are rejected fail-closed.
  */
 export class CentralStatusProvider {
   constructor(
-    candidateUrl = DEFAULT_CENTRAL_RAW_CANDIDATE_URL,
+    candidateUrl = DEFAULT_CENTRAL_STATUS_DATA_URL,
     {
       baseSnapshotUrl = './data/real-snapshot.json',
       fetchImpl = globalThis.fetch,
-      allowSameOriginCandidatePath = false,
-      baseHref = null,
       maxBytes,
       maxAgeMs,
       timeoutMs
@@ -1831,8 +1828,6 @@ export class CentralStatusProvider {
     this.candidateUrl = candidateUrl;
     this.baseSnapshotUrl = baseSnapshotUrl;
     this.fetchImpl = fetchImpl;
-    this.allowSameOriginCandidatePath = allowSameOriginCandidatePath;
-    this.baseHref = baseHref;
     this.maxBytes = maxBytes;
     this.maxAgeMs = maxAgeMs;
     this.timeoutMs = timeoutMs;
@@ -1859,8 +1854,6 @@ export class CentralStatusProvider {
       url: this.candidateUrl,
       fetchImpl: this.fetchImpl,
       nowMs,
-      allowSameOriginCandidatePath: this.allowSameOriginCandidatePath,
-      baseHref: this.baseHref,
       ...(this.maxBytes != null ? { maxBytes: this.maxBytes } : {}),
       ...(this.maxAgeMs != null ? { maxAgeMs: this.maxAgeMs } : {}),
       ...(this.timeoutMs != null ? { timeoutMs: this.timeoutMs } : {}),
@@ -2163,7 +2156,7 @@ export class CentralStatusProvider {
 export function createProviders() {
   return {
     real: new RealTowerProvider('./data/real-snapshot.json'),
-    central: new CentralStatusProvider(DEFAULT_CENTRAL_RAW_CANDIDATE_URL),
+    central: new CentralStatusProvider(DEFAULT_CENTRAL_STATUS_DATA_URL),
     mock: new MockTowerProvider()
   };
 }

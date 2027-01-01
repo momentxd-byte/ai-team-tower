@@ -3,11 +3,9 @@ import { isAllowedPublicUrl } from './whitelist.js';
 
 export const CENTRAL_STATUS_SCHEMA = 'tower-central-status/v1';
 export const CENTRAL_STATUS_REPO = 'momentxd-byte/ai-team-tower';
-export const DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH = './data/central-status-candidate.json';
-export const DEFAULT_CENTRAL_STATUS_CANDIDATE_URL =
-  'https://momentxd-byte.github.io/ai-team-tower/data/central-status-candidate.json';
-export const DEFAULT_CENTRAL_RAW_CANDIDATE_URL =
-  'https://raw.githubusercontent.com/momentxd-byte/ai-team-tower/dev/tower-central-sync/data/central-status-candidate.json';
+export const DEFAULT_CENTRAL_STATUS_DATA_URL =
+  'https://raw.githubusercontent.com/momentxd-byte/ai-team-tower/tower-status-data/data/central-status.json';
+export const DEFAULT_CENTRAL_RAW_CANDIDATE_URL = DEFAULT_CENTRAL_STATUS_DATA_URL;
 export const CENTRAL_STATUS_MAX_BYTES = 131_072; // 128 KiB hard ceiling
 export const CENTRAL_STATUS_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
 export const CENTRAL_STATUS_TIMEOUT_MS = 8_000;
@@ -664,34 +662,25 @@ export function validateCentralStatusPayload(
   };
 }
 
-function isAllowedCandidateFetchUrl(url, { allowSameOriginCandidatePath = false, baseHref = null } = {}) {
-  if (url === DEFAULT_CENTRAL_RAW_CANDIDATE_URL) {
-    return { allowed: true, resolvedUrl: DEFAULT_CENTRAL_RAW_CANDIDATE_URL };
-  }
-  if (isAllowedPublicUrl(url)) {
-    return { allowed: true, resolvedUrl: url };
-  }
-  if (!allowSameOriginCandidatePath || typeof url !== 'string') {
-    return { allowed: false, resolvedUrl: null };
-  }
-  const trimmed = url.trim();
-  if (trimmed !== DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH && trimmed !== '/data/central-status-candidate.json') {
-    return { allowed: false, resolvedUrl: null };
-  }
-  const fallbackBase = baseHref || (typeof globalThis.location?.href === 'string' ? globalThis.location.href : null);
-  if (!fallbackBase) {
+function isAllowedCandidateFetchUrl(url) {
+  if (typeof url !== 'string' || url !== DEFAULT_CENTRAL_STATUS_DATA_URL) {
     return { allowed: false, resolvedUrl: null };
   }
   try {
-    const resolved = new URL(trimmed, fallbackBase);
-    const originUrl = new URL(fallbackBase);
-    if (resolved.origin !== originUrl.origin) {
+    const parsed = new URL(url);
+    const expected = new URL(DEFAULT_CENTRAL_STATUS_DATA_URL);
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash ||
+      parsed.origin !== expected.origin ||
+      parsed.pathname !== expected.pathname
+    ) {
       return { allowed: false, resolvedUrl: null };
     }
-    if (!resolved.pathname.endsWith('/data/central-status-candidate.json')) {
-      return { allowed: false, resolvedUrl: null };
-    }
-    return { allowed: true, resolvedUrl: resolved.href };
+    return { allowed: true, resolvedUrl: DEFAULT_CENTRAL_STATUS_DATA_URL };
   } catch {
     return { allowed: false, resolvedUrl: null };
   }
