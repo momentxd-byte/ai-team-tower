@@ -32,6 +32,20 @@ FORBIDDEN_SUMMARY_RE = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|drive\.google\.com|docs\.google\.com)",
     re.IGNORECASE,
 )
+ACK_TIMEOUT_MS = 10 * 60 * 1000
+VERIFIED_PRIOR_STATES = frozenset(
+    {
+        "confirmed_never_started",
+        "confirmed_stopped",
+        "confirmed_isolated",
+    }
+)
+SAFE_EXTERNAL_WRITE_MODES = frozenset(
+    {
+        "readonly_only",
+        "fenced_idempotent",
+    }
+)
 
 
 def _open_conn(db_path: str) -> sqlite3.Connection:
@@ -53,11 +67,13 @@ def init_db(db_path: str) -> None:
                 task_id TEXT PRIMARY KEY,
                 repo TEXT NOT NULL,
                 operation TEXT NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('queued', 'leased', 'completed', 'failed')),
+                status TEXT NOT NULL CHECK(status IN ('queued', 'leased', 'unknown', 'completed', 'failed')),
                 owner_worker TEXT,
                 owner_pid INTEGER,
                 fencing_token INTEGER NOT NULL DEFAULT 0,
                 lease_expires_at_ms INTEGER,
+                not_before_ms INTEGER,
+                acked_at_ms INTEGER,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
                 result_summary TEXT
@@ -116,6 +132,7 @@ def enqueue_task(
     repo: str,
     operation: str,
     now_ms: int,
+    not_before_ms: int | None = None,
 ) -> dict:
     if not isinstance(task_id, str) or not TASK_ID_RE.match(task_id.strip()):
         return {"ok": False, "code": "INVALID_TASK_ID", "task_id": task_id}
@@ -126,6 +143,8 @@ def enqueue_task(
         return {"ok": False, "code": "OPERATION_FORBIDDEN", "task_id": clean_id}
     if not _is_valid_ms(now_ms):
         return {"ok": False, "code": "INVALID_CLOCK", "task_id": clean_id}
+    if not_before_ms is not None and not _is_valid_ms(not_before_ms):
+        return {"ok": False, "code": "INVALID_NOT_BEFORE", "task_id": clean_id}
 
     conn = _open_conn(db_path)
     try:
@@ -156,12 +175,22 @@ def enqueue_task(
             """
             INSERT INTO tasks (
                 task_id, repo, operation, status, owner_worker, owner_pid,
-                fencing_token, lease_expires_at_ms, created_at_ms, updated_at_ms, result_summary
-            ) VALUES (?, ?, ?, 'queued', NULL, NULL, 0, NULL, ?, ?, NULL);
+                fencing_token, lease_expires_at_ms, not_before_ms, acked_at_ms,
+                created_at_ms, updated_at_ms, result_summary
+            ) VALUES (?, ?, ?, 'queued', NULL, NULL, 0, NULL, ?, NULL, ?, ?, NULL);
             """,
-            (clean_id, repo, operation, now_ms, now_ms),
+            (clean_id, repo, operation, not_before_ms, now_ms, now_ms),
         )
-        _log_history(conn, clean_id, "ENQUEUED", None, os.getpid(), 0, now_ms, f"{repo}:{operation}")
+        _log_history(
+            conn,
+            clean_id,
+            "ENQUEUED",
+            None,
+            os.getpid(),
+            0,
+            now_ms,
+            f"{repo}:{operation}" + (f",not_before_ms={not_before_ms}" if not_before_ms is not None else ""),
+        )
         conn.execute("COMMIT;")
         return {
             "ok": True,
@@ -169,6 +198,7 @@ def enqueue_task(
             "task_id": clean_id,
             "status": "queued",
             "fencing_token": 0,
+            "not_before_ms": not_before_ms,
             "actual_agent_dispatch": False,
         }
     except sqlite3.IntegrityError:
@@ -190,12 +220,22 @@ def claim_task(
     now_ms: int,
     lease_ttl_ms: int = 30_000,
     pid: int | None = None,
+    *,
+    clock_trusted: bool = True,
 ) -> dict:
     if not isinstance(task_id, str) or not TASK_ID_RE.match(task_id.strip()):
         return {"claimed": False, "code": "INVALID_TASK_ID", "pid": pid or os.getpid()}
     if not isinstance(worker_id, str) or not WORKER_ID_RE.match(worker_id.strip()):
         return {"claimed": False, "code": "INVALID_WORKER_ID", "pid": pid or os.getpid()}
-    if not _is_valid_ms(now_ms) or not _is_valid_ms(lease_ttl_ms):
+    if not clock_trusted or not _is_valid_ms(now_ms):
+        return {
+            "claimed": False,
+            "code": "UNKNOWN_CLOCK",
+            "state": "UNKNOWN",
+            "task_consumed": False,
+            "pid": pid or os.getpid(),
+        }
+    if not _is_valid_ms(lease_ttl_ms):
         return {"claimed": False, "code": "INVALID_CLOCK_OR_TTL", "pid": pid or os.getpid()}
 
     clean_id = task_id.strip()
@@ -213,6 +253,21 @@ def claim_task(
         status = row["status"]
         current_token = int(row["fencing_token"])
         expires_at = row["lease_expires_at_ms"]
+        not_before_ms = row["not_before_ms"]
+
+        if status == "unknown":
+            _log_history(conn, clean_id, "UNKNOWN_FROZEN_REJECTED", clean_worker, caller_pid, current_token, now_ms, "task frozen in unknown state; dual execution forbidden")
+            conn.execute("COMMIT;")
+            return {
+                "claimed": False,
+                "code": "TASK_STATE_UNKNOWN",
+                "state": "UNKNOWN",
+                "dual_execution_forbidden": True,
+                "task_id": clean_id,
+                "worker_id": clean_worker,
+                "pid": caller_pid,
+                "fencing_token": current_token,
+            }
 
         if status == "completed":
             _log_history(conn, clean_id, "COMPLETED_RECLAIM_REJECTED", clean_worker, caller_pid, current_token, now_ms, "already completed")
@@ -235,6 +290,30 @@ def claim_task(
                 "task_id": clean_id,
                 "worker_id": clean_worker,
                 "pid": caller_pid,
+                "fencing_token": current_token,
+            }
+
+        if status == "queued" and not_before_ms is not None and now_ms < int(not_before_ms):
+            _log_history(
+                conn,
+                clean_id,
+                "EARLY_WAKE_REJECTED",
+                clean_worker,
+                caller_pid,
+                current_token,
+                now_ms,
+                f"now_ms={now_ms} < not_before_ms={int(not_before_ms)}",
+            )
+            conn.execute("COMMIT;")
+            return {
+                "claimed": False,
+                "code": "NOT_BEFORE_NOT_REACHED",
+                "task_id": clean_id,
+                "worker_id": clean_worker,
+                "pid": caller_pid,
+                "not_before_ms": int(not_before_ms),
+                "now_ms": now_ms,
+                "task_consumed": False,
                 "fencing_token": current_token,
             }
 
@@ -437,6 +516,313 @@ def submit_result(
             "fencing_token": fencing_token,
             "worker_id": clean_worker,
             "pid": caller_pid,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+
+def record_ack(
+    db_path: str,
+    task_id: str,
+    worker_id: str,
+    fencing_token: int,
+    now_ms: int,
+    *,
+    clock_trusted: bool = True,
+) -> dict:
+    if not clock_trusted or not _is_valid_ms(now_ms):
+        return {"acked": False, "code": "UNKNOWN_CLOCK", "state": "UNKNOWN"}
+    if not isinstance(fencing_token, int) or isinstance(fencing_token, bool) or fencing_token <= 0:
+        return {"acked": False, "code": "INVALID_FENCING_TOKEN"}
+    clean_id = task_id.strip()
+    clean_worker = worker_id.strip()
+    caller_pid = os.getpid()
+
+    conn = _open_conn(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        row = conn.execute("SELECT * FROM tasks WHERE task_id = ?;", (clean_id,)).fetchone()
+        if row is None:
+            conn.execute("ROLLBACK;")
+            return {"acked": False, "code": "TASK_NOT_FOUND", "task_id": clean_id}
+        if row["status"] != "leased":
+            conn.execute("ROLLBACK;")
+            return {"acked": False, "code": "TASK_NOT_LEASED", "status": row["status"], "task_id": clean_id}
+        if int(row["fencing_token"]) != fencing_token or row["owner_worker"] != clean_worker:
+            _log_history(conn, clean_id, "STALE_ACK_REJECTED", clean_worker, caller_pid, fencing_token, now_ms, f"expected_token={row['fencing_token']}")
+            conn.execute("COMMIT;")
+            return {"acked": False, "code": "STALE_FENCING_TOKEN", "task_id": clean_id}
+        conn.execute(
+            "UPDATE tasks SET acked_at_ms = ?, updated_at_ms = ? WHERE task_id = ? AND status = 'leased' AND fencing_token = ?;",
+            (now_ms, now_ms, clean_id, fencing_token),
+        )
+        _log_history(conn, clean_id, "ACK_RECORDED", clean_worker, caller_pid, fencing_token, now_ms, "worker ack persisted")
+        conn.execute("COMMIT;")
+        return {"acked": True, "code": "ACK_RECORDED", "task_id": clean_id, "fencing_token": fencing_token, "acked_at_ms": now_ms}
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+
+def mark_task_unknown(
+    db_path: str,
+    task_id: str,
+    reason: str,
+    now_ms: int,
+    *,
+    clock_trusted: bool = True,
+) -> dict:
+    if not clock_trusted or not _is_valid_ms(now_ms):
+        return {"ok": False, "code": "UNKNOWN_CLOCK", "state": "UNKNOWN", "prior_worker_stopped_proven": False}
+    clean_id = task_id.strip()
+    clean_reason = str(reason or "").strip()
+    if not clean_reason or FORBIDDEN_SUMMARY_RE.search(clean_reason):
+        return {"ok": False, "code": "INVALID_OR_SENSITIVE_REASON", "task_id": clean_id}
+
+    conn = _open_conn(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        row = conn.execute("SELECT * FROM tasks WHERE task_id = ?;", (clean_id,)).fetchone()
+        if row is None:
+            conn.execute("ROLLBACK;")
+            return {"ok": False, "code": "TASK_NOT_FOUND", "task_id": clean_id}
+        if row["status"] in ("completed", "failed"):
+            conn.execute("ROLLBACK;")
+            return {"ok": False, "code": "ALREADY_TERMINAL", "status": row["status"], "task_id": clean_id}
+        cur_token = int(row["fencing_token"])
+        conn.execute(
+            "UPDATE tasks SET status = 'unknown', updated_at_ms = ? WHERE task_id = ?;",
+            (now_ms, clean_id),
+        )
+        _log_history(conn, clean_id, "MARKED_UNKNOWN", row["owner_worker"], os.getpid(), cur_token, now_ms, clean_reason[:200])
+        conn.execute("COMMIT;")
+        return {
+            "ok": True,
+            "code": "MARKED_UNKNOWN",
+            "state": "UNKNOWN",
+            "task_id": clean_id,
+            "fencing_token": cur_token,
+            "prior_worker_stopped_proven": False,
+            "dual_execution_forbidden": True,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+
+def recovery_claim_task(
+    db_path: str,
+    task_id: str,
+    backup_worker_id: str,
+    now_ms: int,
+    lease_ttl_ms: int = 30_000,
+    *,
+    clock_trusted: bool = False,
+    prior_worker_state: str = "unknown",
+    isolation_proof_ref: str | None = None,
+    external_write_mode: str = "unfenced_external_write",
+    pid: int | None = None,
+) -> dict:
+    """
+    Fail-closed recovery claim gate implementing TOWER-RELAY-FAULT-01:
+    1) Untrusted/invalid clock -> UNKNOWN (never consumes task, never fails over).
+    2) now < not_before_ms -> rejects early wake without consuming task.
+    3) Missing/unverified prior worker stop/isolation proof (incl. 10-min ACK timeout or quota/net interruption)
+       -> freezes task as UNKNOWN and forbids backup dual execution.
+    4) Unfenced / non-idempotent external writes -> rejects unsafe failover even if worker state is claimed stopped.
+    5) Only verified isolation + safe external mode + atomic CAS grants a strictly higher fencing_token.
+
+    NOTE: Local temp SQLite lab ONLY. Real distributed atomic store & external fencing remain NOT RUN.
+    """
+    caller_pid = os.getpid() if pid is None else int(pid)
+    if not isinstance(task_id, str) or not TASK_ID_RE.match(task_id.strip()):
+        return {"claimed": False, "code": "INVALID_TASK_ID", "pid": caller_pid}
+    if not isinstance(backup_worker_id, str) or not WORKER_ID_RE.match(backup_worker_id.strip()):
+        return {"claimed": False, "code": "INVALID_WORKER_ID", "pid": caller_pid}
+    if not clock_trusted or not _is_valid_ms(now_ms):
+        return {
+            "claimed": False,
+            "code": "UNKNOWN_CLOCK",
+            "state": "UNKNOWN",
+            "safe_to_failover": False,
+            "task_consumed": False,
+            "pid": caller_pid,
+            "real_distributed_fencing_status": "NOT RUN",
+        }
+    if not _is_valid_ms(lease_ttl_ms):
+        return {"claimed": False, "code": "INVALID_TTL", "pid": caller_pid}
+
+    clean_id = task_id.strip()
+    clean_worker = backup_worker_id.strip()
+    clean_proof = str(isolation_proof_ref or "").strip()
+    proof_ok = len(clean_proof) >= 4 and not FORBIDDEN_SUMMARY_RE.search(clean_proof)
+
+    conn = _open_conn(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        row = conn.execute("SELECT * FROM tasks WHERE task_id = ?;", (clean_id,)).fetchone()
+        if row is None:
+            conn.execute("ROLLBACK;")
+            return {"claimed": False, "code": "TASK_NOT_FOUND", "task_id": clean_id, "pid": caller_pid}
+
+        status = row["status"]
+        current_token = int(row["fencing_token"])
+        not_before_ms = row["not_before_ms"]
+        acked_at_ms = row["acked_at_ms"]
+        elapsed_since_lease_ms = now_ms - int(row["updated_at_ms"])
+        ack_timeout_reached = status == "leased" and acked_at_ms is None and elapsed_since_lease_ms >= ACK_TIMEOUT_MS
+
+        if status == "completed":
+            conn.execute("ROLLBACK;")
+            return {"claimed": False, "code": "ALREADY_COMPLETED", "task_id": clean_id, "fencing_token": current_token, "pid": caller_pid}
+        if status == "failed":
+            conn.execute("ROLLBACK;")
+            return {"claimed": False, "code": "ALREADY_FAILED", "task_id": clean_id, "fencing_token": current_token, "pid": caller_pid}
+
+        if status == "queued":
+            if not_before_ms is not None and now_ms < int(not_before_ms):
+                _log_history(conn, clean_id, "EARLY_WAKE_REJECTED", clean_worker, caller_pid, current_token, now_ms, f"now_ms={now_ms} < not_before_ms={int(not_before_ms)}")
+                conn.execute("COMMIT;")
+                return {
+                    "claimed": False,
+                    "code": "NOT_BEFORE_NOT_REACHED",
+                    "task_id": clean_id,
+                    "not_before_ms": int(not_before_ms),
+                    "now_ms": now_ms,
+                    "task_consumed": False,
+                    "fencing_token": current_token,
+                    "pid": caller_pid,
+                }
+            # Normal first claim on queued task once not_before is reached
+            new_token = current_token + 1
+            new_expires_at = now_ms + lease_ttl_ms
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'leased', owner_worker = ?, owner_pid = ?, fencing_token = ?,
+                    lease_expires_at_ms = ?, acked_at_ms = NULL, updated_at_ms = ?
+                WHERE task_id = ? AND status = 'queued' AND fencing_token = ?;
+                """,
+                (clean_worker, caller_pid, new_token, new_expires_at, now_ms, clean_id, current_token),
+            )
+            _log_history(conn, clean_id, "CLAIMED", clean_worker, caller_pid, new_token, now_ms, f"recovery_gate_first_claim,expires_at_ms={new_expires_at}")
+            conn.execute("COMMIT;")
+            return {
+                "claimed": True,
+                "code": "CLAIMED",
+                "task_id": clean_id,
+                "worker_id": clean_worker,
+                "pid": caller_pid,
+                "fencing_token": new_token,
+                "lease_expires_at_ms": new_expires_at,
+                "real_distributed_fencing_status": "NOT RUN",
+            }
+
+        # status is 'leased' or 'unknown': require verified stop/isolation proof before ANY failover
+        if prior_worker_state not in VERIFIED_PRIOR_STATES or not proof_ok:
+            if status == "leased" and ack_timeout_reached:
+                conn.execute("UPDATE tasks SET status = 'unknown', updated_at_ms = ? WHERE task_id = ?;", (now_ms, clean_id))
+            _log_history(
+                conn,
+                clean_id,
+                "FAILOVER_BLOCKED_UNKNOWN",
+                clean_worker,
+                caller_pid,
+                current_token,
+                now_ms,
+                f"prior_worker_state={prior_worker_state},proof_ok={proof_ok},ack_timeout_reached={ack_timeout_reached}",
+            )
+            conn.execute("COMMIT;")
+            return {
+                "claimed": False,
+                "code": "UNKNOWN_FROZEN_NO_DUAL_EXECUTION",
+                "state": "UNKNOWN",
+                "task_id": clean_id,
+                "worker_id": clean_worker,
+                "pid": caller_pid,
+                "current_fencing_token": current_token,
+                "ack_timeout_reached": ack_timeout_reached,
+                "safe_to_failover": False,
+                "dual_execution_forbidden": True,
+                "real_distributed_fencing_status": "NOT RUN",
+            }
+
+        # Even if prior worker state is claimed stopped/isolated, unfenced external writes CANNOT be claimed safe
+        if external_write_mode not in SAFE_EXTERNAL_WRITE_MODES:
+            _log_history(
+                conn,
+                clean_id,
+                "FAILOVER_BLOCKED_UNFENCED_EXTERNAL",
+                clean_worker,
+                caller_pid,
+                current_token,
+                now_ms,
+                f"external_write_mode={external_write_mode}",
+            )
+            conn.execute("COMMIT;")
+            return {
+                "claimed": False,
+                "code": "UNFENCED_EXTERNAL_SIDE_EFFECT",
+                "state": "UNKNOWN",
+                "task_id": clean_id,
+                "worker_id": clean_worker,
+                "pid": caller_pid,
+                "current_fencing_token": current_token,
+                "external_write_mode": external_write_mode,
+                "safe_to_failover": False,
+                "dual_execution_forbidden": True,
+                "real_distributed_fencing_status": "NOT RUN",
+            }
+
+        new_token = current_token + 1
+        new_expires_at = now_ms + lease_ttl_ms
+        cur = conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'leased', owner_worker = ?, owner_pid = ?, fencing_token = ?,
+                lease_expires_at_ms = ?, acked_at_ms = NULL, updated_at_ms = ?
+            WHERE task_id = ? AND status IN ('leased', 'unknown') AND fencing_token = ?;
+            """,
+            (clean_worker, caller_pid, new_token, new_expires_at, now_ms, clean_id, current_token),
+        )
+        if cur.rowcount != 1:
+            conn.execute("ROLLBACK;")
+            return {"claimed": False, "code": "CAS_CONFLICT", "task_id": clean_id, "pid": caller_pid}
+
+        _log_history(
+            conn,
+            clean_id,
+            "RECLAIMED_AFTER_VERIFIED_ISOLATION",
+            clean_worker,
+            caller_pid,
+            new_token,
+            now_ms,
+            f"prev_token={current_token},prior_worker_state={prior_worker_state},proof={clean_proof[:60]},ext={external_write_mode}",
+        )
+        conn.execute("COMMIT;")
+        return {
+            "claimed": True,
+            "code": "RECLAIMED_AFTER_VERIFIED_ISOLATION",
+            "task_id": clean_id,
+            "worker_id": clean_worker,
+            "pid": caller_pid,
+            "old_fencing_token": current_token,
+            "fencing_token": new_token,
+            "lease_expires_at_ms": new_expires_at,
+            "prior_worker_state": prior_worker_state,
+            "external_write_mode": external_write_mode,
+            "safe_to_failover": True,
+            "real_distributed_fencing_status": "NOT RUN",
         }
     except Exception:
         if conn.in_transaction:
