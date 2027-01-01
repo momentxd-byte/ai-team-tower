@@ -1,14 +1,14 @@
 {
   "schema": "tower-central-status/v1",
   "repo": "momentxd-byte/ai-team-tower",
-  "payload_id": "cs-8282718317-20270101T140513Z",
+  "payload_id": "cs-8283765515-20270101T145955Z",
   "data_origin": "live_github_projection",
-  "observed_at": "2027-01-01T14:05:13.438Z",
-  "generated_at": "2027-01-01T14:05:27.691Z",
+  "observed_at": "2027-01-01T14:59:55.794Z",
+  "generated_at": "2027-01-01T15:00:07.464Z",
   "freshness_ttl_seconds": 7200,
   "main_sha": "1dbb5059e9f130658c5411faedc1270791e4d372",
-  "candidate_sha": "b980e7a47affdd1e197af373259293d8ed9b1ae9",
-  "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282718317",
+  "candidate_sha": "984fb983c19bfc88d31e3d2fc74441a3cd40ea85",
+  "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8283765515",
   "partial_sync": false,
   "stale_issue_numbers": [],
   "overall_health": "degraded",
@@ -23,16 +23,16 @@
     "schema": "tower-monitor/v1",
     "source_kind": "live_patrol",
     "issue_number": 11,
-    "comment_id": 8282718317,
-    "comment_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282718317",
+    "comment_id": 8283765515,
+    "comment_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8283765515",
     "task_id": "TOWER-DOT-001",
     "phase": 3,
     "agent": "dot",
     "execution_mode": "auto_claimed_unverified",
-    "trigger": "Dot native hourly automation notification scheduled 2027-01-01T14:00:00Z",
-    "observed_at": "2027-01-01T14:05:13.438Z",
-    "submitted_at": "2027-01-01T14:05:13.438Z",
-    "github_written_at": "2027-01-01T14:05:13Z",
+    "trigger": "Dot native hourly automation notification scheduled 2027-01-01T15:00:00Z",
+    "observed_at": "2027-01-01T14:59:55.794Z",
+    "submitted_at": "2027-01-01T14:59:55.794Z",
+    "github_written_at": "2027-01-01T14:59:56Z",
     "scope": "momentxd-byte/ai-team-tower public released main, data-only branch and isolated code candidate",
     "verdict": "PASS",
     "verdict_scope": "single scheduled repository inspection only",
@@ -40,10 +40,10 @@
     "continuous_monitoring_status": "NOT RUN",
     "identity_attestation": "shared_account_unverified_agent",
     "anomalies": [
-      "Other member states remain stale or unknown when no verified public Tower evidence exists."
+      "Other member states stale or unknown without verified public evidence."
     ],
     "blockers": [
-      "Candidate independent mobile verification and formal release approval still pending."
+      "Independent browser E2E and separate formal release approval pending."
     ],
     "results": [
       {
@@ -55,17 +55,17 @@
         ]
       },
       {
-        "item": "Candidate delivery",
+        "item": "Candidate default central route and automated tests",
         "verdict": "PASS",
-        "details": "Candidate b980e7a47affdd1e197af373259293d8ed9b1ae9 exists; author delivered the fixed data URL integration; independent execution test pending.",
+        "details": "Candidate 984fb983c19bfc88d31e3d2fc74441a3cd40ea85 independent Node 75/75 and Python 24/24 exit 0; real mode unconditional central route and r4 cache revision inspected; actual fixed raw GET HTTP 200, one central GET, zero REST.",
         "evidence": [
-          "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282139077"
+          "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282846793"
         ]
       },
       {
-        "item": "External execution identity and official mobile",
+        "item": "Independent browser / formal Android update",
         "verdict": "NOT RUN",
-        "details": "Independent platform attestation and official mobile update not established."
+        "details": "Author reported seven Chromium scenarios; independent isolated browser localhost connection refused, no local Chrome executable; formal release not authorized."
       }
     ]
   },
@@ -87,9 +87,9 @@
       "name": "Dot",
       "status": "idle",
       "freshness": "fresh",
-      "observed_at": "2027-01-01T14:05:13.438Z",
-      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282718317",
-      "source_id": "comment:8282718317",
+      "observed_at": "2027-01-01T14:59:55.794Z",
+      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8283765515",
+      "source_id": "comment:8283765515",
       "quota_status": "UNKNOWN"
     },
     {
@@ -98,9 +98,9 @@
       "name": "Antigravity",
       "status": "awaiting_review",
       "freshness": "fresh",
-      "observed_at": "2027-01-01T13:33:57Z",
-      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282139077",
-      "source_id": "comment:8282139077",
+      "observed_at": "2027-01-01T14:11:22Z",
+      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282846793",
+      "source_id": "comment:8282846793",
       "quota_status": "UNKNOWN"
     },
     {
@@ -150,12 +150,12 @@
   ],
   "tasks": [
     {
-      "task_id": "TOWER-DOT-001-8282718317",
-      "title": "Dot 22:00 實查 Issue #11",
+      "task_id": "TOWER-DOT-001-8283765515",
+      "title": "Dot 23:00 實查 Issue #11",
       "owner_floor": 6,
-      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282718317",
+      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8283765515",
       "source_id": "issue:11",
-      "observed_at": "2027-01-01T14:05:13Z",
+      "observed_at": "2027-01-01T14:59:55.794Z",
       "ack_status": "PASS",
       "start_status": "PASS",
       "done_status": "PASS",
@@ -166,17 +166,17 @@
       "is_stale": false
     },
     {
-      "task_id": "TOWER-CENTRAL-PUBLISH-01",
-      "title": "Tower 固定唯讀資料來源接入（作者交付）",
+      "task_id": "TOWER-CENTRAL-PUBLISH-02",
+      "title": "Tower 一般入口中央唯讀（作者交付）",
       "owner_floor": 5,
-      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282139077",
+      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282846793",
       "source_id": "issue:11",
-      "observed_at": "2027-01-01T13:33:57Z",
+      "observed_at": "2027-01-01T14:11:22Z",
       "ack_status": "PASS",
       "start_status": "PASS",
       "done_status": "PASS",
       "review_status": "NOT RUN",
-      "full_sha": "b980e7a47affdd1e197af373259293d8ed9b1ae9",
+      "full_sha": "984fb983c19bfc88d31e3d2fc74441a3cd40ea85",
       "freshness": "fresh",
       "is_historical": false,
       "is_stale": false
