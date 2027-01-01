@@ -58,6 +58,74 @@ function cleanText(val, maxLen = 240) {
  * Rejects malformed JSON, non-object JSON, or multiple conflicting monitor blocks.
  * Never executes any content inside markdown/JSON.
  */
+function hasDuplicateJsonKeys(jsonStr) {
+  let i = 0;
+  const n = jsonStr.length;
+  const stack = []; // stack of { type: 'object'|'array', keys?: Set, expectKey?: boolean }
+
+  const skipWs = () => {
+    while (i < n && /\s/.test(jsonStr[i])) i += 1;
+  };
+  const readString = () => {
+    i += 1; // skip opening "
+    let out = '';
+    while (i < n) {
+      const ch = jsonStr[i];
+      if (ch === '\\') {
+        out += jsonStr.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        i += 1;
+        return out;
+      }
+      out += ch;
+      i += 1;
+    }
+    return out;
+  };
+
+  while (i < n) {
+    skipWs();
+    if (i >= n) break;
+    const ch = jsonStr[i];
+    const top = stack[stack.length - 1];
+
+    if (ch === '{') {
+      stack.push({ type: 'object', keys: new Set(), expectKey: true });
+      i += 1;
+    } else if (ch === '[') {
+      stack.push({ type: 'array' });
+      i += 1;
+    } else if (ch === '}' || ch === ']') {
+      stack.pop();
+      i += 1;
+    } else if (ch === ',') {
+      if (top && top.type === 'object') top.expectKey = true;
+      i += 1;
+    } else if (ch === ':') {
+      if (top && top.type === 'object') top.expectKey = false;
+      i += 1;
+    } else if (ch === '"') {
+      const rawKey = readString();
+      if (top && top.type === 'object' && top.expectKey) {
+        let decoded = rawKey;
+        try {
+          decoded = JSON.parse(`"${rawKey}"`);
+        } catch {
+          // keep rawKey
+        }
+        if (top.keys.has(decoded)) return true;
+        top.keys.add(decoded);
+      }
+    } else {
+      i += 1;
+    }
+  }
+  return false;
+}
+
 export function parseTowerMonitorV1Block(markdownText) {
   if (!markdownText || typeof markdownText !== 'string') {
     return { ok: false, payload: null, error: '留言內容非字串或為空' };
@@ -71,10 +139,14 @@ export function parseTowerMonitorV1Block(markdownText) {
   if (matches.length > 1) {
     return { ok: false, payload: null, error: '偵測到多個 TOWER-MONITOR-V1 區塊（拒收衝突報告）' };
   }
+  const rawJson = matches[0][1];
   try {
-    const parsed = JSON.parse(matches[0][1]);
+    const parsed = JSON.parse(rawJson);
     if (!isPlainObject(parsed)) {
       return { ok: false, payload: null, error: 'TOWER-MONITOR-V1 內容必須為 JSON 物件' };
+    }
+    if (hasDuplicateJsonKeys(rawJson)) {
+      return { ok: false, payload: null, error: 'TOWER-MONITOR-V1 偵測到重複 JSON key（拒收歧義報告）' };
     }
     return { ok: true, payload: parsed, error: null };
   } catch {
@@ -291,6 +363,9 @@ export function validateDotMonitorPayload(payload, issue, comment, nowMs = Date.
   if (!Number.isFinite(commentCreatedMs)) {
     errors.push('GitHub comment.created_at 缺失或無效');
   }
+  if (options.expectedCommentId === null && !Number.isFinite(issueCreatedMs)) {
+    errors.push('GitHub issue.created_at 缺失或無效');
+  }
   if (Number.isFinite(issueCreatedMs) && Number.isFinite(commentCreatedMs) && commentCreatedMs < issueCreatedMs - 60_000) {
     errors.push('時間順序錯誤：GitHub 留言時間早於 Issue 建立時間');
   }
@@ -412,6 +487,8 @@ function checkAuthorizedSource(issue, comment, options = {}) {
     if (!isAllowedPublicUrl(issue.html_url) || issue.html_url.trim() !== expectedIssueUrl) {
       return { ok: false, reason: '來源 Issue URL 不在允許公開倉庫路徑內' };
     }
+  } else if (expectedCommentId === null) {
+    return { ok: false, reason: `來源 Issue #${expectedIssueNumber} 缺少 html_url` };
   }
   if (expectedCommentId !== null) {
     const cid = Number(comment?.id);
@@ -437,6 +514,15 @@ function checkAuthorizedSource(issue, comment, options = {}) {
       if (comment.html_url.trim() !== `${expectedPrefix}${cid}`) {
         return { ok: false, reason: `來源 Comment URL 與 Comment ID 不一致（Issue #${expectedIssueNumber}）` };
       }
+    }
+  } else if (expectedCommentId === null) {
+    return { ok: false, reason: `來源 Comment 缺少 html_url（Issue #${expectedIssueNumber}）` };
+  }
+  if (expectedCommentId === null) {
+    const assoc = typeof comment?.author_association === 'string' ? comment.author_association.trim().toUpperCase() : '';
+    const login = typeof comment?.user?.login === 'string' ? comment.user.login.trim().toLowerCase() : '';
+    if (login !== 'momentxd-byte' || assoc !== 'OWNER') {
+      return { ok: false, reason: '來源作者必須為 repo OWNER（momentxd-byte）且具明確 author_association=OWNER' };
     }
   }
   return { ok: true, reason: null };
@@ -511,7 +597,7 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
     };
   }
 
-  // Chronological sort: ascending so duplicates are detected deterministically and latest_valid picks newest
+  // Chronological sort: ascending so duplicates/conflicts are detected deterministically and latest_valid picks newest
   const sortedComments = [...(Array.isArray(comments) ? comments : [])].sort((a, b) => {
     const am = Date.parse(a?.created_at || '') || 0;
     const bm = Date.parse(b?.created_at || '') || 0;
@@ -521,18 +607,31 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
 
   let accepted = null;
   let supersededValidCount = 0;
-  const seenCommentIds = new Set();
+  let hasIdConflict = false;
+  const seenCommentsById = new Map();
+  const seenContentFingerprints = new Set();
 
   for (const c of sortedComments) {
     const cid = Number(c?.id);
     const hasMonitorMarker =
       typeof c?.body === 'string' && /TOWER-MONITOR-V1/i.test(c.body);
 
-    if (Number.isFinite(cid) && seenCommentIds.has(cid)) {
-      rejectedCount.duplicate += 1;
+    if (Number.isFinite(cid) && seenCommentsById.has(cid)) {
+      const prev = seenCommentsById.get(cid);
+      const isConflict =
+        String(prev?.body || '') !== String(c?.body || '') ||
+        String(prev?.created_at || '') !== String(c?.created_at || '') ||
+        String(prev?.html_url || '') !== String(c?.html_url || '');
+      if (isConflict) {
+        hasIdConflict = true;
+        rejectedCount.invalid += 1;
+        validationErrors.push(`偵測到相同 Comment ID ${cid} 內容衝突（拒收）`);
+      } else {
+        rejectedCount.duplicate += 1;
+      }
       continue;
     }
-    if (Number.isFinite(cid)) seenCommentIds.add(cid);
+    if (Number.isFinite(cid)) seenCommentsById.set(cid, c);
 
     const parsed = parseTowerMonitorV1Block(c?.body || '');
     if (!parsed.ok) {
@@ -567,6 +666,13 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
     }
 
     if (selectionMode === 'latest_valid') {
+      const fingerprint = `${valCheck.clean.taskId}::${valCheck.clean.observedAt}`;
+      if (seenContentFingerprints.has(fingerprint)) {
+        rejectedCount.duplicate += 1;
+        validationErrors.push(`偵測到跨新 Comment ID ${cid} 重放相同 task_id／observed_at（拒收）`);
+        continue;
+      }
+      seenContentFingerprints.add(fingerprint);
       // Always advance to newer valid compliant report — NEVER keep an older green report over a newer FAIL/stale/blocker!
       if (accepted) supersededValidCount += 1;
       accepted = { comment: c, clean: valCheck.clean, rawPayload: parsed.payload };
@@ -575,6 +681,10 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
     } else {
       rejectedCount.duplicate += 1;
     }
+  }
+
+  if (hasIdConflict && selectionMode === 'latest_valid') {
+    accepted = null;
   }
 
   if (selectionMode === 'latest_valid' && supersededValidCount > 0) {

@@ -1378,13 +1378,17 @@ export class RealTowerProvider {
           nextIndex += 1;
 
           const issue = toFetchComments[idx];
+          const isLiveMonitorIssue = issue.number === DOT_LIVE_MONITOR_ISSUE_NUMBER;
+          const totalComments = Number(issue.comments) || 0;
+          const perPage = isLiveMonitorIssue ? 100 : 20;
+          const firstUrl = isLiveMonitorIssue
+            ? `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=${perPage}&page=1`
+            : `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=${perPage}`;
+
           activeInFlight += 1;
           let res;
           try {
-            res = await this.fetchJsonWithEtag(
-              `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=20`,
-              nowMs
-            );
+            res = await this.fetchJsonWithEtag(firstUrl, nowMs);
           } finally {
             activeInFlight -= 1;
           }
@@ -1397,11 +1401,53 @@ export class RealTowerProvider {
             break;
           }
           if (res.ok && Array.isArray(res.data)) {
-            commentsByIssue[issue.number] = res.data;
+            let mergedComments = res.data;
+            let incompletePagination = false;
+            if (isLiveMonitorIssue && totalComments > perPage) {
+              const lastPage = Math.ceil(totalComments / perPage);
+              if (this._getAvailableQuotaBudget(nowMs, activeInFlight) < 1) {
+                commentsStoppedByQuota = true;
+                incompletePagination = true;
+              } else {
+                activeInFlight += 1;
+                let lastRes;
+                try {
+                  lastRes = await this.fetchJsonWithEtag(
+                    `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=${perPage}&page=${lastPage}`,
+                    nowMs
+                  );
+                } finally {
+                  activeInFlight -= 1;
+                }
+                if (lastRes.rateLimited) {
+                  commentsAbortedStatus = lastRes.status;
+                  incompletePagination = true;
+                } else if (lastRes.ok && Array.isArray(lastRes.data)) {
+                  const byId = new Map();
+                  for (const item of [...res.data, ...lastRes.data]) {
+                    if (item && Number.isFinite(Number(item.id))) byId.set(Number(item.id), item);
+                  }
+                  mergedComments = [...byId.values()].sort((a, b) => {
+                    const am = Date.parse(a?.created_at || '') || 0;
+                    const bm = Date.parse(b?.created_at || '') || 0;
+                    return am !== bm ? am - bm : (Number(a?.id) || 0) - (Number(b?.id) || 0);
+                  });
+                  if (lastRes.notModified) notModifiedCount += 1;
+                  // Transparently mark incomplete if intermediate pages (between 1 and lastPage) were omitted
+                  if (lastPage > 2) incompletePagination = true;
+                } else {
+                  incompletePagination = true;
+                }
+              }
+            }
+            commentsByIssue[issue.number] = mergedComments;
             this.issueCommentsMeta.set(issue.number, {
               commentsCount: issue.comments,
               updatedAt: issue.updated_at
             });
+            if (incompletePagination) {
+              staleIssueNumbers.push(issue.number);
+            }
             if (res.notModified) notModifiedCount += 1;
             handledIssueNumbers.add(issue.number);
           } else {

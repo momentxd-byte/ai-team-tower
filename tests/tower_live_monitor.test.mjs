@@ -9,7 +9,7 @@ import {
   evaluateDotMonitorReport,
   selectDotMonitorReport
 } from '../src/data/dotMonitor.js';
-import { mergeLiveGitHubIntoRealSnapshot } from '../src/data/provider.js';
+import { mergeLiveGitHubIntoRealSnapshot, RealTowerProvider } from '../src/data/provider.js';
 import { sanitizePublicSnapshot } from '../src/data/whitelist.js';
 import { computeTowerSummary } from '../src/data/statusRules.js';
 import { renderMonitorView } from '../src/components/views.js';
@@ -325,4 +325,140 @@ test('TOWER-LIVE-MONITOR-01: Provider hydrates #11 live monitor & renders explic
   assert.match(monitorHtml, /本次巡查資料（Issue #11）/);
   assert.match(monitorHtml, /Issue #11 Comment 9000000099/);
   assert.match(monitorHtml, /持續監控：NOT RUN/);
+});
+
+test('TOWER-LIVE-MONITOR-01-R2: RealTowerProvider fetches #11 with per_page=100 so report beyond comment #20 is hydrated', async () => {
+  const nowIso = '2027-01-01T10:05:00Z';
+  const nowMs = Date.parse(nowIso);
+  const baseSnapshot = JSON.parse(readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf8'));
+  const requestedUrls = [];
+
+  const comments11 = [];
+  for (let i = 1; i <= 54; i++) {
+    comments11.push({
+      id: 8217000000 + i,
+      html_url: `https://github.com/${REPO}/issues/11#issuecomment-${8217000000 + i}`,
+      user: { login: 'momentxd-byte' },
+      author_association: 'OWNER',
+      created_at: new Date(Date.parse('2026-12-30T11:00:00Z') + i * 60_000).toISOString(),
+      body: `regular comment #${i}`
+    });
+  }
+  const latest55 = makeMonitorComment({
+    issueNumber: 11,
+    commentId: 8278449792,
+    createdAt: '2027-01-01T10:00:00Z',
+    observedAt: '2027-01-01T09:58:00Z',
+    taskId: 'TOWER-PATROL-55',
+    verdict: 'PASS'
+  });
+  comments11.push(latest55);
+
+  const issue11With55 = { ...ISSUE_11, comments: 55, updated_at: '2027-01-01T10:00:00Z' };
+  const issue8 = { ...ISSUE_8, comments: 1, updated_at: '2026-12-30T05:00:00Z' };
+
+  const fakeFetch = async (url) => {
+    requestedUrls.push(String(url));
+    const headers = new Headers({
+      'content-type': 'application/json',
+      'x-ratelimit-limit': '60',
+      'x-ratelimit-remaining': '50',
+      'x-ratelimit-reset': String(Math.floor(nowMs / 1000) + 3600)
+    });
+    let data = [];
+    if (String(url).includes('/rate_limit')) {
+      data = { resources: { core: { limit: 60, remaining: 50, reset: Math.floor(nowMs / 1000) + 3600 } } };
+    } else if (String(url).includes('/issues?')) {
+      data = [issue11With55, issue8];
+    } else if (String(url).includes('/issues/11/comments')) {
+      data = comments11;
+    } else if (String(url).includes('/issues/8/comments')) {
+      data = [HIST_COMMENT_8];
+    } else if (String(url).includes('/commits')) {
+      data = [];
+    } else if (String(url).includes('/tags')) {
+      data = [];
+    } else if (String(url).includes('base.json')) {
+      data = baseSnapshot;
+    }
+    return new Response(JSON.stringify(data), { status: 200, headers });
+  };
+
+  const provider = new RealTowerProvider('https://example.invalid/base.json', {
+    fetchImpl: fakeFetch,
+    storage: { getItem: () => null, setItem: () => {} }
+  });
+  const snap = await provider.fetchSnapshot(nowMs, { manual: true });
+
+  assert.ok(
+    requestedUrls.some((u) => u.includes('/issues/11/comments?per_page=100&page=1')),
+    `Expected per_page=100 pagination request for Issue #11, got: ${requestedUrls.join(', ')}`
+  );
+  const f6 = snap.floors.find((f) => f.floor === 6);
+  assert.equal(f6.dotMonitor.sourceKind, 'live_patrol');
+  assert.equal(f6.dotMonitor.commentId, 8278449792);
+  assert.equal(f6.dotMonitor.taskId, 'TOWER-PATROL-55');
+  assert.equal(f6.dotMonitor.state, 'valid');
+});
+
+test('TOWER-LIVE-MONITOR-01-R2: Rejects missing URL/created_at, non-OWNER, duplicate JSON keys, same-ID conflict, and cross-ID replay', () => {
+  const nowMs = Date.parse('2027-01-01T10:05:00Z');
+
+  // Missing comment.html_url
+  const noCommentUrl = makeMonitorComment({ issueNumber: 11, commentId: 9100000001 });
+  delete noCommentUrl.html_url;
+  const r1 = selectDotMonitorReport({ issue8: ISSUE_8, comments8: [HIST_COMMENT_8], issue11: ISSUE_11, comments11: [noCommentUrl], nowMs });
+  assert.equal(r1.state, 'invalid');
+
+  // Missing issue.html_url
+  const issueNoUrl = { ...ISSUE_11 };
+  delete issueNoUrl.html_url;
+  const cValid = makeMonitorComment({ issueNumber: 11, commentId: 9100000002 });
+  const r2 = selectDotMonitorReport({ issue8: ISSUE_8, comments8: [HIST_COMMENT_8], issue11: issueNoUrl, comments11: [cValid], nowMs });
+  assert.equal(r2.state, 'invalid');
+
+  // Missing issue.created_at
+  const issueNoCreated = { ...ISSUE_11 };
+  delete issueNoCreated.created_at;
+  const r3 = selectDotMonitorReport({ issue8: ISSUE_8, comments8: [HIST_COMMENT_8], issue11: issueNoCreated, comments11: [cValid], nowMs });
+  assert.equal(r3.state, 'invalid');
+
+  // Non-OWNER author_association
+  const collab = makeMonitorComment({ issueNumber: 11, commentId: 9100000003, authorAssociation: 'COLLABORATOR' });
+  const r4 = selectDotMonitorReport({ issue8: ISSUE_8, comments8: [HIST_COMMENT_8], issue11: ISSUE_11, comments11: [collab], nowMs });
+  assert.equal(r4.state, 'invalid');
+
+  // Duplicate JSON key in block
+  const dupKeyComment = makeMonitorComment({ issueNumber: 11, commentId: 9100000004 });
+  dupKeyComment.body = dupKeyComment.body.replace('"verdict": "PASS",', '"verdict": "FAIL",\n  "verdict": "PASS",');
+  const r5 = selectDotMonitorReport({ issue8: ISSUE_8, comments8: [HIST_COMMENT_8], issue11: ISSUE_11, comments11: [dupKeyComment], nowMs });
+  assert.equal(r5.state, 'invalid');
+
+  // Same comment ID conflict (different body) -> fail closed invalid (never keeps first copy)
+  const conflictA = makeMonitorComment({ issueNumber: 11, commentId: 9100000005, verdict: 'PASS' });
+  const conflictB = makeMonitorComment({ issueNumber: 11, commentId: 9100000005, verdict: 'FAIL' });
+  const r6 = selectDotMonitorReport({ issue8: ISSUE_8, comments8: [HIST_COMMENT_8], issue11: ISSUE_11, comments11: [conflictA, conflictB], nowMs });
+  assert.equal(r6.state, 'invalid');
+  assert.ok(r6.validationErrors.some((e) => e.includes('內容衝突')));
+
+  // Cross-new-ID replay of same task_id + observed_at -> does NOT advance to replayed comment
+  const orig = makeMonitorComment({
+    issueNumber: 11,
+    commentId: 9100000010,
+    createdAt: '2027-01-01T09:50:00Z',
+    observedAt: '2027-01-01T09:48:00Z',
+    taskId: 'TOWER-REPLAY-CHECK',
+    verdict: 'PASS'
+  });
+  const replay = makeMonitorComment({
+    issueNumber: 11,
+    commentId: 9100000011,
+    createdAt: '2027-01-01T09:52:00Z',
+    observedAt: '2027-01-01T09:48:00Z',
+    taskId: 'TOWER-REPLAY-CHECK',
+    verdict: 'PASS'
+  });
+  const r7 = selectDotMonitorReport({ issue8: ISSUE_8, comments8: [HIST_COMMENT_8], issue11: ISSUE_11, comments11: [orig, replay], nowMs });
+  assert.equal(r7.commentId, 9100000010);
+  assert.equal(r7.rejectedCount.duplicate, 1);
 });
