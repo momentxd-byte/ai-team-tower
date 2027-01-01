@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""
+[TOWER-RESULT-GATE-01] Unit & multi-process regression tests for scripts/result_publication_lab.py.
+Scope: local ephemeral SQLite DB ONLY (isolated from legacy submit_result; real auth/distributed/cross-platform NOT RUN).
+"""
+
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from scripts.result_publication_lab import (
+    init_publication_db,
+    inspect_publication_state,
+    publish_verified_result,
+    register_lab_principal,
+    seed_leased_task,
+    spawn_publish_worker,
+    submit_candidate_artifact,
+)
+
+WORKER_TOKEN = "lab-worker-fixture-tok-001"
+WORKER_OTHER_TOKEN = "lab-worker-fixture-tok-002"
+PUB_A_TOKEN = "lab-publisher-fixture-tok-a"
+PUB_B_TOKEN = "lab-publisher-fixture-tok-b"
+
+
+class ResultPublicationLabTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="tower_pub_gate_")
+        self.db_path = os.path.join(self._tmpdir.name, "pub_gate.sqlite3")
+        init_publication_db(self.db_path)
+        register_lab_principal(self.db_path, "worker-a", "worker", WORKER_TOKEN)
+        register_lab_principal(self.db_path, "worker-b", "worker", WORKER_OTHER_TOKEN)
+        register_lab_principal(self.db_path, "reviewer-dot-a", "reviewer_publisher", PUB_A_TOKEN)
+        register_lab_principal(self.db_path, "reviewer-dot-b", "reviewer_publisher", PUB_B_TOKEN)
+        self.t_start = 1_767_230_000_000
+        self.t_end = self.t_start + 60_000
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _seed_and_submit(self, task_id: str, payload: bytes, epoch: int = 1, token: int = 1):
+        seed_res = seed_leased_task(self.db_path, task_id, "worker-a", epoch, token, self.t_start, self.t_end)
+        self.assertIs(seed_res["ok"], True)
+        sub_res = submit_candidate_artifact(
+            self.db_path,
+            task_id,
+            "worker-a",
+            WORKER_TOKEN,
+            epoch,
+            token,
+            payload,
+            self.t_start + 5_000,
+        )
+        self.assertIs(sub_res["accepted"], True)
+        return sub_res
+
+    def test_1_valid_candidate_separated_then_published_once(self) -> None:
+        payload = b"harmless-tower-candidate-v1"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        sub = self._seed_and_submit("PUB-VALID-01", payload)
+
+        # Candidate MUST NOT mark task formally completed/published
+        self.assertEqual(sub["code"], "CANDIDATE_RECORDED_NOT_PUBLISHED")
+        self.assertIs(sub["formally_published"], False)
+        self.assertEqual(sub["artifact_sha256"], expected_sha)
+        before_pub = inspect_publication_state(self.db_path, "PUB-VALID-01")
+        self.assertEqual(before_pub["task"]["status"], "leased")
+        self.assertIsNone(before_pub["published_result"])
+
+        # Independent reviewer publisher verifies bytes & publishes once
+        pub = publish_verified_result(
+            self.db_path,
+            "PUB-VALID-01",
+            sub["submission_id"],
+            "reviewer-dot-a",
+            PUB_A_TOKEN,
+            expected_sha,
+            "worker-a",
+            1,
+            1,
+            payload,
+            self.t_start + 10_000,
+        )
+        self.assertIs(pub["published"], True)
+        self.assertEqual(pub["code"], "RESULT_PUBLISHED")
+        self.assertEqual(pub["artifact_sha256"], expected_sha)
+        self.assertIs(pub["production_entry_protected"], False)
+        self.assertEqual(pub["real_external_auth_status"], "NOT RUN")
+        self.assertEqual(pub["cross_platform_relay_status"], "NOT RUN")
+
+        after_pub = inspect_publication_state(self.db_path, "PUB-VALID-01")
+        self.assertEqual(after_pub["task"]["status"], "published")
+        self.assertEqual(after_pub["published_result"]["verdict"], "ACCEPTED")
+        self.assertEqual(after_pub["published_result"]["artifact_sha256"], expected_sha)
+        self.assertEqual(after_pub["candidates"][0]["status"], "accepted_published")
+
+    def test_2_worker_impersonating_publisher_and_bad_auth_rejected(self) -> None:
+        payload = b"harmless-worker-impersonation"
+        sha = hashlib.sha256(payload).hexdigest()
+        sub = self._seed_and_submit("PUB-IMPERS-02", payload)
+
+        # Worker tries to publish using its own worker fixture token
+        impersonate = publish_verified_result(
+            self.db_path,
+            "PUB-IMPERS-02",
+            sub["submission_id"],
+            "worker-a",
+            WORKER_TOKEN,
+            sha,
+            "worker-a",
+            1,
+            1,
+            payload,
+            self.t_start + 10_000,
+        )
+        self.assertIs(impersonate["published"], False)
+        self.assertEqual(impersonate["code"], "FORBIDDEN_PUBLISHER_ROLE")
+
+        # Worker tries to use publisher ID with wrong token
+        bad_tok = publish_verified_result(
+            self.db_path,
+            "PUB-IMPERS-02",
+            sub["submission_id"],
+            "reviewer-dot-a",
+            "wrong-token-1234",
+            sha,
+            "worker-a",
+            1,
+            1,
+            payload,
+            self.t_start + 10_000,
+        )
+        self.assertIs(bad_tok["published"], False)
+        self.assertEqual(bad_tok["code"], "UNAUTHENTICATED_PUBLISHER")
+
+        state = inspect_publication_state(self.db_path, "PUB-IMPERS-02")
+        self.assertIsNone(state["published_result"])
+        self.assertEqual(state["task"]["status"], "leased")
+
+    def test_3_hash_mismatch_rejected(self) -> None:
+        payload = b"original-bytes-v1"
+        wrong_sha = hashlib.sha256(b"different-bytes").hexdigest()
+        sub = self._seed_and_submit("PUB-HASH-03", payload)
+
+        res = publish_verified_result(
+            self.db_path,
+            "PUB-HASH-03",
+            sub["submission_id"],
+            "reviewer-dot-a",
+            PUB_A_TOKEN,
+            wrong_sha,
+            "worker-a",
+            1,
+            1,
+            payload,
+            self.t_start + 10_000,
+        )
+        self.assertIs(res["published"], False)
+        self.assertEqual(res["code"], "ARTIFACT_HASH_MISMATCH")
+        self.assertIsNone(inspect_publication_state(self.db_path, "PUB-HASH-03")["published_result"])
+
+    def test_4_stale_token_wrong_epoch_wrong_task_wrong_owner_rejected(self) -> None:
+        payload_a = b"task-a-bytes"
+        sha_a = hashlib.sha256(payload_a).hexdigest()
+        sub_a = self._seed_and_submit("PUB-TASK-A", payload_a, epoch=2, token=5)
+
+        payload_b = b"task-b-bytes"
+        sha_b = hashlib.sha256(payload_b).hexdigest()
+        sub_b = self._seed_and_submit("PUB-TASK-B", payload_b, epoch=2, token=5)
+
+        # Stale fencing token
+        stale = publish_verified_result(
+            self.db_path, "PUB-TASK-A", sub_a["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha_a, "worker-a", 2, 4, payload_a, self.t_start + 10_000
+        )
+        self.assertEqual(stale["code"], "STALE_FENCING_TOKEN")
+
+        # Wrong epoch
+        bad_epoch = publish_verified_result(
+            self.db_path, "PUB-TASK-A", sub_a["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha_a, "worker-a", 1, 5, payload_a, self.t_start + 10_000
+        )
+        self.assertEqual(bad_epoch["code"], "EPOCH_MISMATCH")
+
+        # Wrong owner
+        bad_owner = publish_verified_result(
+            self.db_path, "PUB-TASK-A", sub_a["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha_a, "worker-b", 2, 5, payload_a, self.t_start + 10_000
+        )
+        self.assertEqual(bad_owner["code"], "OWNER_MISMATCH")
+
+        # Cross-task submission mismatch (sub_b passed under task A)
+        bad_task = publish_verified_result(
+            self.db_path, "PUB-TASK-A", sub_b["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha_b, "worker-a", 2, 5, payload_b, self.t_start + 10_000
+        )
+        self.assertEqual(bad_task["code"], "SUBMISSION_TASK_MISMATCH")
+
+        self.assertIsNone(inspect_publication_state(self.db_path, "PUB-TASK-A")["published_result"])
+
+    def test_5_replay_after_published_rejected_and_audit_preserved(self) -> None:
+        payload = b"unique-publication-bytes"
+        sha = hashlib.sha256(payload).hexdigest()
+        sub = self._seed_and_submit("PUB-REPLAY-05", payload)
+
+        first = publish_verified_result(
+            self.db_path, "PUB-REPLAY-05", sub["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha, "worker-a", 1, 1, payload, self.t_start + 10_000
+        )
+        self.assertIs(first["published"], True)
+
+        replay = publish_verified_result(
+            self.db_path, "PUB-REPLAY-05", sub["submission_id"], "reviewer-dot-b", PUB_B_TOKEN, sha, "worker-a", 1, 1, payload, self.t_start + 11_000
+        )
+        self.assertIs(replay["published"], False)
+        self.assertEqual(replay["code"], "ALREADY_PUBLISHED_IMMUTABLE")
+
+        state = inspect_publication_state(self.db_path, "PUB-REPLAY-05")
+        self.assertEqual(state["published_result"]["publisher_id"], "reviewer-dot-a")
+        events = [a["event_type"] for a in state["audit_log"]]
+        self.assertEqual(events.count("RESULT_PUBLISHED"), 1)
+        self.assertIn("PUBLISH_REJECTED", events)
+
+    def test_6_post_submission_candidate_tamper_rejected(self) -> None:
+        payload = b"clean-candidate-bytes"
+        sha = hashlib.sha256(payload).hexdigest()
+        sub = self._seed_and_submit("PUB-TAMPER-06", payload)
+
+        # Simulate post-submission modification of candidate bytes directly in SQLite
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "UPDATE candidate_submissions SET artifact_bytes = ? WHERE submission_id = ?;",
+            (b"tampered-candidate-bytes", sub["submission_id"]),
+        )
+        conn.commit()
+        conn.close()
+
+        pub = publish_verified_result(
+            self.db_path, "PUB-TAMPER-06", sub["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha, "worker-a", 1, 1, payload, self.t_start + 10_000
+        )
+        self.assertIs(pub["published"], False)
+        self.assertEqual(pub["code"], "ARTIFACT_HASH_MISMATCH")
+        self.assertIsNone(inspect_publication_state(self.db_path, "PUB-TAMPER-06")["published_result"])
+
+    def test_7_concurrent_dual_publish_allows_only_one(self) -> None:
+        payload_text = "concurrent-dual-publish-payload"
+        payload = payload_text.encode("utf-8")
+        sha = hashlib.sha256(payload).hexdigest()
+        sub = self._seed_and_submit("PUB-RACE-07", payload)
+
+        barrier = time.time() + 0.35
+        p_a = spawn_publish_worker(
+            self.db_path, "PUB-RACE-07", sub["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha, "worker-a", 1, 1, payload_text, self.t_start + 10_000, barrier
+        )
+        p_b = spawn_publish_worker(
+            self.db_path, "PUB-RACE-07", sub["submission_id"], "reviewer-dot-b", PUB_B_TOKEN, sha, "worker-a", 1, 1, payload_text, self.t_start + 10_000, barrier
+        )
+        out_a, err_a = p_a.communicate(timeout=15)
+        out_b, err_b = p_b.communicate(timeout=15)
+        self.assertEqual(p_a.returncode, 0, err_a)
+        self.assertEqual(p_b.returncode, 0, err_b)
+
+        res_a = json.loads(out_a)
+        res_b = json.loads(out_b)
+        self.assertNotEqual(res_a["pid"], res_b["pid"])
+        winners = [r for r in (res_a, res_b) if r["published"] is True]
+        losers = [r for r in (res_a, res_b) if r["published"] is False]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(losers), 1)
+        self.assertEqual(winners[0]["code"], "RESULT_PUBLISHED")
+        self.assertEqual(losers[0]["code"], "ALREADY_PUBLISHED_IMMUTABLE")
+
+    def test_8_early_expired_and_untrusted_clock_rejected(self) -> None:
+        payload = b"time-window-bytes"
+        sha = hashlib.sha256(payload).hexdigest()
+        sub = self._seed_and_submit("PUB-TIME-08", payload)
+
+        untrusted = publish_verified_result(
+            self.db_path, "PUB-TIME-08", sub["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha, "worker-a", 1, 1, payload, self.t_start + 10_000, clock_trusted=False
+        )
+        self.assertEqual(untrusted["code"], "UNKNOWN_CLOCK")
+
+        early = publish_verified_result(
+            self.db_path, "PUB-TIME-08", sub["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha, "worker-a", 1, 1, payload, self.t_start - 1
+        )
+        self.assertEqual(early["code"], "EARLY_PUBLICATION_BEFORE_LEASE")
+
+        expired = publish_verified_result(
+            self.db_path, "PUB-TIME-08", sub["submission_id"], "reviewer-dot-a", PUB_A_TOKEN, sha, "worker-a", 1, 1, payload, self.t_end
+        )
+        self.assertEqual(expired["code"], "LEASE_EXPIRED")
+
+        self.assertIsNone(inspect_publication_state(self.db_path, "PUB-TIME-08")["published_result"])
+
+
+if __name__ == "__main__":
+    unittest.main()
