@@ -13,10 +13,19 @@ const SW_UPDATE_MIN_INTERVAL_MS = 5 * 60_000;
 const providers = createProviders();
 const sceneAdapter = createTowerSceneAdapter('2.5d');
 
+function isCentralOptInEnabled() {
+  try {
+    return new URLSearchParams(window.location.search).get('central') === '1';
+  } catch {
+    return false;
+  }
+}
+
 const state = {
   tab: 'tower',
   theme: getInitialTheme(),
   dataMode: getInitialDataMode(), // 'real' | 'mock' (strictly isolated, never mixed)
+  centralOptIn: isCentralOptInEnabled(),
   selectedFloor: 5,
   statusFilter: 'all',
   taskFilter: 'all',
@@ -123,6 +132,19 @@ function syncModeChrome() {
       const updatedStr = formatTimestampTpe(conn.fetchedAt || state.snapshot.generatedAt);
       if (isMock) {
         bannerText.textContent = `模擬展示模式（完全隔離）· ${updatedStr}`;
+      } else if (state.centralOptIn) {
+        const cs = state.snapshot.centralStatus || {};
+        const obsStr = formatTimestampTpe(cs.observedAt || conn.syncedAt || state.snapshot.syncedAt);
+        const centralLabel = !cs.ok
+          ? `中央唯讀不可用（${cs.code || 'UNKNOWN'}）`
+          : cs.isUnchanged
+            ? '中央唯讀（1 GET）· 未異動'
+            : cs.isStale
+              ? '中央唯讀（1 GET）· 已過期'
+              : cs.isPartial
+                ? '中央唯讀（1 GET）· 部分不完整'
+                : '中央唯讀（1 GET）· 零 REST';
+        bannerText.textContent = `${centralLabel} · 觀測 ${obsStr}`;
       } else {
         const syncKind = conn.liveConnected
           ? '即時同步'
@@ -153,7 +175,8 @@ function reschedulePolling() {
     rateLimit: state.snapshot?.connection?.rateLimit || null,
     isVisible: !document.hidden,
     dataMode: state.dataMode,
-    backoffUntilMs: state.dataMode === 'real' ? providers.real.getBackoffUntilMs() : 0
+    backoffUntilMs:
+      state.dataMode === 'real' && !state.centralOptIn ? providers.real.getBackoffUntilMs() : 0
   });
 }
 
@@ -176,7 +199,12 @@ async function refreshData({ silent = false, manual = false } = {}) {
   state.loading = true;
   if (!silent) syncModeChrome();
 
-  const activeProvider = state.dataMode === 'mock' ? providers.mock : providers.real;
+  const activeProvider =
+    state.dataMode === 'mock'
+      ? providers.mock
+      : state.centralOptIn
+        ? providers.central
+        : providers.real;
   const nowMs = Date.now();
   try {
     state.snapshot = await activeProvider.fetchSnapshot(nowMs, { manual });

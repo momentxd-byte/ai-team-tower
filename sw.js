@@ -1,5 +1,5 @@
 const APP_VERSION = '0.3.4';
-const CACHE_NAME = `ai-team-tower-v${APP_VERSION}-r2`;
+const CACHE_NAME = `ai-team-tower-v${APP_VERSION}-r3`;
 
 const CORE_ASSETS = [
   './',
@@ -64,6 +64,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.endsWith('/data/central-status-candidate.json')) return;
 
   // Navigation and real-snapshot.json: network-first with offline cache fallback
   if (request.mode === 'navigate' || url.pathname.endsWith('/data/real-snapshot.json')) {

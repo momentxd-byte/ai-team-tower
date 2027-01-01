@@ -26,6 +26,10 @@ import {
   buildWorkbenchSummary,
   resolveWorkbenchTaskStage
 } from './relayWorkbench.js';
+import {
+  DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH,
+  fetchCentralStatusSnapshot
+} from './centralStatus.js';
 
 export const GITHUB_REPO = 'momentxd-byte/ai-team-tower';
 export const GITHUB_API_BASE = `https://api.github.com/repos/${GITHUB_REPO}`;
@@ -1801,9 +1805,242 @@ export class RemoteJsonProvider {
   }
 }
 
+/**
+ * Opt-in read-only central status provider.
+ * Fires strictly 1 GET to the fixed same-repo candidate JSON path (`./data/central-status-candidate.json`),
+ * zero GitHub REST API calls, zero credentials, zero silent fallback to 10-12 REST GETs.
+ * Identical re-reads are idempotent (`UNCHANGED_SNAPSHOT`, not a fault and not a new patrol);
+ * older or conflicting snapshots are rejected fail-closed.
+ */
+export class CentralStatusProvider {
+  constructor(
+    candidateUrl = DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH,
+    {
+      baseSnapshotUrl = './data/real-snapshot.json',
+      fetchImpl = globalThis.fetch,
+      allowSameOriginCandidatePath = true,
+      baseHref = null,
+      maxBytes,
+      maxAgeMs,
+      timeoutMs
+    } = {}
+  ) {
+    this.mode = 'central';
+    this.name = '中央去敏唯讀快照（Opt-in 單 GET）';
+    this.candidateUrl = candidateUrl;
+    this.baseSnapshotUrl = baseSnapshotUrl;
+    this.fetchImpl = fetchImpl;
+    this.allowSameOriginCandidatePath = allowSameOriginCandidatePath;
+    this.baseHref = baseHref;
+    this.maxBytes = maxBytes;
+    this.maxAgeMs = maxAgeMs;
+    this.timeoutMs = timeoutMs;
+    this.lastAcceptedSnapshot = null;
+    this.seenSnapshots = { byId: new Map(), lastObservedAtMs: null };
+  }
+
+  getBackoffUntilMs() {
+    return 0;
+  }
+
+  async _loadBaseFallback() {
+    try {
+      const res = await this.fetchImpl(this.baseSnapshotUrl, { cache: 'default' });
+      if (!res || !res.ok) return null;
+      return sanitizePublicSnapshot(await res.json());
+    } catch {
+      return null;
+    }
+  }
+
+  async fetchSnapshot(nowMs = Date.now()) {
+    const centralRes = await fetchCentralStatusSnapshot({
+      url: this.candidateUrl,
+      fetchImpl: this.fetchImpl,
+      nowMs,
+      allowSameOriginCandidatePath: this.allowSameOriginCandidatePath,
+      baseHref: this.baseHref,
+      ...(this.maxBytes != null ? { maxBytes: this.maxBytes } : {}),
+      ...(this.maxAgeMs != null ? { maxAgeMs: this.maxAgeMs } : {}),
+      ...(this.timeoutMs != null ? { timeoutMs: this.timeoutMs } : {}),
+      seenSnapshots: this.seenSnapshots
+    });
+
+    if (centralRes.ok && centralRes.payload) {
+      const p = centralRes.payload;
+      if (p.payload_id) {
+        this.seenSnapshots.byId.set(p.payload_id, {
+          observedAtMs: centralRes.observedAtMs,
+          fingerprint: centralRes.fingerprint
+        });
+      }
+      if (
+        this.seenSnapshots.lastObservedAtMs === null ||
+        centralRes.observedAtMs > this.seenSnapshots.lastObservedAtMs
+      ) {
+        this.seenSnapshots.lastObservedAtMs = centralRes.observedAtMs;
+      }
+
+      const base = this.lastAcceptedSnapshot || (await this._loadBaseFallback()) || {
+        schemaVersion: 'tower-central-status/v1',
+        isMock: false,
+        dataMode: 'real',
+        floors: [],
+        tasks: [],
+        auxiliarySeats: AUXILIARY_OFFICE_SEATS
+      };
+
+      const memberByFloor = new Map(p.members.map((m) => [m.floor, m]));
+      const floors = (Array.isArray(base.floors) && base.floors.length > 0 ? base.floors : p.members.map((m) => ({
+        floor: m.floor,
+        id: m.member_id,
+        name: m.name,
+        roomTitle: `${m.floor}F`,
+        role: m.name,
+        status: m.status,
+        dataMode: 'real',
+        ackStatus: 'NONE',
+        quota: { status: 'unknown', isAvailable: false, usedPercent: null, remainingLabel: '未知', display: '未知' }
+      }))).map((floor) => {
+        const m = memberByFloor.get(floor.floor);
+        if (!m) return floor;
+        const isFresh6F = floor.floor === 6 && m.freshness === 'fresh' && m.observed_at;
+        const dotMonitor = floor.floor === 6
+          ? {
+              ...(floor.dotMonitor || {}),
+              state: m.freshness === 'fresh' ? 'valid' : m.freshness === 'stale' ? 'stale' : 'missing',
+              sourceKind: m.source_id?.includes('8278449792') ? 'live_patrol' : floor.dotMonitor?.sourceKind || 'historical_issue8',
+              sourceLabel: m.source_id?.includes('8278449792')
+                ? '本次巡查資料（Issue #11）'
+                : floor.dotMonitor?.sourceLabel || '歷史證據',
+              commentId: m.source_id?.startsWith('comment:') ? Number(m.source_id.slice(8)) : floor.dotMonitor?.commentId || null,
+              commentUrl: m.source_url || floor.dotMonitor?.commentUrl || null,
+              observedAt: m.observed_at || null
+            }
+          : floor.dotMonitor || null;
+        return {
+          ...floor,
+          status: m.status,
+          githubLastActivityAt: m.observed_at || null,
+          lastActivityAt: m.observed_at || null,
+          dataMode: m.freshness === 'historical' ? 'historical' : 'real',
+          dataSource: {
+            ...(floor.dataSource || {}),
+            label: isFresh6F ? `中央快照 · ${m.source_id || 'Issue #11'}` : floor.dataSource?.label || `中央快照（${m.freshness}）`,
+            url: m.source_url || floor.dataSource?.url || null,
+            updatedAt: m.observed_at || null
+          },
+          dotMonitor
+        };
+      });
+
+      const fetchedAtIso = new Date(nowMs).toISOString();
+      const snapshot = {
+        ...base,
+        isMock: false,
+        dataMode: 'real',
+        sourceLabel: centralRes.isUnchanged
+          ? '中央去敏唯讀快照（未異動／重讀）'
+          : '中央去敏唯讀快照（單 GET）',
+        syncedAt: p.observed_at,
+        generatedAt: p.generated_at,
+        auxiliarySeats: Array.isArray(base.auxiliarySeats) && base.auxiliarySeats.length > 0
+          ? base.auxiliarySeats
+          : AUXILIARY_OFFICE_SEATS,
+        floors,
+        centralStatus: {
+          ok: true,
+          code: centralRes.code,
+          freshness: centralRes.freshness,
+          overallHealth: centralRes.overallHealth,
+          isStale: centralRes.isStale,
+          isPartial: centralRes.isPartial,
+          isUnchanged: centralRes.isUnchanged,
+          isNewPatrol: centralRes.isNewPatrol,
+          payloadId: p.payload_id,
+          observedAt: p.observed_at,
+          requestsFired: centralRes.requestsFired,
+          fallbackToRestAllowed: false
+        },
+        connection: {
+          ...(base.connection || {}),
+          liveConnected: !centralRes.isStale && !centralRes.isPartial,
+          liveError: centralRes.isStale
+            ? '中央快照已過期（不自動退回 10–12 次 REST GET）'
+            : centralRes.isPartial
+              ? '中央快照部分不完整'
+              : null,
+          sourceLabel: centralRes.isUnchanged
+            ? '中央唯讀單 GET（未異動，非新巡查）'
+            : '中央唯讀單 GET（零 GitHub REST）',
+          fetchedAt: fetchedAtIso,
+          syncedAt: p.observed_at,
+          cacheFallback: centralRes.isStale,
+          partialSync: centralRes.isPartial,
+          staleIssueNumbers: Array.isArray(p.stale_issue_numbers) ? p.stale_issue_numbers : [],
+          manualRefreshBlockedReason: null,
+          rateLimit: {
+            status: 'unknown',
+            remainingLabel: '未知',
+            limit: null,
+            remaining: null,
+            resetAt: null,
+            display: '中央唯讀模式不呼叫 GitHub REST API',
+            source: 'CentralStatusProvider（1 GET）',
+            updatedAt: p.observed_at
+          }
+        }
+      };
+      this.lastAcceptedSnapshot = snapshot;
+      return snapshot;
+    }
+
+    // Fail-closed degradation: keep prior accepted snapshot (if any) without silently falling back to GitHub REST
+    const fallbackBase = this.lastAcceptedSnapshot || (await this._loadBaseFallback()) || {
+      schemaVersion: 'tower-central-status/v1',
+      isMock: false,
+      dataMode: 'real',
+      floors: [],
+      tasks: [],
+      auxiliarySeats: AUXILIARY_OFFICE_SEATS
+    };
+    const fetchedAtIso = new Date(nowMs).toISOString();
+    return {
+      ...fallbackBase,
+      isMock: false,
+      dataMode: 'real',
+      sourceLabel: `中央去敏唯讀快照不可用（${centralRes.code}）`,
+      centralStatus: {
+        ok: false,
+        code: centralRes.code,
+        freshness: 'unknown',
+        overallHealth: centralRes.overallHealth || 'unknown',
+        isStale: centralRes.code === 'REPLAY_DETECTED',
+        isPartial: false,
+        isUnchanged: false,
+        isNewPatrol: false,
+        requestsFired: centralRes.requestsFired,
+        fallbackToRestAllowed: false,
+        reason: centralRes.reason || centralRes.code
+      },
+      connection: {
+        ...(fallbackBase.connection || {}),
+        liveConnected: false,
+        cacheFallback: true,
+        partialSync: true,
+        liveError: centralRes.reason || `中央快照不可用（${centralRes.code}）`,
+        sourceLabel: `中央唯讀降級（${centralRes.code} · 不退回 REST）`,
+        fetchedAt: fetchedAtIso,
+        manualRefreshBlockedReason: null
+      }
+    };
+  }
+}
+
 export function createProviders() {
   return {
     real: new RealTowerProvider('./data/real-snapshot.json'),
+    central: new CentralStatusProvider(DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH),
     mock: new MockTowerProvider()
   };
 }

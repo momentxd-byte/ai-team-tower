@@ -3,6 +3,9 @@ import { isAllowedPublicUrl } from './whitelist.js';
 
 export const CENTRAL_STATUS_SCHEMA = 'tower-central-status/v1';
 export const CENTRAL_STATUS_REPO = 'momentxd-byte/ai-team-tower';
+export const DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH = './data/central-status-candidate.json';
+export const DEFAULT_CENTRAL_STATUS_CANDIDATE_URL =
+  'https://momentxd-byte.github.io/ai-team-tower/data/central-status-candidate.json';
 export const CENTRAL_STATUS_MAX_BYTES = 131_072; // 128 KiB hard ceiling
 export const CENTRAL_STATUS_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
 export const CENTRAL_STATUS_TIMEOUT_MS = 8_000;
@@ -16,6 +19,36 @@ const VALID_FRESHNESS = new Set(['fresh', 'stale', 'historical', 'unknown']);
 const VALID_STAGE_STATUS = new Set(['PASS', 'FAIL', 'NOT RUN', 'UNKNOWN', 'PENDING', 'IN_PROGRESS']);
 const VALID_DATA_ORIGINS = new Set(['live_github_projection', 'snapshot_projection', 'synthetic_fixture']);
 const VALID_OVERALL_HEALTH = new Set(['healthy', 'degraded', 'stale', 'unknown', 'alert']);
+
+function canonicalizeValue(val) {
+  if (Array.isArray(val)) return val.map(canonicalizeValue);
+  if (val !== null && typeof val === 'object') {
+    const sorted = {};
+    for (const key of Object.keys(val).sort()) {
+      sorted[key] = canonicalizeValue(val[key]);
+    }
+    return sorted;
+  }
+  return val;
+}
+
+/**
+ * Deterministic, synchronous, zero-dependency payload fingerprint (canonical JSON + dual FNV-1a 32-bit).
+ * Used ONLY for local idempotent re-read vs conflict detection (NOT a cryptographic signature).
+ */
+export function computeCentralPayloadFingerprint(payload) {
+  const canonical = JSON.stringify(canonicalizeValue(payload));
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < canonical.length; i += 1) {
+    const c = canonical.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `fp-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
 
 function detectCentralLeaks(payload) {
   const leaks = [...scanForSensitiveLeaks(payload)];
@@ -467,14 +500,37 @@ export function validateCentralStatusPayload(
     return { ok: false, code: 'SENSITIVE_LEAK_DETECTED', overallHealth: 'unknown', reason: `偵測到敏感資訊：${leaks.join(', ')}` };
   }
 
-  // Anti-replay check (payload_id duplicate or observed_at regression)
+  const fingerprint = computeCentralPayloadFingerprint(payload);
+  let isUnchanged = false;
+  let isNewPatrol = true;
+
+  // Anti-replay & idempotency check:
+  // - Same payload_id + same observed_at + same fingerprint -> idempotent re-read (NOT a fault, NOT a new patrol)
+  // - Same payload_id + different observed_at or fingerprint -> CONFLICT_REJECTED
+  // - Older observed_at -> REPLAY_DETECTED
   if (seenSnapshots && typeof seenSnapshots === 'object') {
-    const ids = seenSnapshots.ids instanceof Set ? seenSnapshots.ids : null;
-    if (ids && payload.payload_id && ids.has(payload.payload_id)) {
-      return { ok: false, code: 'REPLAY_DETECTED', overallHealth: 'stale', reason: '偵測到重複 payload_id 重放' };
-    }
-    if (typeof seenSnapshots.lastObservedAtMs === 'number' && obsMs < seenSnapshots.lastObservedAtMs) {
-      return { ok: false, code: 'REPLAY_DETECTED', overallHealth: 'stale', reason: 'observed_at 倒退，疑似舊快照重放' };
+    const byId = seenSnapshots.byId instanceof Map ? seenSnapshots.byId : null;
+    if (byId && payload.payload_id && byId.has(payload.payload_id)) {
+      const prev = byId.get(payload.payload_id);
+      if (prev && prev.observedAtMs === obsMs && prev.fingerprint === fingerprint) {
+        isUnchanged = true;
+        isNewPatrol = false;
+      } else {
+        return {
+          ok: false,
+          code: 'CONFLICT_REJECTED',
+          overallHealth: 'unknown',
+          reason: '同 payload_id 但內容或 observed_at 矛盾，已拒收'
+        };
+      }
+    } else {
+      const ids = seenSnapshots.ids instanceof Set ? seenSnapshots.ids : null;
+      if (ids && payload.payload_id && ids.has(payload.payload_id)) {
+        return { ok: false, code: 'REPLAY_DETECTED', overallHealth: 'stale', reason: '偵測到重複 payload_id 重放' };
+      }
+      if (typeof seenSnapshots.lastObservedAtMs === 'number' && obsMs < seenSnapshots.lastObservedAtMs) {
+        return { ok: false, code: 'REPLAY_DETECTED', overallHealth: 'stale', reason: 'observed_at 倒退，疑似舊快照重放' };
+      }
     }
   }
 
@@ -497,23 +553,65 @@ export function validateCentralStatusPayload(
         ? 'healthy'
         : 'degraded';
 
+  const resultCode = isUnchanged
+    ? 'UNCHANGED_SNAPSHOT'
+    : isStale
+      ? 'STALE_SNAPSHOT'
+      : payload.partial_sync
+        ? 'PARTIAL_SNAPSHOT'
+        : 'OK';
+
   return {
     ok: true,
-    code: isStale ? 'STALE_SNAPSHOT' : payload.partial_sync ? 'PARTIAL_SNAPSHOT' : 'OK',
+    code: resultCode,
     freshness: isStale ? 'stale' : payload.partial_sync ? 'degraded' : 'fresh',
     overallHealth: effectiveHealth,
     isStale,
     isPartial: Boolean(payload.partial_sync),
+    isUnchanged,
+    isNewPatrol,
+    fingerprint,
     observedAt: payload.observed_at,
+    observedAtMs: obsMs,
     ageMinutes: Math.max(0, Math.round((nowMs - obsMs) / 60_000)),
     payload
   };
 }
 
+function isAllowedCandidateFetchUrl(url, { allowSameOriginCandidatePath = false, baseHref = null } = {}) {
+  if (isAllowedPublicUrl(url)) {
+    return { allowed: true, resolvedUrl: url };
+  }
+  if (!allowSameOriginCandidatePath || typeof url !== 'string') {
+    return { allowed: false, resolvedUrl: null };
+  }
+  const trimmed = url.trim();
+  if (trimmed !== DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH && trimmed !== '/data/central-status-candidate.json') {
+    return { allowed: false, resolvedUrl: null };
+  }
+  const fallbackBase = baseHref || (typeof globalThis.location?.href === 'string' ? globalThis.location.href : null);
+  if (!fallbackBase) {
+    return { allowed: false, resolvedUrl: null };
+  }
+  try {
+    const resolved = new URL(trimmed, fallbackBase);
+    const originUrl = new URL(fallbackBase);
+    if (resolved.origin !== originUrl.origin) {
+      return { allowed: false, resolvedUrl: null };
+    }
+    if (!resolved.pathname.endsWith('/data/central-status-candidate.json')) {
+      return { allowed: false, resolvedUrl: null };
+    }
+    return { allowed: true, resolvedUrl: resolved.href };
+  } catch {
+    return { allowed: false, resolvedUrl: null };
+  }
+}
+
 /**
  * Opt-in central read-only consumer.
  * Fires strictly 1 fixed GET without credentials, rejects redirects, wrong repo/schema,
- * missing timestamps, replay, and oversized payloads.
+ * missing timestamps, replay/conflict, and oversized payloads.
  * NEVER silently falls back to 10-12 GitHub REST API GETs.
  */
 export async function fetchCentralStatusSnapshot({
@@ -524,9 +622,12 @@ export async function fetchCentralStatusSnapshot({
   timeoutMs = CENTRAL_STATUS_TIMEOUT_MS,
   maxBytes = CENTRAL_STATUS_MAX_BYTES,
   maxAgeMs = CENTRAL_STATUS_MAX_AGE_MS,
-  seenSnapshots = null
+  seenSnapshots = null,
+  allowSameOriginCandidatePath = false,
+  baseHref = null
 } = {}) {
-  if (!isAllowedPublicUrl(url)) {
+  const urlCheck = isAllowedCandidateFetchUrl(url, { allowSameOriginCandidatePath, baseHref });
+  if (!urlCheck.allowed) {
     return {
       ok: false,
       code: 'DISALLOWED_URL',
@@ -564,7 +665,8 @@ export async function fetchCentralStatusSnapshot({
       signal: controller?.signal
     });
 
-    if (res?.redirected || (typeof res?.url === 'string' && res.url && res.url !== url)) {
+    const responseUrl = typeof res?.url === 'string' && res.url ? res.url : null;
+    if (res?.redirected || (responseUrl && responseUrl !== url && responseUrl !== urlCheck.resolvedUrl)) {
       return {
         ok: false,
         code: 'REDIRECT_REJECTED',
