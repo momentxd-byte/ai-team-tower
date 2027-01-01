@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import {
   CENTRAL_STATUS_SCHEMA,
   CENTRAL_STATUS_REPO,
+  DEFAULT_CENTRAL_RAW_CANDIDATE_URL,
   projectCentralStatusSnapshot,
   validateCentralStatusPayload,
   fetchCentralStatusSnapshot,
@@ -282,87 +283,172 @@ test('TOWER-CENTRAL-STATUS-01: Rooftop NEVER displays "運作平穩" for mobile 
   assert.equal(projectedReal.data_origin, 'snapshot_projection');
 });
 
-test('TOWER-CENTRAL-STATUS-01-R2: Real candidate payload preserves real #11 8278449792 observed_at on 6F and keeps old/unknown floors unwashed', () => {
+test('TOWER-CENTRAL-STATUS-01-R3: Real 2nd candidate payload (#11 8279450363) carries complete #11 monitor & task mapping with zero #8 leakage', () => {
   const raw = readFileSync(new URL('../data/central-status-candidate.json', import.meta.url), 'utf8');
-  const checkNowMs = Date.parse('2027-01-01T10:56:00Z');
+  const checkNowMs = Date.parse('2027-01-01T11:05:30Z');
   const res = validateCentralStatusPayload(raw, { nowMs: checkNowMs });
   assert.equal(res.ok, true);
-  assert.equal(res.payload.payload_id, 'cs-8278449792-20270101T095835Z');
-  assert.equal(res.payload.observed_at, '2027-01-01T09:58:35Z');
+  assert.equal(res.payload.payload_id, 'cs-8279450363-20270101T110014Z');
+  assert.equal(res.payload.observed_at, '2027-01-01T11:00:14Z');
   assert.equal(res.overallHealth, 'degraded');
+
+  // 6F monitor strictly reflects #11 8279450363 (NOT old #8)
+  const mon = res.payload.monitor;
+  assert.equal(mon.source_kind, 'live_patrol');
+  assert.equal(mon.issue_number, 11);
+  assert.equal(mon.comment_id, 8279450363);
+  assert.equal(mon.phase, 3);
+  assert.equal(mon.execution_mode, 'auto_claimed_unverified');
+  assert.equal(mon.observed_at, '2027-01-01T11:00:14Z');
+  assert.equal(mon.submitted_at, '2027-01-01T11:00:14Z');
+  assert.equal(mon.github_written_at, '2027-01-01T11:00:23Z');
+  assert.equal(mon.results.length, 3);
+  assert.equal(mon.continuous_monitoring_status, 'NOT RUN');
+
+  // First task strictly reflects #11 8279450363
+  const t0 = res.payload.tasks[0];
+  assert.equal(t0.task_id, 'TOWER-DOT-001-8279450363');
+  assert.equal(t0.source_id, 'issue:11');
+  assert.equal(t0.source_url, 'https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8279450363');
+  assert.equal(t0.observed_at, '2027-01-01T11:00:23Z');
+  assert.equal(t0.full_sha, MAIN_SHA);
+  assert.equal(t0.done_status, 'PASS');
+  assert.equal(t0.review_status, 'NOT RUN');
+
+  // Old/unknown floors preserved unwashed
   const m6 = res.payload.members.find((m) => m.floor === 6);
   const m5 = res.payload.members.find((m) => m.floor === 5);
   const m2 = res.payload.members.find((m) => m.floor === 2);
   assert.equal(m6.freshness, 'fresh');
-  assert.equal(m6.observed_at, '2027-01-01T09:58:35Z');
-  assert.equal(m6.source_id, 'comment:8278449792');
+  assert.equal(m6.observed_at, '2027-01-01T11:00:14Z');
+  assert.equal(m6.source_id, 'comment:8279450363');
   assert.equal(m5.freshness, 'stale');
   assert.match(m5.observed_at, /^2026-12-30T/);
   assert.equal(m2.freshness, 'unknown');
   assert.equal(m2.observed_at, null);
 });
 
-test('TOWER-CENTRAL-STATUS-01-R2: CentralStatusProvider handles identical re-read idempotently (not fault / not new patrol), rejects conflict & older replay, and never falls back to REST', async () => {
-  const rawCandidate = readFileSync(new URL('../data/central-status-candidate.json', import.meta.url), 'utf8');
-  const candidateObj = JSON.parse(rawCandidate);
-  const baseMs = Date.parse('2027-01-01T10:56:00Z');
-  let nextResponseText = rawCandidate;
-  let nextStatus = 200;
-  let fetchedUrls = [];
+test('TOWER-CENTRAL-STATUS-01-R3: Fixed raw GitHub URL serves 8278449792 then 8279450363 cleanly with zero #8 carryover, accurate tasks, idempotency, conflict/replay rejection, and strict URL allowlist', async () => {
+  // Reject non-exact raw.githubusercontent.com URLs
+  const badRawOtherRepo = await fetchCentralStatusSnapshot({
+    url: 'https://raw.githubusercontent.com/attacker/other/main/data/central-status-candidate.json',
+    nowMs: BASE_NOW_MS,
+    fetchImpl: async () => { throw new Error('must not fetch'); }
+  });
+  assert.equal(badRawOtherRepo.ok, false);
+  assert.equal(badRawOtherRepo.code, 'DISALLOWED_URL');
+  assert.equal(badRawOtherRepo.requestsFired, 0);
 
-  const provider = new CentralStatusProvider('./data/central-status-candidate.json', {
-    allowSameOriginCandidatePath: true,
-    baseHref: 'https://momentxd-byte.github.io/ai-team-tower/',
+  const badRawOtherBranch = await fetchCentralStatusSnapshot({
+    url: 'https://raw.githubusercontent.com/momentxd-byte/ai-team-tower/main/data/central-status-candidate.json',
+    nowMs: BASE_NOW_MS,
+    fetchImpl: async () => { throw new Error('must not fetch'); }
+  });
+  assert.equal(badRawOtherBranch.ok, false);
+  assert.equal(badRawOtherBranch.code, 'DISALLOWED_URL');
+  assert.equal(badRawOtherBranch.requestsFired, 0);
+
+  // Build first report payload (8278449792) and read real 2nd payload (8279450363)
+  const rawSecond = readFileSync(new URL('../data/central-status-candidate.json', import.meta.url), 'utf8');
+  const secondObj = JSON.parse(rawSecond);
+  const firstObj = {
+    ...secondObj,
+    payload_id: 'cs-8278449792-20270101T095835Z',
+    observed_at: '2027-01-01T09:58:35Z',
+    source_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8278449792',
+    monitor: {
+      ...secondObj.monitor,
+      comment_id: 8278449792,
+      comment_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8278449792',
+      observed_at: '2027-01-01T09:58:35Z',
+      submitted_at: '2027-01-01T09:58:35Z',
+      github_written_at: '2027-01-01T09:58:45Z'
+    },
+    members: secondObj.members.map((m) =>
+      m.floor === 6
+        ? { ...m, observed_at: '2027-01-01T09:58:35Z', source_id: 'comment:8278449792', source_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8278449792' }
+        : m
+    ),
+    tasks: [
+      {
+        ...secondObj.tasks[0],
+        task_id: 'TOWER-DOT-001-8278449792',
+        observed_at: '2027-01-01T09:58:45Z',
+        source_url: 'https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8278449792'
+      },
+      ...secondObj.tasks.slice(1)
+    ]
+  };
+  const realBaseJson = readFileSync(new URL('../data/real-snapshot.json', import.meta.url), 'utf8');
+
+  let activeBody = JSON.stringify(firstObj);
+  let activeStatus = 200;
+  const fetchedUrls = [];
+  const provider = new CentralStatusProvider(DEFAULT_CENTRAL_RAW_CANDIDATE_URL, {
     fetchImpl: async (url) => {
       fetchedUrls.push(String(url));
-      return new Response(nextResponseText, {
-        status: nextStatus,
-        headers: { 'content-type': 'application/json' }
-      });
+      if (String(url).includes('real-snapshot.json')) {
+        return new Response(realBaseJson, { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(activeBody, { status: activeStatus, headers: { 'content-type': 'application/json' } });
     }
   });
 
-  // 1st read: accepted, NOT healthy overall (degraded because old/unknown floors remain)
-  const s1 = await provider.fetchSnapshot(baseMs);
+  // Read #1 (8278449792) through fixed raw URL
+  const s1 = await provider.fetchSnapshot(Date.parse('2027-01-01T10:10:00Z'));
+  const f6_1 = s1.floors.find((f) => f.floor === 6);
   assert.equal(s1.centralStatus.ok, true);
-  assert.equal(s1.centralStatus.isUnchanged, false);
-  assert.equal(s1.centralStatus.isNewPatrol, true);
-  assert.equal(s1.centralStatus.overallHealth, 'degraded');
-  assert.equal(s1.centralStatus.fallbackToRestAllowed, false);
-  assert.equal(fetchedUrls.filter((u) => u.includes('central-status-candidate.json')).length, 1);
+  assert.equal(f6_1.dotMonitor.issueNumber, 11);
+  assert.equal(f6_1.dotMonitor.commentId, 8278449792);
+  assert.equal(f6_1.dotMonitor.phase, 3);
+  assert.equal(f6_1.dotMonitor.executionMode, 'auto_claimed_unverified');
+  assert.equal(f6_1.dotMonitor.submittedAt, '2027-01-01T09:58:35Z');
+  assert.equal(f6_1.dotMonitor.results.length, 3);
+  assert.equal(s1.tasks[0].id, 'TOWER-DOT-001-8278449792');
+  assert.equal(s1.tasks[0].source.issueNumber, 11);
 
-  // 2nd read of IDENTICAL payload: idempotent, NOT a fault, NOT counted as new patrol
-  const s2 = await provider.fetchSnapshot(baseMs + 30_000);
+  // Read #2 (8279450363) through SAME fixed raw URL
+  activeBody = rawSecond;
+  const s2 = await provider.fetchSnapshot(Date.parse('2027-01-01T11:05:30Z'));
+  const f6_2 = s2.floors.find((f) => f.floor === 6);
   assert.equal(s2.centralStatus.ok, true);
-  assert.equal(s2.centralStatus.code, 'UNCHANGED_SNAPSHOT');
-  assert.equal(s2.centralStatus.isUnchanged, true);
-  assert.equal(s2.centralStatus.isNewPatrol, false);
+  assert.equal(s2.centralStatus.isNewPatrol, true);
+  assert.equal(s2.centralStatus.isUnchanged, false);
+  assert.equal(f6_2.dotMonitor.issueNumber, 11);
+  assert.equal(f6_2.dotMonitor.commentId, 8279450363);
+  assert.equal(f6_2.dotMonitor.sourceKind, 'live_patrol');
+  assert.equal(f6_2.dotMonitor.observedAt, '2027-01-01T11:00:14Z');
+  assert.equal(f6_2.dotMonitor.githubWrittenAt, '2027-01-01T11:00:23Z');
+  assert.equal(s2.tasks[0].id, 'TOWER-DOT-001-8279450363');
+  assert.equal(s2.tasks[0].source.url, 'https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8279450363');
 
-  // Conflicting payload (same payload_id, mutated observed_at) -> CONFLICT_REJECTED
-  nextResponseText = JSON.stringify({ ...candidateObj, observed_at: '2027-01-01T10:20:00Z' });
-  const sConflict = await provider.fetchSnapshot(baseMs + 60_000);
+  // Re-read #2 identically -> UNCHANGED_SNAPSHOT (not fault / not new patrol)
+  const s2Repeat = await provider.fetchSnapshot(Date.parse('2027-01-01T11:06:00Z'));
+  assert.equal(s2Repeat.centralStatus.ok, true);
+  assert.equal(s2Repeat.centralStatus.code, 'UNCHANGED_SNAPSHOT');
+  assert.equal(s2Repeat.centralStatus.isUnchanged, true);
+  assert.equal(s2Repeat.centralStatus.isNewPatrol, false);
+
+  // Conflict (same payload_id, mutated observed_at) -> CONFLICT_REJECTED
+  activeBody = JSON.stringify({ ...secondObj, observed_at: '2027-01-01T11:04:00Z' });
+  const sConflict = await provider.fetchSnapshot(Date.parse('2027-01-01T11:06:30Z'));
   assert.equal(sConflict.centralStatus.ok, false);
   assert.equal(sConflict.centralStatus.code, 'CONFLICT_REJECTED');
-  assert.equal(sConflict.centralStatus.fallbackToRestAllowed, false);
 
-  // Older payload (different payload_id, older observed_at) -> REPLAY_DETECTED
-  nextResponseText = JSON.stringify({
-    ...candidateObj,
-    payload_id: 'cs-older-replay',
-    observed_at: '2027-01-01T09:00:00Z'
-  });
-  const sOlder = await provider.fetchSnapshot(baseMs + 90_000);
+  // Older replay (first report sent after second) -> REPLAY_DETECTED
+  activeBody = JSON.stringify(firstObj);
+  const sOlder = await provider.fetchSnapshot(Date.parse('2027-01-01T11:07:00Z'));
   assert.equal(sOlder.centralStatus.ok, false);
   assert.equal(sOlder.centralStatus.code, 'REPLAY_DETECTED');
-  assert.equal(sOlder.centralStatus.fallbackToRestAllowed, false);
 
-  // HTTP 500 -> explicit fail-closed degradation, ZERO GitHub REST calls
-  nextStatus = 500;
-  nextResponseText = 'error';
-  const sFail = await provider.fetchSnapshot(baseMs + 120_000);
+  // Failure (HTTP 500) -> explicit degradation, ZERO GitHub REST fallback
+  activeStatus = 500;
+  activeBody = 'error';
+  const sFail = await provider.fetchSnapshot(Date.parse('2027-01-01T11:07:30Z'));
   assert.equal(sFail.centralStatus.ok, false);
   assert.equal(sFail.centralStatus.code, 'HTTP_ERROR');
   assert.equal(sFail.connection.cacheFallback, true);
   assert.equal(fetchedUrls.some((u) => u.includes('api.github.com')), false);
 });
+
 

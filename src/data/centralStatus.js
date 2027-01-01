@@ -6,6 +6,8 @@ export const CENTRAL_STATUS_REPO = 'momentxd-byte/ai-team-tower';
 export const DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH = './data/central-status-candidate.json';
 export const DEFAULT_CENTRAL_STATUS_CANDIDATE_URL =
   'https://momentxd-byte.github.io/ai-team-tower/data/central-status-candidate.json';
+export const DEFAULT_CENTRAL_RAW_CANDIDATE_URL =
+  'https://raw.githubusercontent.com/momentxd-byte/ai-team-tower/dev/tower-central-sync/data/central-status-candidate.json';
 export const CENTRAL_STATUS_MAX_BYTES = 131_072; // 128 KiB hard ceiling
 export const CENTRAL_STATUS_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
 export const CENTRAL_STATUS_TIMEOUT_MS = 8_000;
@@ -348,6 +350,60 @@ export function projectCentralStatusSnapshot(
     alertCount
   });
 
+  const f6 = safeFloors.find((f) => f?.floor === 6);
+  const rawMon = f6?.dotMonitor && typeof f6.dotMonitor === 'object' ? f6.dotMonitor : null;
+  const monitor = rawMon
+    ? {
+        schema: typeof rawMon.schema === 'string' ? rawMon.schema : 'tower-monitor/v1',
+        source_kind:
+          rawMon.sourceKind === 'live_patrol' || rawMon.issueNumber === 11
+            ? 'live_patrol'
+            : rawMon.sourceKind === 'historical_issue8' || rawMon.issueNumber === 8
+              ? 'historical_issue8'
+              : 'unknown',
+        issue_number: Number.isInteger(rawMon.issueNumber) ? rawMon.issueNumber : null,
+        comment_id: Number.isInteger(rawMon.commentId) ? rawMon.commentId : null,
+        comment_url: isAllowedPublicUrl(rawMon.commentUrl || rawMon.sourceUrl)
+          ? rawMon.commentUrl || rawMon.sourceUrl
+          : null,
+        task_id: typeof rawMon.taskId === 'string' ? rawMon.taskId : null,
+        phase: Number.isInteger(rawMon.phase) ? rawMon.phase : null,
+        agent: typeof rawMon.agent === 'string' ? rawMon.agent : null,
+        execution_mode:
+          rawMon.executionMode === 'scheduled_unattended'
+            ? 'auto_claimed_unverified'
+            : typeof rawMon.executionMode === 'string'
+              ? rawMon.executionMode
+              : 'unknown',
+        trigger: typeof rawMon.trigger === 'string' ? rawMon.trigger.slice(0, 180) : null,
+        observed_at: parseIsoMs(rawMon.observedAt) !== null ? rawMon.observedAt : null,
+        submitted_at: parseIsoMs(rawMon.submittedAt) !== null ? rawMon.submittedAt : null,
+        github_written_at: parseIsoMs(rawMon.githubWrittenAt) !== null ? rawMon.githubWrittenAt : null,
+        scope: typeof rawMon.scope === 'string' ? rawMon.scope.slice(0, 200) : null,
+        verdict: typeof rawMon.verdict === 'string' ? rawMon.verdict : 'UNKNOWN',
+        verdict_scope: typeof rawMon.verdictScope === 'string' ? rawMon.verdictScope.slice(0, 160) : null,
+        review_status: typeof rawMon.reviewStatus === 'string' ? rawMon.reviewStatus : 'NOT RUN',
+        continuous_monitoring_status: 'NOT RUN',
+        identity_attestation: 'shared_account_unverified_agent',
+        anomalies: Array.isArray(rawMon.anomalies)
+          ? rawMon.anomalies.map((a) => String(a).slice(0, 240)).slice(0, 10)
+          : [],
+        blockers: Array.isArray(rawMon.blockers)
+          ? rawMon.blockers.map((b) => String(b).slice(0, 240)).slice(0, 10)
+          : [],
+        results: Array.isArray(rawMon.results)
+          ? rawMon.results.slice(0, 12).map((r) => ({
+              item: String(r?.item || '').slice(0, 160),
+              verdict: typeof r?.verdict === 'string' ? r.verdict : 'UNKNOWN',
+              details: typeof r?.details === 'string' ? r.details.slice(0, 320) : null,
+              evidence: Array.isArray(r?.evidence)
+                ? r.evidence.filter((u) => isAllowedPublicUrl(u)).slice(0, 6)
+                : []
+            }))
+          : []
+      }
+    : null;
+
   const payload = {
     schema: CENTRAL_STATUS_SCHEMA,
     repo: CENTRAL_STATUS_REPO,
@@ -369,6 +425,7 @@ export function projectCentralStatusSnapshot(
       quota_guessed: false,
       shared_account_unverified_agent: true
     },
+    monitor,
     members,
     tasks
   };
@@ -495,6 +552,35 @@ export function validateCentralStatusPayload(
     }
   }
 
+  if (payload.monitor !== undefined && payload.monitor !== null) {
+    if (!isPlainObject(payload.monitor)) {
+      return { ok: false, code: 'INVALID_MONITOR', overallHealth: 'unknown', reason: 'monitor 欄位必須為物件或 null' };
+    }
+    const mon = payload.monitor;
+    if (mon.comment_url !== null && mon.comment_url !== undefined && !isAllowedPublicUrl(mon.comment_url)) {
+      return { ok: false, code: 'DISALLOWED_MONITOR_URL', overallHealth: 'unknown', reason: 'monitor.comment_url 未通過公開白名單' };
+    }
+    for (const k of ['observed_at', 'submitted_at', 'github_written_at']) {
+      if (mon[k] !== null && mon[k] !== undefined && parseIsoMs(mon[k]) === null) {
+        return { ok: false, code: 'INVALID_MONITOR_TIME', overallHealth: 'unknown', reason: `monitor.${k} 時間格式無效` };
+      }
+    }
+    if (mon.results !== undefined && !Array.isArray(mon.results)) {
+      return { ok: false, code: 'INVALID_MONITOR_RESULTS', overallHealth: 'unknown', reason: 'monitor.results 必須為陣列' };
+    }
+    if (Array.isArray(mon.results)) {
+      for (const r of mon.results) {
+        if (Array.isArray(r?.evidence)) {
+          for (const u of r.evidence) {
+            if (!isAllowedPublicUrl(u)) {
+              return { ok: false, code: 'DISALLOWED_MONITOR_EVIDENCE_URL', overallHealth: 'unknown', reason: 'monitor.results.evidence URL 未通過公開白名單' };
+            }
+          }
+        }
+      }
+    }
+  }
+
   const leaks = detectCentralLeaks(payload);
   if (leaks.length > 0) {
     return { ok: false, code: 'SENSITIVE_LEAK_DETECTED', overallHealth: 'unknown', reason: `偵測到敏感資訊：${leaks.join(', ')}` };
@@ -505,10 +591,13 @@ export function validateCentralStatusPayload(
   let isNewPatrol = true;
 
   // Anti-replay & idempotency check:
-  // - Same payload_id + same observed_at + same fingerprint -> idempotent re-read (NOT a fault, NOT a new patrol)
-  // - Same payload_id + different observed_at or fingerprint -> CONFLICT_REJECTED
-  // - Older observed_at -> REPLAY_DETECTED
+  // 1) Older observed_at than latest accepted snapshot -> ALWAYS reject as REPLAY_DETECTED (even if payload_id was previously seen)
+  // 2) Same payload_id + same observed_at + same fingerprint -> idempotent re-read (NOT a fault, NOT a new patrol)
+  // 3) Same payload_id + different observed_at or fingerprint -> CONFLICT_REJECTED
   if (seenSnapshots && typeof seenSnapshots === 'object') {
+    if (typeof seenSnapshots.lastObservedAtMs === 'number' && obsMs < seenSnapshots.lastObservedAtMs) {
+      return { ok: false, code: 'REPLAY_DETECTED', overallHealth: 'stale', reason: 'observed_at 倒退，疑似舊快照重放' };
+    }
     const byId = seenSnapshots.byId instanceof Map ? seenSnapshots.byId : null;
     if (byId && payload.payload_id && byId.has(payload.payload_id)) {
       const prev = byId.get(payload.payload_id);
@@ -527,9 +616,6 @@ export function validateCentralStatusPayload(
       const ids = seenSnapshots.ids instanceof Set ? seenSnapshots.ids : null;
       if (ids && payload.payload_id && ids.has(payload.payload_id)) {
         return { ok: false, code: 'REPLAY_DETECTED', overallHealth: 'stale', reason: '偵測到重複 payload_id 重放' };
-      }
-      if (typeof seenSnapshots.lastObservedAtMs === 'number' && obsMs < seenSnapshots.lastObservedAtMs) {
-        return { ok: false, code: 'REPLAY_DETECTED', overallHealth: 'stale', reason: 'observed_at 倒退，疑似舊快照重放' };
       }
     }
   }
@@ -579,6 +665,9 @@ export function validateCentralStatusPayload(
 }
 
 function isAllowedCandidateFetchUrl(url, { allowSameOriginCandidatePath = false, baseHref = null } = {}) {
+  if (url === DEFAULT_CENTRAL_RAW_CANDIDATE_URL) {
+    return { allowed: true, resolvedUrl: DEFAULT_CENTRAL_RAW_CANDIDATE_URL };
+  }
   if (isAllowedPublicUrl(url)) {
     return { allowed: true, resolvedUrl: url };
   }

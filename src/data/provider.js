@@ -28,6 +28,7 @@ import {
 } from './relayWorkbench.js';
 import {
   DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH,
+  DEFAULT_CENTRAL_RAW_CANDIDATE_URL,
   fetchCentralStatusSnapshot
 } from './centralStatus.js';
 
@@ -1814,11 +1815,11 @@ export class RemoteJsonProvider {
  */
 export class CentralStatusProvider {
   constructor(
-    candidateUrl = DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH,
+    candidateUrl = DEFAULT_CENTRAL_RAW_CANDIDATE_URL,
     {
       baseSnapshotUrl = './data/real-snapshot.json',
       fetchImpl = globalThis.fetch,
-      allowSameOriginCandidatePath = true,
+      allowSameOriginCandidatePath = false,
       baseHref = null,
       maxBytes,
       maxAgeMs,
@@ -1891,6 +1892,7 @@ export class CentralStatusProvider {
       };
 
       const memberByFloor = new Map(p.members.map((m) => [m.floor, m]));
+      const mon = p.monitor && typeof p.monitor === 'object' ? p.monitor : null;
       const floors = (Array.isArray(base.floors) && base.floors.length > 0 ? base.floors : p.members.map((m) => ({
         floor: m.floor,
         id: m.member_id,
@@ -1905,19 +1907,79 @@ export class CentralStatusProvider {
         const m = memberByFloor.get(floor.floor);
         if (!m) return floor;
         const isFresh6F = floor.floor === 6 && m.freshness === 'fresh' && m.observed_at;
-        const dotMonitor = floor.floor === 6
-          ? {
-              ...(floor.dotMonitor || {}),
+        let dotMonitor = null;
+        if (floor.floor === 6) {
+          if (mon) {
+            const isLivePatrol = mon.source_kind === 'live_patrol';
+            const resultsArr = Array.isArray(mon.results) ? mon.results : [];
+            const passCount = resultsArr.filter((r) => r?.verdict === 'PASS').length;
+            const failCount = resultsArr.filter((r) => r?.verdict === 'FAIL').length;
+            const notRunCount = resultsArr.filter((r) => r?.verdict === 'NOT RUN').length;
+            // Construct cleanly from payload.monitor — NEVER inherit stale #8 fields!
+            dotMonitor = {
               state: m.freshness === 'fresh' ? 'valid' : m.freshness === 'stale' ? 'stale' : 'missing',
-              sourceKind: m.source_id?.includes('8278449792') ? 'live_patrol' : floor.dotMonitor?.sourceKind || 'historical_issue8',
-              sourceLabel: m.source_id?.includes('8278449792')
-                ? '本次巡查資料（Issue #11）'
-                : floor.dotMonitor?.sourceLabel || '歷史證據',
-              commentId: m.source_id?.startsWith('comment:') ? Number(m.source_id.slice(8)) : floor.dotMonitor?.commentId || null,
-              commentUrl: m.source_url || floor.dotMonitor?.commentUrl || null,
-              observedAt: m.observed_at || null
-            }
-          : floor.dotMonitor || null;
+              schema: mon.schema || 'tower-monitor/v1',
+              sourceKind: mon.source_kind || 'unknown',
+              sourceLabel: isLivePatrol
+                ? `本次巡查資料（Issue #${mon.issue_number ?? '未知'}）`
+                : mon.source_kind === 'historical_issue8'
+                  ? '歷史證據（Issue #8）'
+                  : '未知來源',
+              issueNumber: mon.issue_number ?? null,
+              commentId: mon.comment_id ?? null,
+              commentUrl: mon.comment_url ?? null,
+              taskId: mon.task_id ?? null,
+              phase: mon.phase ?? null,
+              agent: mon.agent ?? null,
+              executionMode: mon.execution_mode || 'unknown',
+              executionLabel:
+                mon.execution_mode === 'auto_claimed_unverified'
+                  ? '自報排程喚醒（未經第三方驗證、非 24 小時在線）'
+                  : mon.execution_mode === 'manual_github'
+                    ? '人工單次查核（非自動排程、非 24 小時在線）'
+                    : '執行模式未知',
+              trigger: mon.trigger ?? null,
+              observedAt: mon.observed_at ?? null,
+              submittedAt: mon.submitted_at ?? null,
+              githubWrittenAt: mon.github_written_at ?? null,
+              scope: mon.scope ?? null,
+              verdict: mon.verdict || 'UNKNOWN',
+              verdictScope: mon.verdict_scope ?? null,
+              reviewStatus: mon.review_status || 'NOT RUN',
+              continuousMonitoringStatus: 'NOT RUN',
+              isOfflineSnapshot: m.freshness !== 'fresh',
+              identityAttestation: 'shared_account_unverified_agent',
+              identityNote: '共用 GitHub 帳號（momentxd-byte）；不得當作代理獨立身分證明',
+              counts: { pass: passCount, fail: failCount, notRun: notRunCount },
+              anomalies: Array.isArray(mon.anomalies) ? mon.anomalies : [],
+              blockers: Array.isArray(mon.blockers) ? mon.blockers : [],
+              results: resultsArr.map((r) => ({
+                item: r.item,
+                verdict: r.verdict,
+                details: r.details ?? null,
+                evidence: Array.isArray(r.evidence) ? r.evidence : []
+              }))
+            };
+          } else {
+            dotMonitor = {
+              state: m.freshness === 'fresh' ? 'valid' : m.freshness === 'stale' ? 'stale' : 'missing',
+              sourceKind: 'unknown',
+              sourceLabel: '無完整 monitor 欄位（unknown）',
+              issueNumber: null,
+              commentId: m.source_id?.startsWith('comment:') ? Number(m.source_id.slice(8)) : null,
+              commentUrl: m.source_url || null,
+              observedAt: m.observed_at || null,
+              submittedAt: null,
+              githubWrittenAt: null,
+              phase: null,
+              scope: null,
+              verdict: 'UNKNOWN',
+              reviewStatus: 'NOT RUN',
+              continuousMonitoringStatus: 'NOT RUN',
+              results: []
+            };
+          }
+        }
         return {
           ...floor,
           status: m.status,
@@ -1925,14 +1987,74 @@ export class CentralStatusProvider {
           lastActivityAt: m.observed_at || null,
           dataMode: m.freshness === 'historical' ? 'historical' : 'real',
           dataSource: {
-            ...(floor.dataSource || {}),
-            label: isFresh6F ? `中央快照 · ${m.source_id || 'Issue #11'}` : floor.dataSource?.label || `中央快照（${m.freshness}）`,
-            url: m.source_url || floor.dataSource?.url || null,
+            label: isFresh6F
+              ? `中央快照 · ${mon?.issue_number ? `Issue #${mon.issue_number}` : m.source_id || 'unknown'}${mon?.comment_id ? ` Comment ${mon.comment_id}` : ''}`
+              : m.source_id
+                ? `中央快照（${m.freshness} · ${m.source_id}）`
+                : `中央快照（${m.freshness}）`,
+            type: isFresh6F ? 'live_github' : 'synced_snapshot',
+            url: m.source_url || null,
             updatedAt: m.observed_at || null
           },
           dotMonitor
         };
       });
+
+      const mappedTasks = Array.isArray(p.tasks)
+        ? p.tasks.map((t) => {
+            const issueNumMatch = typeof t.source_id === 'string' ? t.source_id.match(/^issue:(\d+)$/) : null;
+            const issueNumber = issueNumMatch ? Number(issueNumMatch[1]) : null;
+            const ack =
+              t.ack_status === 'PASS'
+                ? 'ACKED'
+                : t.ack_status === 'PENDING'
+                  ? 'PENDING_ACK'
+                  : t.ack_status === 'FAIL'
+                    ? 'EXPIRED'
+                    : 'UNVERIFIED';
+            const state =
+              t.review_status === 'PASS' && t.done_status === 'PASS'
+                ? 'completed'
+                : t.done_status === 'FAIL' || t.review_status === 'FAIL'
+                  ? 'error'
+                  : t.done_status === 'PASS' || t.review_status === 'NOT RUN' || t.review_status === 'PENDING'
+                    ? 'awaiting_review'
+                    : t.ack_status === 'PENDING'
+                      ? 'pending_ack'
+                      : t.start_status === 'PASS'
+                        ? 'working'
+                        : 'no_data';
+            return {
+              id: t.task_id,
+              title: t.title,
+              ownerFloor: t.owner_floor ?? null,
+              ownerName:
+                floors.find((f) => f.floor === t.owner_floor)?.name ||
+                (t.owner_floor != null ? `${t.owner_floor}F` : '未知'),
+              state,
+              ack,
+              sha: t.full_sha ?? null,
+              businessVerdict:
+                t.done_status === 'PASS' || t.done_status === 'FAIL' || t.done_status === 'NOT RUN'
+                  ? t.done_status
+                  : 'UNKNOWN',
+              independentReviewStatus:
+                t.review_status === 'PASS' || t.review_status === 'FAIL' || t.review_status === 'NOT RUN'
+                  ? t.review_status
+                  : 'UNKNOWN',
+              nextTaskReady: t.done_status === 'PASS' && t.review_status === 'PASS',
+              isStale: Boolean(t.is_stale || t.freshness === 'stale'),
+              latestDeliveredAt: t.observed_at ?? null,
+              sourceUpdatedAt: t.observed_at ?? null,
+              compatibilityNote: t.is_historical ? '歷史任務紀錄' : null,
+              source: {
+                issueNumber,
+                url: t.source_url ?? null,
+                label: t.source_id || 'unknown'
+              }
+            };
+          })
+        : [];
 
       const fetchedAtIso = new Date(nowMs).toISOString();
       const snapshot = {
@@ -1948,6 +2070,7 @@ export class CentralStatusProvider {
           ? base.auxiliarySeats
           : AUXILIARY_OFFICE_SEATS,
         floors,
+        tasks: mappedTasks,
         centralStatus: {
           ok: true,
           code: centralRes.code,
@@ -2040,7 +2163,7 @@ export class CentralStatusProvider {
 export function createProviders() {
   return {
     real: new RealTowerProvider('./data/real-snapshot.json'),
-    central: new CentralStatusProvider(DEFAULT_CENTRAL_STATUS_CANDIDATE_PATH),
+    central: new CentralStatusProvider(DEFAULT_CENTRAL_RAW_CANDIDATE_URL),
     mock: new MockTowerProvider()
   };
 }

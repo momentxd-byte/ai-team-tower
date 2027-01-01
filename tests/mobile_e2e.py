@@ -432,20 +432,24 @@ def run_e2e():
             assert len(page_errors) == 0, f"Page errors: {page_errors}"
             results.append(("12. P0 Workbench panel & Codex standby / Cursor unconnected / Muse-Karina single-member UI (0px overflow, 0 errors)", "PASS"))
 
-            # Check 13: Warm PWA old cache -> opt-in ?central=1 uses 1 central data GET per load, 0 GitHub REST GETs, honest rooftop
+            # Check 13: Warm PWA old cache -> opt-in ?central=1 uses exact fixed raw GitHub URL (1 GET/load, 0 GitHub REST GETs, honest rooftop)
+            RAW_CENTRAL_URL = "https://raw.githubusercontent.com/momentxd-byte/ai-team-tower/dev/tower-central-sync/data/central-status-candidate.json"
+            with open(os.path.join(ROOT, "data", "central-status-candidate.json"), "r", encoding="utf-8") as cf:
+                local_central_body = cf.read()
             ctx_central = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, locale="zh-TW")
             page_central = ctx_central.new_page()
             central_hits = {"central": 0, "total_central": 0, "navs": 0, "github_rest": 0}
             central_errors = []
             page_central.on("pageerror", lambda err: central_errors.append(str(err)))
             page_central.on("framenavigated", lambda frame: central_hits.__setitem__("central", 0) or central_hits.__setitem__("navs", central_hits["navs"] + 1) if frame == page_central.main_frame and "central=1" in frame.url else None)
-            def _track_central(req):
-                if "central-status-candidate.json" in req.url:
-                    central_hits["central"] += 1
-                    central_hits["total_central"] += 1
-                elif "api.github.com" in req.url:
-                    central_hits["github_rest"] += 1
-            page_central.on("request", _track_central)
+            def _route_central(route):
+                central_hits["central"] += 1
+                central_hits["total_central"] += 1
+                route.fulfill(status=200, content_type="application/json", body=local_central_body)
+            page_central.route(RAW_CENTRAL_URL, _route_central)
+            page_central.on("request", lambda req: central_hits.__setitem__(
+                "github_rest", central_hits["github_rest"] + 1
+            ) if "api.github.com" in req.url else None)
             page_central.goto(f"{BASE_URL}manifest.webmanifest", wait_until="networkidle")
             page_central.evaluate("""async () => {
                 const old = await caches.open('ai-team-tower-v0.3.4-r2');
@@ -463,7 +467,7 @@ def run_e2e():
             assert "運作平穩" not in c_roof, f"Rooftop must not report healthy for degraded/stale central payload: {c_roof}"
             assert "ai-team-tower-v0.3.4-r2" not in c_keys and "ai-team-tower-v0.3.4-r3" in c_keys, f"Old r2 not evicted in central mode: {c_keys}"
             assert len(central_errors) == 0, f"Central mode page errors: {central_errors}"
-            results.append((f"13. Warm PWA old r2 -> ?central=1 (1 central GET/load, total={central_hits['total_central']} across {central_hits['navs']} nav, 0 GitHub REST, honest degraded rooftop, r3 active)", "PASS"))
+            results.append((f"13. Warm PWA old r2 -> ?central=1 raw URL (1 central GET/load, total={central_hits['total_central']} across {central_hits['navs']} nav, 0 GitHub REST, honest degraded rooftop, r3 active)", "PASS"))
 
             browser.close()
     finally:
