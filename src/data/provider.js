@@ -10,7 +10,9 @@ import {
 } from './relayLifecycle.js';
 import {
   DOT_MONITOR_ISSUE_NUMBER,
+  DOT_LIVE_MONITOR_ISSUE_NUMBER,
   evaluateDotMonitorReport,
+  selectDotMonitorReport,
   computeDotMonitorFreshness
 } from './dotMonitor.js';
 import {
@@ -321,6 +323,14 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       (dotIssue.comments || 0) > 0 &&
       (!Array.isArray(commentsByIssue[dotIssue.number]) || commentsByIssue[dotIssue.number].length === 0)
   );
+  // Read-only live patrol channel on Issue #11 (reuses already-fetched #11 issue/comments — ZERO extra API calls)
+  const liveDotIssue = realIssues.find((i) => i.number === DOT_LIVE_MONITOR_ISSUE_NUMBER) || null;
+  const liveDotIssueIsIncompleteStale = Boolean(
+    liveDotIssue &&
+      staleIssueSet.has(liveDotIssue.number) &&
+      (liveDotIssue.comments || 0) > 0 &&
+      (!Array.isArray(commentsByIssue[liveDotIssue.number]) || commentsByIssue[liveDotIssue.number].length === 0)
+  );
 
   // For issues whose comments could not be fetched due to quota/403/429 and have no cached comments yet,
   // preserve prior baseSnapshot task/floor state instead of overwriting with empty-comment `pending_ack`!
@@ -355,18 +365,33 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
   const verifiedReplyGithubTimesByFloor = new Map();
   const verifiedReplySelfReportTimesByFloor = new Map();
 
-  // Hydrate 6F Dot strictly from Issue #8 Comment 8209866393 (tower-monitor/v1) or refresh cached snapshot freshness
+  // Hydrate 6F Dot from fixed #11 live patrol channel (latest valid wins) with untouched #8 historical fallback
   const f6 = snapshot.floors.find((f) => f.floor === 6);
-  if (dotIssue && !dotIssueIsIncompleteStale) {
-    const dotReport = evaluateDotMonitorReport(
-      dotIssue,
-      commentsByIssue[dotIssue.number] || [],
-      fetchedMs,
-      { ...options, liveConnected: liveConnected && !staleIssueSet.has(dotIssue.number) }
-    );
-    applyDotReportToFloor(f6, dotReport, liveConnected && !staleIssueSet.has(dotIssue.number), fetchedAtIso);
-    const dotTask = buildDotTaskFromReport(dotReport, dotIssue, fetchedAtIso);
-    if (staleIssueSet.has(dotIssue.number)) {
+  const canEvaluateLive11 = Boolean(liveDotIssue && !liveDotIssueIsIncompleteStale);
+  const canEvaluateHist8 = Boolean(dotIssue && !dotIssueIsIncompleteStale);
+  if (canEvaluateLive11 || canEvaluateHist8) {
+    const dotReport = selectDotMonitorReport({
+      issue8: canEvaluateHist8 ? dotIssue : null,
+      comments8: canEvaluateHist8 ? commentsByIssue[dotIssue.number] || [] : [],
+      issue11: canEvaluateLive11 ? liveDotIssue : null,
+      comments11: canEvaluateLive11 ? commentsByIssue[liveDotIssue.number] || [] : [],
+      nowMs: fetchedMs,
+      options: {
+        ...options,
+        liveConnected:
+          liveConnected &&
+          !(canEvaluateHist8 && staleIssueSet.has(dotIssue.number)),
+        liveConnected11:
+          liveConnected &&
+          !(canEvaluateLive11 && staleIssueSet.has(liveDotIssue.number))
+      }
+    });
+    const sourceIsLive = dotReport.sourceKind === 'live_patrol';
+    const sourceIssue = sourceIsLive ? liveDotIssue : dotIssue;
+    const isSourceStale = Boolean(sourceIssue && staleIssueSet.has(sourceIssue.number));
+    applyDotReportToFloor(f6, dotReport, liveConnected && !isSourceStale, fetchedAtIso);
+    const dotTask = buildDotTaskFromReport(dotReport, sourceIssue || dotIssue || liveDotIssue, fetchedAtIso);
+    if (isSourceStale) {
       dotTask.isStale = true;
       dotTask.staleReason = '受 GitHub API 額度保護／403/429 退避暫停，暫保留舊留言快取資料';
     }

@@ -314,14 +314,14 @@ export function renderMonitorView({
         dotMon
           ? `<button type="button" class="task-item" data-floor="6" id="dot-monitor-summary-card" style="width:100%;text-align:left;">
               <div class="task-top">
-                <span class="task-id tabular">6F Dot 唯讀監控 · ${escapeHtml(dotMon.schema)}</span>
+                <span class="task-id tabular">6F Dot 唯讀監控 · ${escapeHtml(dotMon.sourceLabel || (dotMon.issueNumber === 11 ? '本次巡查資料（Issue #11）' : '歷史證據（Issue #8）'))}</span>
                 <span class="status-pill" data-tone="${dotMon.state === 'valid' ? 'ok' : dotMon.state === 'stale' ? 'warn' : 'danger'}">
                   <span class="dot"></span>${dotMon.state === 'valid' ? '單次查核' : dotMon.state === 'stale' ? '已過期' : dotMon.state === 'invalid' ? '無效拒收' : '缺資料'}
                 </span>
               </div>
               <p class="task-title" style="font-size:13px;">${escapeHtml(dotMon.executionLabel)} · 持續監控：NOT RUN</p>
               <div class="source-meta tabular">
-                實際查核（observed_at）：${dotMon.observedAt ? formatTimestampTpe(dotMon.observedAt) : '缺資料'} · GitHub 寫入（非心跳）：${dotMon.githubWrittenAt ? formatTimestampTpe(dotMon.githubWrittenAt) : '缺資料'}
+                來源：Issue #${dotMon.issueNumber}${dotMon.commentId ? ` Comment ${dotMon.commentId}` : ''} · 實際查核（observed_at）：${dotMon.observedAt ? formatTimestampTpe(dotMon.observedAt) : '缺資料'} · GitHub 寫入（非心跳）：${dotMon.githubWrittenAt ? formatTimestampTpe(dotMon.githubWrittenAt) : '缺資料'}
               </div>
               <div class="source-meta tabular">
                 新鮮度：${escapeHtml(dotMon.freshnessLabel)} · PASS ${dotMon.counts?.pass ?? 0} / FAIL ${dotMon.counts?.fail ?? 0} / NOT RUN ${dotMon.counts?.notRun ?? 0} · 審查：${escapeHtml(dotMon.reviewStatus || 'NOT RUN')}

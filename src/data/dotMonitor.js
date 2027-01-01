@@ -22,6 +22,9 @@ export const DOT_MONITOR_COMMENT_ID = 8209866393;
 export const DOT_MONITOR_TASK_ID = 'TOWER-DOT-001';
 export const DOT_MONITOR_AGENT = 'dot';
 
+export const DOT_LIVE_MONITOR_ISSUE_NUMBER = 11;
+export const DOT_LIVE_MONITOR_COMMENT_ID = null; // Accepts latest compliant tower-monitor/v1 on Issue #11
+
 export const DOT_FRESH_MAX_MS = 60 * 60_000; // < 60 min: fresh single-check snapshot
 export const DOT_STALE_AFTER_MS = 6 * 60 * 60_000; // >= 6 hours: stale / expired
 
@@ -107,7 +110,8 @@ export function evaluateDotIdentityAttestation(comment) {
  */
 export function validateDotMonitorPayload(payload, issue, comment, nowMs = Date.now(), options = {}) {
   const errors = [];
-  const expectedTaskId = options.expectedTaskId ?? DOT_MONITOR_TASK_ID;
+  const expectedTaskId =
+    options.expectedTaskId !== undefined ? options.expectedTaskId : DOT_MONITOR_TASK_ID;
   const expectedAgent = options.expectedAgent ?? DOT_MONITOR_AGENT;
 
   if (!isPlainObject(payload)) {
@@ -414,27 +418,46 @@ function checkAuthorizedSource(issue, comment, options = {}) {
     if (!Number.isFinite(cid) || cid !== expectedCommentId) {
       return { ok: false, reason: `來源 Comment ID 不符（僅允許 Comment ${expectedCommentId}）` };
     }
+  } else {
+    const cid = Number(comment?.id);
+    if (!Number.isSafeInteger(cid) || cid <= 0) {
+      return { ok: false, reason: `來源 Comment ID 缺失或無效（Issue #${expectedIssueNumber}）` };
+    }
   }
   if (comment?.html_url) {
     const expectedPrefix = `https://github.com/${DOT_MONITOR_REPO}/issues/${expectedIssueNumber}#issuecomment-`;
     if (!isAllowedPublicUrl(comment.html_url) || !comment.html_url.trim().startsWith(expectedPrefix)) {
-      return { ok: false, reason: '來源 Comment URL 不符允許的 Issue #8 路徑' };
+      return { ok: false, reason: `來源 Comment URL 不符允許的 Issue #${expectedIssueNumber} 路徑` };
     }
     if (expectedCommentId !== null && comment.html_url.trim() !== `${expectedPrefix}${expectedCommentId}`) {
       return { ok: false, reason: `來源 Comment URL 非授權留言 ${expectedCommentId}` };
+    }
+    if (expectedCommentId === null) {
+      const cid = Number(comment?.id);
+      if (comment.html_url.trim() !== `${expectedPrefix}${cid}`) {
+        return { ok: false, reason: `來源 Comment URL 與 Comment ID 不一致（Issue #${expectedIssueNumber}）` };
+      }
     }
   }
   return { ok: true, reason: null };
 }
 
 /**
- * Evaluate Dot's read-only monitor report on Issue #8 from GitHub comments.
- * Strictly handles: valid, stale, missing, invalid, untrusted author, wrong source, and duplicate reports.
+ * Evaluate Dot's read-only monitor report from GitHub comments.
+ * Defaults strictly to Issue #8 Comment 8209866393 (`first_valid`) for historical compatibility.
+ * Supports Issue #11 live patrol channel (`selectionMode: 'latest_valid'`, `expectedCommentId: null`).
  */
 export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(), options = {}) {
   const expectedIssueNumber = options.expectedIssueNumber ?? DOT_MONITOR_ISSUE_NUMBER;
   const expectedCommentId =
     options.expectedCommentId !== undefined ? options.expectedCommentId : DOT_MONITOR_COMMENT_ID;
+  const selectionMode = options.selectionMode === 'latest_valid' ? 'latest_valid' : 'first_valid';
+  const sourceKind =
+    options.sourceKind ||
+    (expectedIssueNumber === DOT_LIVE_MONITOR_ISSUE_NUMBER ? 'live_patrol' : 'historical_evidence');
+  const sourceLabel =
+    options.sourceLabel ||
+    (sourceKind === 'live_patrol' ? `本次巡查資料（Issue #${expectedIssueNumber}）` : `歷史證據（Issue #${expectedIssueNumber}）`);
   const isOfflineSnapshot = options.liveConnected === false;
 
   const rejectedCount = {
@@ -448,8 +471,12 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
   if (!issue || issue.number !== expectedIssueNumber) {
     return {
       state: 'missing',
-      taskId: DOT_MONITOR_TASK_ID,
+      taskId: options.expectedTaskId ?? DOT_MONITOR_TASK_ID,
       schema: DOT_MONITOR_SCHEMA,
+      sourceKind,
+      sourceLabel,
+      historicalCommentUrl: null,
+      historicalObservedAt: null,
       issueNumber: expectedIssueNumber,
       commentId: expectedCommentId,
       commentUrl: expectedCommentId
@@ -458,7 +485,7 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
       agent: DOT_MONITOR_AGENT,
       phase: null,
       executionMode: 'unreceived',
-      executionLabel: '尚未取得 Issue #8 合法監控報告',
+      executionLabel: `尚未取得 Issue #${expectedIssueNumber} 合法監控報告`,
       trigger: null,
       observedAt: null,
       submittedAt: null,
@@ -469,20 +496,22 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
       reviewStatus: 'NOT RUN',
       continuousMonitoringStatus: 'NOT RUN',
       freshnessState: 'missing',
-      freshnessLabel: isOfflineSnapshot ? '缺資料（離線快照未含 Issue #8）' : '缺資料（尚未讀取 Issue #8）',
+      freshnessLabel: isOfflineSnapshot
+        ? `缺資料（離線快照未含 Issue #${expectedIssueNumber}）`
+        : `缺資料（尚未讀取 Issue #${expectedIssueNumber}）`,
       isOfflineSnapshot,
       identityAttestation: 'unverified',
       identityNote: '尚無合法留言來源；共用 GitHub 帳號不得當作獨立代理身分證明',
       counts: { pass: 0, fail: 0, notRun: 0 },
       results: [],
       anomalies: [],
-      blockers: ['尚未讀取 Issue #8 監控報告資料'],
-      validationErrors: ['找不到對應 Issue #8'],
+      blockers: [`尚未讀取 Issue #${expectedIssueNumber} 監控報告資料`],
+      validationErrors: [`找不到對應 Issue #${expectedIssueNumber}`],
       rejectedCount
     };
   }
 
-  // Chronological sort so first valid authorized report wins deterministically
+  // Chronological sort: ascending so duplicates are detected deterministically and latest_valid picks newest
   const sortedComments = [...(Array.isArray(comments) ? comments : [])].sort((a, b) => {
     const am = Date.parse(a?.created_at || '') || 0;
     const bm = Date.parse(b?.created_at || '') || 0;
@@ -491,10 +520,14 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
   });
 
   let accepted = null;
+  let supersededValidCount = 0;
   const seenCommentIds = new Set();
 
   for (const c of sortedComments) {
     const cid = Number(c?.id);
+    const hasMonitorMarker =
+      typeof c?.body === 'string' && /TOWER-MONITOR-V1/i.test(c.body);
+
     if (Number.isFinite(cid) && seenCommentIds.has(cid)) {
       rejectedCount.duplicate += 1;
       continue;
@@ -503,8 +536,8 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
 
     const parsed = parseTowerMonitorV1Block(c?.body || '');
     if (!parsed.ok) {
-      // Only record parse error if this comment WAS the targeted authorized comment ID
-      if (expectedCommentId !== null && cid === expectedCommentId) {
+      // Record parse error if targeted comment OR live channel comment attempted a TOWER-MONITOR-V1 block
+      if ((expectedCommentId !== null && cid === expectedCommentId) || (expectedCommentId === null && hasMonitorMarker)) {
         rejectedCount.invalid += 1;
         validationErrors.push(parsed.error);
       }
@@ -533,11 +566,19 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
       continue;
     }
 
-    if (!accepted) {
+    if (selectionMode === 'latest_valid') {
+      // Always advance to newer valid compliant report — NEVER keep an older green report over a newer FAIL/stale/blocker!
+      if (accepted) supersededValidCount += 1;
+      accepted = { comment: c, clean: valCheck.clean, rawPayload: parsed.payload };
+    } else if (!accepted) {
       accepted = { comment: c, clean: valCheck.clean, rawPayload: parsed.payload };
     } else {
       rejectedCount.duplicate += 1;
     }
+  }
+
+  if (selectionMode === 'latest_valid' && supersededValidCount > 0) {
+    rejectedCount.duplicate += supersededValidCount;
   }
 
   if (!accepted) {
@@ -546,8 +587,12 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
     const state = hadRejected ? 'invalid' : 'missing';
     return {
       state,
-      taskId: DOT_MONITOR_TASK_ID,
+      taskId: options.expectedTaskId ?? DOT_MONITOR_TASK_ID,
       schema: DOT_MONITOR_SCHEMA,
+      sourceKind,
+      sourceLabel,
+      historicalCommentUrl: null,
+      historicalObservedAt: null,
       issueNumber: issue.number,
       commentId: expectedCommentId,
       commentUrl: expectedCommentId
@@ -570,7 +615,7 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
       freshnessLabel:
         state === 'invalid'
           ? `無效報告（已拒收${isOfflineSnapshot ? ' · 離線快照' : ''}）`
-          : `缺資料（未取得 Comment ${expectedCommentId || '目標留言'}${isOfflineSnapshot ? ' · 離線快照' : ''}）`,
+          : `缺資料（未取得 ${expectedCommentId ? `Comment ${expectedCommentId}` : '目標監控留言'}${isOfflineSnapshot ? ' · 離線快照' : ''}）`,
       isOfflineSnapshot,
       identityAttestation: 'unverified',
       identityNote: '未通過可信作者或結構驗證；共用 GitHub 帳號不得當作獨立代理身分證明',
@@ -626,6 +671,10 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
     state: freshness.isStale ? 'stale' : 'valid',
     taskId: clean.taskId,
     schema: clean.schema,
+    sourceKind,
+    sourceLabel,
+    historicalCommentUrl: null,
+    historicalObservedAt: null,
     issueNumber: issue.number,
     commentId: finalCommentId,
     commentUrl,
@@ -641,7 +690,7 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
     verdict: clean.verdict,
     verdictScope: clean.verdictScope,
     reviewStatus: clean.reviewStatus,
-    // STRICT: V0.3.3 only ingests a single read-only report; continuous monitoring is ALWAYS NOT RUN
+    // STRICT: Only ingests a single read-only report; continuous monitoring is ALWAYS NOT RUN
     continuousMonitoringStatus: 'NOT RUN',
     freshnessState: freshness.freshnessState,
     freshnessLabel: freshness.freshnessLabel,
@@ -655,4 +704,62 @@ export function evaluateDotMonitorReport(issue, comments = [], nowMs = Date.now(
     validationErrors: [],
     rejectedCount
   };
+}
+
+/**
+ * Select the authoritative 6F Dot monitor report from the fixed #11 live patrol channel
+ * and the untouched #8 historical evidence channel (ZERO extra API calls).
+ *
+ * Rules:
+ * - If Issue #11 contains any valid `tower-monitor/v1` comment, use the LATEST compliant one
+ *   (even if stale/FAIL/blocked — NEVER roll back to an older green report!).
+ * - If Issue #11 contains rejected/invalid `tower-monitor/v1` attempts and NO valid one,
+ *   return the #11 `invalid` state (do NOT mask rejection with old #8 green evidence!).
+ * - Only when Issue #11 has zero `tower-monitor/v1` reports (missing / offline / not yet posted),
+ *   fall back to Issue #8 explicitly marked as `historical_evidence`.
+ */
+export function selectDotMonitorReport({
+  issue8 = null,
+  comments8 = [],
+  issue11 = null,
+  comments11 = [],
+  nowMs = Date.now(),
+  options = {}
+} = {}) {
+  const historicalReport = evaluateDotMonitorReport(issue8, comments8, nowMs, {
+    ...options,
+    expectedIssueNumber: DOT_MONITOR_ISSUE_NUMBER,
+    expectedCommentId: DOT_MONITOR_COMMENT_ID,
+    expectedTaskId: DOT_MONITOR_TASK_ID,
+    selectionMode: 'first_valid',
+    sourceKind: 'historical_evidence',
+    sourceLabel: `歷史證據（Issue #${DOT_MONITOR_ISSUE_NUMBER}）`
+  });
+
+  if (!issue11) {
+    return historicalReport;
+  }
+
+  const liveReport = evaluateDotMonitorReport(issue11, comments11, nowMs, {
+    ...options,
+    expectedIssueNumber: DOT_LIVE_MONITOR_ISSUE_NUMBER,
+    expectedCommentId: DOT_LIVE_MONITOR_COMMENT_ID,
+    expectedTaskId: null,
+    selectionMode: 'latest_valid',
+    sourceKind: 'live_patrol',
+    sourceLabel: `本次巡查資料（Issue #${DOT_LIVE_MONITOR_ISSUE_NUMBER}）`,
+    liveConnected: options.liveConnected11 !== undefined ? options.liveConnected11 : options.liveConnected
+  });
+
+  if (liveReport.state !== 'missing') {
+    return {
+      ...liveReport,
+      sourceKind: 'live_patrol',
+      sourceLabel: `本次巡查資料（Issue #${DOT_LIVE_MONITOR_ISSUE_NUMBER}）`,
+      historicalCommentUrl: historicalReport.commentUrl || null,
+      historicalObservedAt: historicalReport.observedAt || null
+    };
+  }
+
+  return historicalReport;
 }

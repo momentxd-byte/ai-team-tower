@@ -70,7 +70,7 @@ function renderDotMonitorSection(dot, nowMs) {
       </div>
 
       <div class="honesty-note" style="margin-bottom:10px;">
-        <strong>誠實標示：</strong>${escapeHtml(dot.executionLabel)} · <strong>持續監控：${escapeHtml(dot.continuousMonitoringStatus || 'NOT RUN')}</strong> · 不宣稱 24 小時在線，亦不得把查核時間或 GitHub 寫入時間當作即時心跳；未開放 Dot 派工。
+        <strong>資料通道：</strong><span class="status-pill" data-tone="${dot.sourceKind === 'live_patrol' ? 'info' : 'warn'}" style="margin-right:4px;">${escapeHtml(dot.sourceLabel || (dot.issueNumber === 11 ? '本次巡查資料（Issue #11）' : '歷史證據（Issue #8）'))}</span>${escapeHtml(dot.executionLabel)} · <strong>持續監控：${escapeHtml(dot.continuousMonitoringStatus || 'NOT RUN')}</strong> · 不宣稱 24 小時在線，亦不得把查核時間或 GitHub 寫入時間當作即時心跳；未開放 Dot 派工。
       </div>
 
       <div class="detail-list">
@@ -90,7 +90,11 @@ function renderDotMonitorSection(dot, nowMs) {
           <p class="detail-key">資料新鮮度與連線型態</p>
           <p class="detail-val ${dot.state === 'stale' || dot.state === 'invalid' ? 'warn' : ''}">${escapeHtml(dot.freshnessLabel)}</p>
           <p class="source-meta" style="margin:2px 0 0;">
-            來源：${safeCommentLink} · 持續監控：<strong>${escapeHtml(dot.continuousMonitoringStatus || 'NOT RUN')}</strong>${dot.isOfflineSnapshot ? ' · 目前為離線／快取快照' : ''}
+            來源：${safeCommentLink} · 持續監控：<strong>${escapeHtml(dot.continuousMonitoringStatus || 'NOT RUN')}</strong>${dot.isOfflineSnapshot ? ' · 目前為離線／快取快照' : ''}${
+              dot.historicalCommentUrl && isAllowedPublicUrl(dot.historicalCommentUrl)
+                ? ` · 歷史證據保留：<a href="${escapeHtml(dot.historicalCommentUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);text-decoration:underline;">Issue #8 歷史紀錄</a>${dot.historicalObservedAt ? `（${escapeHtml(formatTimestampTpe(dot.historicalObservedAt))}）` : ''}`
+                : ''
+            }
           </p>
         </div>
 
