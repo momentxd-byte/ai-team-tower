@@ -10,7 +10,9 @@ import {
 } from './relayLifecycle.js';
 import {
   DOT_MONITOR_ISSUE_NUMBER,
+  DOT_LIVE_MONITOR_ISSUE_NUMBER,
   evaluateDotMonitorReport,
+  selectDotMonitorReport,
   computeDotMonitorFreshness
 } from './dotMonitor.js';
 import {
@@ -321,6 +323,14 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
       (dotIssue.comments || 0) > 0 &&
       (!Array.isArray(commentsByIssue[dotIssue.number]) || commentsByIssue[dotIssue.number].length === 0)
   );
+  // Read-only live patrol channel on Issue #11 (reuses already-fetched #11 issue/comments — ZERO extra API calls)
+  const liveDotIssue = realIssues.find((i) => i.number === DOT_LIVE_MONITOR_ISSUE_NUMBER) || null;
+  const liveDotIssueIsIncompleteStale = Boolean(
+    liveDotIssue &&
+      staleIssueSet.has(liveDotIssue.number) &&
+      (liveDotIssue.comments || 0) > 0 &&
+      (!Array.isArray(commentsByIssue[liveDotIssue.number]) || commentsByIssue[liveDotIssue.number].length === 0)
+  );
 
   // For issues whose comments could not be fetched due to quota/403/429 and have no cached comments yet,
   // preserve prior baseSnapshot task/floor state instead of overwriting with empty-comment `pending_ack`!
@@ -355,18 +365,33 @@ export function mergeLiveGitHubIntoRealSnapshot(baseSnapshot, liveBundle, fetche
   const verifiedReplyGithubTimesByFloor = new Map();
   const verifiedReplySelfReportTimesByFloor = new Map();
 
-  // Hydrate 6F Dot strictly from Issue #8 Comment 8209866393 (tower-monitor/v1) or refresh cached snapshot freshness
+  // Hydrate 6F Dot from fixed #11 live patrol channel (latest valid wins) with untouched #8 historical fallback
   const f6 = snapshot.floors.find((f) => f.floor === 6);
-  if (dotIssue && !dotIssueIsIncompleteStale) {
-    const dotReport = evaluateDotMonitorReport(
-      dotIssue,
-      commentsByIssue[dotIssue.number] || [],
-      fetchedMs,
-      { ...options, liveConnected: liveConnected && !staleIssueSet.has(dotIssue.number) }
-    );
-    applyDotReportToFloor(f6, dotReport, liveConnected && !staleIssueSet.has(dotIssue.number), fetchedAtIso);
-    const dotTask = buildDotTaskFromReport(dotReport, dotIssue, fetchedAtIso);
-    if (staleIssueSet.has(dotIssue.number)) {
+  const canEvaluateLive11 = Boolean(liveDotIssue && !liveDotIssueIsIncompleteStale);
+  const canEvaluateHist8 = Boolean(dotIssue && !dotIssueIsIncompleteStale);
+  if (canEvaluateLive11 || canEvaluateHist8) {
+    const dotReport = selectDotMonitorReport({
+      issue8: canEvaluateHist8 ? dotIssue : null,
+      comments8: canEvaluateHist8 ? commentsByIssue[dotIssue.number] || [] : [],
+      issue11: canEvaluateLive11 ? liveDotIssue : null,
+      comments11: canEvaluateLive11 ? commentsByIssue[liveDotIssue.number] || [] : [],
+      nowMs: fetchedMs,
+      options: {
+        ...options,
+        liveConnected:
+          liveConnected &&
+          !(canEvaluateHist8 && staleIssueSet.has(dotIssue.number)),
+        liveConnected11:
+          liveConnected &&
+          !(canEvaluateLive11 && staleIssueSet.has(liveDotIssue.number))
+      }
+    });
+    const sourceIsLive = dotReport.sourceKind === 'live_patrol';
+    const sourceIssue = sourceIsLive ? liveDotIssue : dotIssue;
+    const isSourceStale = Boolean(sourceIssue && staleIssueSet.has(sourceIssue.number));
+    applyDotReportToFloor(f6, dotReport, liveConnected && !isSourceStale, fetchedAtIso);
+    const dotTask = buildDotTaskFromReport(dotReport, sourceIssue || dotIssue || liveDotIssue, fetchedAtIso);
+    if (isSourceStale) {
       dotTask.isStale = true;
       dotTask.staleReason = '受 GitHub API 額度保護／403/429 退避暫停，暫保留舊留言快取資料';
     }
@@ -918,6 +943,18 @@ export class RealTowerProvider {
       if (parsed.lastLiveBundle && typeof parsed.lastLiveBundle === 'object') {
         this.lastLiveBundle = parsed.lastLiveBundle;
       }
+      if (parsed.issueCommentsMeta && typeof parsed.issueCommentsMeta === 'object') {
+        for (const [issueKey, meta] of Object.entries(parsed.issueCommentsMeta)) {
+          const issueNum = Number(issueKey);
+          if (Number.isInteger(issueNum) && issueNum > 0 && meta && typeof meta === 'object') {
+            this.issueCommentsMeta.set(issueNum, {
+              commentsCount: Number(meta.commentsCount) || 0,
+              updatedAt: typeof meta.updatedAt === 'string' ? meta.updatedAt : '',
+              incomplete: Boolean(meta.incomplete)
+            });
+          }
+        }
+      }
       if (parsed.etags && typeof parsed.etags === 'object') {
         for (const [url, entry] of Object.entries(parsed.etags)) {
           if (entry && typeof entry === 'object' && entry.data !== undefined) {
@@ -942,12 +979,21 @@ export class RealTowerProvider {
           data: entry.data
         };
       }
+      const metaObj = {};
+      for (const [issueNum, meta] of this.issueCommentsMeta.entries()) {
+        metaObj[String(issueNum)] = {
+          commentsCount: Number(meta?.commentsCount) || 0,
+          updatedAt: typeof meta?.updatedAt === 'string' ? meta.updatedAt : '',
+          incomplete: Boolean(meta?.incomplete)
+        };
+      }
       const payload = {
-        version: 'v0.3.3',
+        version: 'v0.3.4-r2',
         backoffUntilMs: this.backoffUntilMs,
         lastLiveFetchMs: this.lastLiveFetchMs,
         lastRateLimit: this.lastRateLimit,
         lastLiveBundle: this.lastLiveBundle,
+        issueCommentsMeta: metaObj,
         etags: etagsObj
       };
       this.storage.setItem(PUBLIC_CACHE_STORAGE_KEY, JSON.stringify(payload));
@@ -1137,13 +1183,22 @@ export class RealTowerProvider {
     const cached = this.lastLiveBundle;
     const backoffIso =
       this.backoffUntilMs && this.backoffUntilMs > 0 ? new Date(this.backoffUntilMs).toISOString() : null;
+    const incompleteIssueNumbers = [];
+    for (const [issueNum, meta] of this.issueCommentsMeta.entries()) {
+      if (meta?.incomplete) incompleteIssueNumbers.push(issueNum);
+    }
+    const mergedStale = [...new Set([
+      ...(Array.isArray(staleIssueNumbers) ? staleIssueNumbers : []),
+      ...(Array.isArray(cached?.staleIssueNumbers) ? cached.staleIssueNumbers : []),
+      ...incompleteIssueNumbers
+    ])];
     if (cached) {
       return {
         liveConnected: false,
         liveError: reasonText,
         cacheFallback: true,
-        partialSync: Boolean(partialSync || staleIssueNumbers.length > 0),
-        staleIssueNumbers,
+        partialSync: Boolean(partialSync || cached.partialSync || mergedStale.length > 0),
+        staleIssueNumbers: mergedStale,
         backoffUntil: backoffIso,
         dedupedRequestsCount: this.dedupedRequestsCount,
         throttleNote: reasonText,
@@ -1160,8 +1215,8 @@ export class RealTowerProvider {
       liveConnected: false,
       liveError: reasonText,
       cacheFallback: false,
-      partialSync: Boolean(partialSync || staleIssueNumbers.length > 0),
-      staleIssueNumbers,
+      partialSync: Boolean(partialSync || mergedStale.length > 0),
+      staleIssueNumbers: mergedStale,
       backoffUntil: backoffIso,
       dedupedRequestsCount: this.dedupedRequestsCount,
       throttleNote: reasonText,
@@ -1326,13 +1381,47 @@ export class RealTowerProvider {
     const toFetchComments = issuesWithComments.filter((i) => {
       const prevMeta = this.issueCommentsMeta.get(i.number);
       const hasCached = Array.isArray(commentsByIssue[i.number]);
-      if (!prevMeta || !hasCached) return true;
+      if (!prevMeta || !hasCached || prevMeta.incomplete === true) return true;
       return prevMeta.commentsCount !== i.comments || prevMeta.updatedAt !== i.updated_at;
     });
 
     const staleIssueNumbers = [];
     let commentsAbortedStatus = null;
     let commentsStoppedByQuota = false;
+
+    const mergeCommentsWithConflictCheck = (lists) => {
+      const byId = new Map();
+      let conflict = false;
+      for (const list of lists) {
+        for (const item of list) {
+          const id = Number(item?.id);
+          if (!item || !Number.isFinite(id)) {
+            conflict = true;
+            continue;
+          }
+          const prev = byId.get(id);
+          if (prev) {
+            const same =
+              String(prev.body ?? '') === String(item.body ?? '') &&
+              String(prev.created_at ?? '') === String(item.created_at ?? '') &&
+              String(prev.updated_at ?? '') === String(item.updated_at ?? '') &&
+              String(prev.html_url ?? '') === String(item.html_url ?? '') &&
+              String(prev.user?.login ?? '') === String(item.user?.login ?? '');
+            if (!same) {
+              conflict = true;
+              continue;
+            }
+          }
+          byId.set(id, item);
+        }
+      }
+      const merged = [...byId.values()].sort((a, b) => {
+        const am = Date.parse(a?.created_at || '') || 0;
+        const bm = Date.parse(b?.created_at || '') || 0;
+        return am !== bm ? am - bm : (Number(a?.id) || 0) - (Number(b?.id) || 0);
+      });
+      return { merged, conflict };
+    };
 
     if (toFetchComments.length > 0) {
       let nextIndex = 0;
@@ -1353,13 +1442,17 @@ export class RealTowerProvider {
           nextIndex += 1;
 
           const issue = toFetchComments[idx];
+          const isLiveMonitorIssue = issue.number === DOT_LIVE_MONITOR_ISSUE_NUMBER;
+          const totalComments = Number(issue.comments) || 0;
+          const perPage = isLiveMonitorIssue ? 100 : 20;
+          const firstUrl = isLiveMonitorIssue
+            ? `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=${perPage}&page=1`
+            : `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=${perPage}`;
+
           activeInFlight += 1;
           let res;
           try {
-            res = await this.fetchJsonWithEtag(
-              `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=20`,
-              nowMs
-            );
+            res = await this.fetchJsonWithEtag(firstUrl, nowMs);
           } finally {
             activeInFlight -= 1;
           }
@@ -1372,11 +1465,67 @@ export class RealTowerProvider {
             break;
           }
           if (res.ok && Array.isArray(res.data)) {
-            commentsByIssue[issue.number] = res.data;
-            this.issueCommentsMeta.set(issue.number, {
-              commentsCount: issue.comments,
-              updatedAt: issue.updated_at
-            });
+            let mergedComments = res.data;
+            let incompletePagination = false;
+            if (isLiveMonitorIssue) {
+              if (totalComments > perPage) {
+                const lastPage = Math.ceil(totalComments / perPage);
+                if (this._getAvailableQuotaBudget(nowMs, activeInFlight) < 1) {
+                  commentsStoppedByQuota = true;
+                  incompletePagination = true;
+                } else {
+                  activeInFlight += 1;
+                  let lastRes;
+                  try {
+                    lastRes = await this.fetchJsonWithEtag(
+                      `${GITHUB_API_BASE}/issues/${issue.number}/comments?per_page=${perPage}&page=${lastPage}`,
+                      nowMs
+                    );
+                  } finally {
+                    activeInFlight -= 1;
+                  }
+                  if (lastRes.rateLimited) {
+                    commentsAbortedStatus = lastRes.status;
+                    incompletePagination = true;
+                  } else if (lastRes.ok && Array.isArray(lastRes.data)) {
+                    const { merged, conflict } = mergeCommentsWithConflictCheck([res.data, lastRes.data]);
+                    mergedComments = merged;
+                    if (lastRes.notModified) notModifiedCount += 1;
+                    // Transparently mark incomplete on cross-page conflict, omitted intermediate pages, or total count mismatch
+                    if (conflict || lastPage > 2 || mergedComments.length !== totalComments) {
+                      incompletePagination = true;
+                    }
+                  } else {
+                    incompletePagination = true;
+                  }
+                }
+              } else {
+                const { merged, conflict } = mergeCommentsWithConflictCheck([res.data]);
+                mergedComments = merged;
+                if (conflict || mergedComments.length !== totalComments) {
+                  incompletePagination = true;
+                }
+              }
+            }
+            if (incompletePagination) {
+              // Do NOT overwrite prior complete cached comments with truncated/conflicting data,
+              // and persist incomplete=true so subsequent refreshes stay stale until fully fetched.
+              this.issueCommentsMeta.set(issue.number, {
+                commentsCount: issue.comments,
+                updatedAt: issue.updated_at,
+                incomplete: true
+              });
+              if (!staleIssueNumbers.includes(issue.number)) {
+                staleIssueNumbers.push(issue.number);
+              }
+            } else {
+              commentsByIssue[issue.number] = mergedComments;
+              this.issueCommentsMeta.set(issue.number, {
+                commentsCount: issue.comments,
+                updatedAt: issue.updated_at,
+                incomplete: false
+              });
+            }
             if (res.notModified) notModifiedCount += 1;
             handledIssueNumbers.add(issue.number);
           } else {
@@ -1403,6 +1552,13 @@ export class RealTowerProvider {
       }
     }
 
+    // Preserve staleness for any issue still marked incomplete in metadata (e.g. skipped by quota/backoff or restored from cache)
+    for (const iss of issuesWithComments) {
+      if (this.issueCommentsMeta.get(iss.number)?.incomplete && !staleIssueNumbers.includes(iss.number)) {
+        staleIssueNumbers.push(iss.number);
+      }
+    }
+
     const partialSync = staleIssueNumbers.length > 0 || commentsAbortedStatus !== null || commentsStoppedByQuota;
     const savedBundle = {
       rateLimit: this.lastRateLimit || prevBundle.rateLimit || null,
@@ -1410,7 +1566,9 @@ export class RealTowerProvider {
       commits,
       issues,
       commentsByIssue,
-      tags
+      tags,
+      partialSync,
+      staleIssueNumbers: [...staleIssueNumbers]
     };
     this.lastLiveBundle = savedBundle;
     this._persistPublicCache();

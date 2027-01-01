@@ -357,7 +357,7 @@ def run_e2e():
             ctx_low.close()
             results.append(("10. 429 backoff + low-quota guard + cache/snapshot fallback & non-bypassable manual refresh (0 extra calls)", "PASS"))
 
-            # Check 11: Service Worker cache v0.3.4-r1 (26 assets including relayWorkbench.js & dotMonitor.js) + old v0.3.3-r1 cleanup
+            # Check 11: Service Worker cache v0.3.4-r2 (26 assets including relayWorkbench.js & dotMonitor.js) + old v0.3.4-r1 / v0.3.3-r1 cleanup
             sw_info = page.evaluate(
                 """async () => {
                     if (!('serviceWorker' in navigator)) return { supported: false };
@@ -375,22 +375,25 @@ def run_e2e():
                 }"""
             )
             assert sw_info.get("active") is True, f"SW not active: {sw_info}"
-            assert sw_info.get("cacheKey") == "ai-team-tower-v0.3.4-r1", f"Bad cache key: {sw_info}"
+            assert sw_info.get("cacheKey") == "ai-team-tower-v0.3.4-r2", f"Bad cache key: {sw_info}"
             assert sw_info.get("cachedCount") == 26, f"Expected 26 cached assets, got {sw_info}"
             assert sw_info.get("hasRelayWorkbench") is True, f"relayWorkbench.js missing from SW cache: {sw_info}"
 
-            # Real browser old->new SW cache transition check: seed ai-team-tower-v0.3.3-r1 before SW registers
+            # Real browser old->new SW cache transition check: seed ai-team-tower-v0.3.4-r1 & v0.3.3-r1 before SW registers
             ctx_upgrade = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, locale="zh-TW")
             page_upgrade = ctx_upgrade.new_page()
             page_upgrade.route("https://api.github.com/**", handle_github_route)
             page_upgrade.goto(f"{BASE_URL}manifest.webmanifest", wait_until="networkidle")
             seeded = page_upgrade.evaluate(
                 """async () => {
+                    const oldR1Cache = await caches.open('ai-team-tower-v0.3.4-r1');
+                    await oldR1Cache.put('/index.html', new Response('old-v034-r1'));
                     const oldCache = await caches.open('ai-team-tower-v0.3.3-r1');
                     await oldCache.put('/index.html', new Response('old-v033'));
                     return await caches.keys();
                 }"""
             )
+            assert "ai-team-tower-v0.3.4-r1" in seeded, f"Failed to seed old r1 cache: {seeded}"
             assert "ai-team-tower-v0.3.3-r1" in seeded, f"Failed to seed old cache: {seeded}"
             page_upgrade.goto(BASE_URL, wait_until="networkidle")
             page_upgrade.wait_for_selector("#tower-building", timeout=10000)
@@ -401,9 +404,10 @@ def run_e2e():
                 }"""
             )
             ctx_upgrade.close()
+            assert "ai-team-tower-v0.3.4-r1" not in after_upgrade_keys, f"Old v0.3.4-r1 cache not evicted: {after_upgrade_keys}"
             assert "ai-team-tower-v0.3.3-r1" not in after_upgrade_keys, f"Old v0.3.3-r1 cache not evicted: {after_upgrade_keys}"
-            assert "ai-team-tower-v0.3.4-r1" in after_upgrade_keys, f"New v0.3.4-r1 cache missing: {after_upgrade_keys}"
-            results.append((f"11. SW {sw_info['cacheKey']} cached {sw_info['cachedCount']} assets (incl. relayWorkbench.js) & evicted old v0.3.3-r1", "PASS"))
+            assert "ai-team-tower-v0.3.4-r2" in after_upgrade_keys, f"New v0.3.4-r2 cache missing: {after_upgrade_keys}"
+            results.append((f"11. SW {sw_info['cacheKey']} cached {sw_info['cachedCount']} assets (incl. relayWorkbench.js) & evicted old v0.3.4-r1/v0.3.3-r1", "PASS"))
 
             # Check 12: P0 Real Relay Workbench panel & Codex standby / Cursor unconnected / Muse-Karina single-member UI
             page.locator("#nav-tab-tower").click()
