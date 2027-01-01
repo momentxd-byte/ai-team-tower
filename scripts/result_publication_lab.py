@@ -161,8 +161,8 @@ def init_publication_db(db_path: str) -> None:
                 head_sha TEXT NOT NULL,
                 main_sha TEXT NOT NULL,
                 observed_at TEXT NOT NULL,
-                raw_output_sha256 TEXT NOT NULL,
-                evidence_sha256 TEXT NOT NULL,
+                raw_output_sha256 TEXT NOT NULL UNIQUE,
+                evidence_sha256 TEXT NOT NULL UNIQUE,
                 evidence_issue_url TEXT NOT NULL,
                 next_task_id TEXT,
                 next_task_state TEXT NOT NULL CHECK(next_task_state IN ('BLOCKED_PENDING_REVIEW', 'READY')),
@@ -674,6 +674,91 @@ SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 ISSUE11_EVIDENCE_URL_RE = re.compile(
     r"^https://github\.com/momentxd-byte/ai-team-tower/issues/11(?:#issuecomment-\d+)?$"
 )
+EXPECTED_REGISTRY_GET_URLS = frozenset(
+    {
+        "https://api.github.com/repos/momentxd-byte/ai-team-tower/branches/dev/tower-team-001",
+        "https://api.github.com/repos/momentxd-byte/ai-team-tower/branches/main",
+        "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/8266680422",
+        "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/8266770086",
+        "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/8266879527",
+        "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/8266963182",
+    }
+)
+EXPECTED_REGISTRY_RECORDS = (
+    {
+        "task_id": "DYNAMIC-DISPATCH-01",
+        "state": "pass",
+        "business_verdict": "PASS",
+        "independent_review_status": "PASS",
+        "delivered_sha": "60ea43a1f837d5e3c0a695e48485d035e42e668b",
+        "reviewed_sha": "60ea43a1f837d5e3c0a695e48485d035e42e668b",
+        "evidence_comment_id": 8266680422,
+        "evidence_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8266680422",
+        "evidence_body_sha256": "92c3ecea8a9647190c47236c68823fd627a51db997b4b7b955913939d37c3521",
+        "github_created_at": "2026-12-31T22:12:28.000Z",
+        "github_updated_at": "2026-12-31T22:12:28.000Z",
+        "shared_account_caveat": True,
+    },
+    {
+        "task_id": "DYNAMIC-DISPATCH-02-R1",
+        "state": "fail",
+        "business_verdict": "FAIL",
+        "independent_review_status": "FAIL",
+        "delivered_sha": "85c50ae6374dc268a1ac49ed6aca0461a1ad69e2",
+        "reviewed_sha": "85c50ae6374dc268a1ac49ed6aca0461a1ad69e2",
+        "evidence_comment_id": 8266770086,
+        "evidence_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8266770086",
+        "evidence_body_sha256": "1c4dbafc83b9601e2630b6c5c6a61d1f7666cc2d763b97ced98822c8fe6940cf",
+        "github_created_at": "2026-12-31T22:17:19.000Z",
+        "github_updated_at": "2026-12-31T22:17:19.000Z",
+        "shared_account_caveat": True,
+    },
+    {
+        "task_id": "DYNAMIC-DISPATCH-02-R2",
+        "state": "pass",
+        "business_verdict": "PASS",
+        "independent_review_status": "PASS",
+        "delivered_sha": "7ee65bfb2317ccb0fe3e889f14e29ac6223a9348",
+        "reviewed_sha": "7ee65bfb2317ccb0fe3e889f14e29ac6223a9348",
+        "evidence_comment_id": 8266879527,
+        "evidence_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8266879527",
+        "evidence_body_sha256": "fcf9964bdb866ca2b5df335ee9c8a6d2bbcb0d6436ce581958f09f9e60b24e44",
+        "github_created_at": "2026-12-31T22:23:28.000Z",
+        "github_updated_at": "2026-12-31T22:23:28.000Z",
+        "shared_account_caveat": True,
+    },
+    {
+        "task_id": "DYNAMIC-DISPATCH-03",
+        "state": "pass",
+        "business_verdict": "PASS",
+        "independent_review_status": "PASS",
+        "delivered_sha": "7ee65bfb2317ccb0fe3e889f14e29ac6223a9348",
+        "reviewed_sha": "7ee65bfb2317ccb0fe3e889f14e29ac6223a9348",
+        "evidence_comment_id": 8266963182,
+        "evidence_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8266963182",
+        "evidence_body_sha256": "8e37d7ab59110e08192152b0c55a17b2b8aec1cad0c532d782825c9e403fc829",
+        "github_created_at": "2026-12-31T22:28:11.000Z",
+        "github_updated_at": "2026-12-31T22:28:11.000Z",
+        "shared_account_caveat": True,
+    },
+)
+EXPECTED_RECORD_BY_ID = {r["task_id"]: r for r in EXPECTED_REGISTRY_RECORDS}
+DOT_CONFIRM_CAVEAT = (
+    "LOCAL_MANUAL_FLAG_ONLY_NOT_EXTERNAL_AUTH_DO_NOT_CALL_FROM_SHARED_STORAGE_WORKER"
+)
+
+
+class _DuplicateJsonKeyError(ValueError):
+    pass
+
+
+def _no_duplicate_keys_hook(pairs: list[tuple[str, object]]) -> dict:
+    obj: dict = {}
+    for key, val in pairs:
+        if key in obj:
+            raise _DuplicateJsonKeyError(f"DUPLICATE_JSON_KEY:{key}")
+        obj[key] = val
+    return obj
 
 
 def _parse_strict_utc_iso_ms(value: object) -> int | None:
@@ -697,6 +782,31 @@ def _recompute_registry_evidence_sha256(payload: dict) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _validate_exact_registry_records(records: object) -> tuple[bool, str]:
+    if not isinstance(records, list) or len(records) != len(EXPECTED_REGISTRY_RECORDS):
+        return False, "INVALID_OR_INCOMPLETE_RECORDS"
+    seen_ids: set[str] = set()
+    for rec in records:
+        if not isinstance(rec, dict):
+            return False, "INVALID_RECORD_TYPE"
+        tid = rec.get("task_id")
+        if type(tid) is not str or tid in seen_ids or tid not in EXPECTED_RECORD_BY_ID:
+            return False, "UNEXPECTED_OR_DUPLICATE_RECORD_ID"
+        seen_ids.add(tid)
+        expected = EXPECTED_RECORD_BY_ID[tid]
+        if set(rec.keys()) != set(expected.keys()):
+            return False, "RECORD_SCHEMA_KEYS_MISMATCH"
+        for k, exp_val in expected.items():
+            actual_val = rec.get(k)
+            if type(actual_val) is not type(exp_val) or actual_val != exp_val:
+                return False, f"RECORD_FIELD_MISMATCH:{k}"
+            if isinstance(actual_val, str) and "UNKNOWN" in actual_val.upper():
+                return False, "RECORD_CONTAINS_UNKNOWN_STATUS"
+    if seen_ids != set(EXPECTED_RECORD_BY_ID.keys()):
+        return False, "MISSING_REQUIRED_RECORD_IDS"
+    return True, "OK"
+
+
 def enqueue_registry_candidate(
     db_path: str,
     task_id: str,
@@ -712,12 +822,19 @@ def enqueue_registry_candidate(
     """
     Persists a fresh `sync-real-telemetry --registry-read-only` candidate output into `candidate_queue`
     strictly in `CANDIDATE_PENDING_DOT` state with `next_task_state = 'BLOCKED_PENDING_REVIEW'`.
-    NEVER self-accepts for Dot, NEVER executes external text, NEVER treats hash as signature.
+    Enforces:
+    - Persistent UNIQUE `raw_output_sha256` & `evidence_sha256` across ALL task_ids (no cross-ID replay)
+    - Exact 6 distinct allowlisted public GET URLs (all HTTP 200)
+    - Exact 4 required historical records (preserving known historical FAIL without treating as new PASS)
+    - Rejects duplicate JSON keys and invalid types (incl. bool masquerading as int)
+    - Pre-binds `next_task_id` (cannot be rewritten at Dot verify time)
     """
-    if not isinstance(task_id, str) or not TASK_ID_RE.match(task_id.strip()):
+    if type(task_id) is not str or not TASK_ID_RE.match(task_id.strip()):
         return {**BASE_META, "queued": False, "code": "INVALID_TASK_ID"}
     clean_id = task_id.strip()
-    clean_next = next_task_id.strip() if isinstance(next_task_id, str) and next_task_id.strip() else None
+    clean_next = next_task_id.strip() if type(next_task_id) is str and next_task_id.strip() else None
+    if next_task_id is not None and type(next_task_id) is not str:
+        return {**BASE_META, "queued": False, "code": "INVALID_NEXT_TASK_ID"}
     if clean_next is not None:
         if not TASK_ID_RE.match(clean_next) or clean_next == clean_id:
             return {**BASE_META, "queued": False, "code": "INVALID_NEXT_TASK_ID"}
@@ -739,7 +856,9 @@ def enqueue_registry_candidate(
 
     raw_output_sha256 = _sha256_bytes(raw)
     try:
-        payload = json.loads(raw.decode("utf-8"))
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys_hook)
+    except _DuplicateJsonKeyError:
+        return {**BASE_META, "queued": False, "code": "DUPLICATE_JSON_KEY"}
     except Exception:
         return {**BASE_META, "queued": False, "code": "INVALID_CANDIDATE_JSON"}
     if not isinstance(payload, dict):
@@ -749,7 +868,7 @@ def enqueue_registry_candidate(
         return {**BASE_META, "queued": False, "code": "SCHEMA_MISMATCH"}
     if payload.get("repo") != "momentxd-byte/ai-team-tower":
         return {**BASE_META, "queued": False, "code": "REPO_MISMATCH"}
-    if payload.get("ok") is not True or payload.get("code") != "REGISTRY_SNAPSHOT_BUILT":
+    if type(payload.get("ok")) is not bool or payload.get("ok") is not True or payload.get("code") != "REGISTRY_SNAPSHOT_BUILT":
         return {**BASE_META, "queued": False, "code": "CANDIDATE_NOT_OK_OR_UNKNOWN"}
     if (
         payload.get("candidate_only") is not True
@@ -759,6 +878,7 @@ def enqueue_registry_candidate(
         or payload.get("published") is not False
         or payload.get("callerIdentityAuthenticated") is not False
         or payload.get("evidence_hash_is_signature") is not False
+        or payload.get("evidence_hash_scope") != "full_sanitized_payload_excluding_evidence_sha256"
     ):
         return {**BASE_META, "queued": False, "code": "FORBIDDEN_CANDIDATE_FLAGS"}
 
@@ -774,23 +894,43 @@ def enqueue_registry_candidate(
     branch_heads = payload.get("branch_heads")
     if (
         not isinstance(branch_heads, dict)
+        or set(branch_heads.keys()) != {"dev/tower-team-001", "main"}
         or branch_heads.get("dev/tower-team-001") != clean_head
         or branch_heads.get("main") != clean_main
     ):
         return {**BASE_META, "queued": False, "code": "BRANCH_SHA_MISMATCH"}
 
     get_requests = payload.get("get_requests")
+    get_count = payload.get("get_requests_count")
     if (
-        not isinstance(get_requests, list)
+        type(get_count) is not int
+        or get_count != 6
+        or not isinstance(get_requests, list)
         or len(get_requests) != 6
-        or payload.get("get_requests_count") != 6
-        or not all(isinstance(r, dict) and r.get("http_status") == 200 for r in get_requests)
     ):
         return {**BASE_META, "queued": False, "code": "MISSING_OR_FAILED_GET_EVIDENCE"}
+    seen_urls: set[str] = set()
+    for entry in get_requests:
+        if not isinstance(entry, dict) or set(entry.keys()) != {"url", "http_status"}:
+            return {**BASE_META, "queued": False, "code": "INVALID_OR_NON_UNIQUE_GET_URLS"}
+        u = entry.get("url")
+        st = entry.get("http_status")
+        if type(u) is not str or type(st) is not int or st != 200 or u not in EXPECTED_REGISTRY_GET_URLS or u in seen_urls:
+            return {**BASE_META, "queued": False, "code": "INVALID_OR_NON_UNIQUE_GET_URLS"}
+        seen_urls.add(u)
+    if seen_urls != EXPECTED_REGISTRY_GET_URLS:
+        return {**BASE_META, "queued": False, "code": "INVALID_OR_NON_UNIQUE_GET_URLS"}
 
-    declared_hash = str(payload.get("evidence_sha256") or "").strip().lower()
+    rec_ok, rec_code = _validate_exact_registry_records(payload.get("records"))
+    if not rec_ok:
+        return {**BASE_META, "queued": False, "code": rec_code}
+
+    declared_hash = payload.get("evidence_sha256")
+    if type(declared_hash) is not str:
+        return {**BASE_META, "queued": False, "code": "EVIDENCE_HASH_MISMATCH"}
+    clean_declared_hash = declared_hash.strip().lower()
     recomputed_hash = _recompute_registry_evidence_sha256(payload)
-    if not SHA64_RE.match(declared_hash) or declared_hash != recomputed_hash:
+    if not SHA64_RE.match(clean_declared_hash) or clean_declared_hash != recomputed_hash:
         return {**BASE_META, "queued": False, "code": "EVIDENCE_HASH_MISMATCH"}
 
     init_publication_db(db_path)
@@ -802,6 +942,20 @@ def enqueue_registry_candidate(
             _audit(conn, clean_id, "CANDIDATE_QUEUE_DUPLICATE_REJECTED", "local-cli", None, None, now_ms, f"existing_state={existing['state']}")
             conn.execute("COMMIT;")
             return {**BASE_META, "queued": False, "code": "DUPLICATE_TASK_ID", "existing_state": existing["state"]}
+
+        replay = conn.execute(
+            "SELECT task_id FROM candidate_queue WHERE raw_output_sha256 = ? OR evidence_sha256 = ?;",
+            (raw_output_sha256, clean_declared_hash),
+        ).fetchone()
+        if replay is not None:
+            _audit(conn, clean_id, "CANDIDATE_QUEUE_REPLAY_REJECTED", "local-cli", None, None, now_ms, f"replayed_from={replay['task_id']}")
+            conn.execute("COMMIT;")
+            return {
+                **BASE_META,
+                "queued": False,
+                "code": "DUPLICATE_RAW_OR_EVIDENCE_HASH",
+                "replayed_from_task_id": replay["task_id"],
+            }
 
         conn.execute(
             """
@@ -817,11 +971,11 @@ def enqueue_registry_candidate(
                 clean_main,
                 observed_at,
                 raw_output_sha256,
-                declared_hash,
+                clean_declared_hash,
                 clean_issue_url,
                 clean_next,
                 now_utc,
-                "awaiting independent Dot verification; hash is not a signature",
+                "awaiting independent Dot verification; hash is not a signature; local manual confirm only",
             ),
         )
         _audit(
@@ -832,7 +986,7 @@ def enqueue_registry_candidate(
             None,
             None,
             now_ms,
-            f"head={clean_head},raw_sha256={raw_output_sha256},evidence_sha256={declared_hash}",
+            f"head={clean_head},raw_sha256={raw_output_sha256},evidence_sha256={clean_declared_hash},prebound_next={clean_next}",
         )
         conn.execute("COMMIT;")
         return {
@@ -845,18 +999,21 @@ def enqueue_registry_candidate(
             "main_sha": clean_main,
             "observed_at": observed_at,
             "raw_output_sha256": raw_output_sha256,
-            "evidence_sha256": declared_hash,
+            "evidence_sha256": clean_declared_hash,
             "evidence_hash_is_signature": False,
             "evidence_issue_url": clean_issue_url,
             "next_task_id": clean_next,
             "next_task_state": "BLOCKED_PENDING_REVIEW",
+            "historical_fail_preserved": True,
+            "historical_records_are_not_new_task_pass": True,
+            "dot_confirm_caveat": DOT_CONFIRM_CAVEAT,
             "dot_formal_acceptance": False,
             "published": False,
         }
     except sqlite3.IntegrityError:
         if conn.in_transaction:
             conn.execute("ROLLBACK;")
-        return {**BASE_META, "queued": False, "code": "DUPLICATE_TASK_ID"}
+        return {**BASE_META, "queued": False, "code": "DUPLICATE_TASK_ID_OR_HASH"}
     finally:
         conn.close()
 
@@ -874,6 +1031,7 @@ def inspect_registry_candidate(db_path: str, task_id: str) -> dict:
             **BASE_META,
             "candidate": dict(row) if row is not None else None,
             "audit_log": [dict(a) for a in audits],
+            "dot_confirm_caveat": DOT_CONFIRM_CAVEAT,
         }
     finally:
         conn.close()
@@ -892,11 +1050,18 @@ def dot_verify_and_advance_candidate(
     max_age_seconds: int = 300,
 ) -> dict:
     """
-    Explicit Dot-only verification & gate advance for a DIFFERENT read-only next task.
-    NEVER executed automatically by worker scripts. Requires `dot_authorized_confirm=True`.
+    Explicit local manual Dot verification & gate advance for the PRE-BOUND next_task_id ONLY.
+    CAVEAT: `dot_authorized_confirm` is a local manual flag — NOT external cryptographic auth.
+    MUST NOT be called by workers sharing the same storage.
     """
     if dot_authorized_confirm is not True:
-        return {**BASE_META, "verified": False, "code": "MISSING_DOT_CONFIRMATION", "next_task_state": "BLOCKED_PENDING_REVIEW"}
+        return {
+            **BASE_META,
+            "verified": False,
+            "code": "MISSING_DOT_CONFIRMATION",
+            "next_task_state": "BLOCKED_PENDING_REVIEW",
+            "dot_confirm_caveat": DOT_CONFIRM_CAVEAT,
+        }
     clean_id = str(task_id or "").strip()
     clean_next = str(next_task_id or "").strip()
     if not TASK_ID_RE.match(clean_id) or not TASK_ID_RE.match(clean_next) or clean_next == clean_id:
@@ -921,36 +1086,59 @@ def dot_verify_and_advance_candidate(
             conn.execute("ROLLBACK;")
             return {**BASE_META, "verified": False, "code": "CANDIDATE_NOT_FOUND"}
         if row["state"] != "CANDIDATE_PENDING_DOT":
-            _audit(conn, clean_id, "DOT_VERIFY_REJECTED", "dot-controller", None, None, now_ms, f"state={row['state']}")
+            _audit(conn, clean_id, "DOT_VERIFY_REJECTED", "dot-local-manual", None, None, now_ms, f"state={row['state']}")
             conn.execute("COMMIT;")
             return {**BASE_META, "verified": False, "code": "CANDIDATE_NOT_PENDING", "current_state": row["state"]}
+        if not row["next_task_id"] or row["next_task_id"] != clean_next:
+            _audit(
+                conn,
+                clean_id,
+                "DOT_VERIFY_REJECTED",
+                "dot-local-manual",
+                None,
+                None,
+                now_ms,
+                f"NEXT_TASK_ID_MISMATCH_PREBOUND:prebound={row['next_task_id']},got={clean_next}",
+            )
+            conn.execute("COMMIT;")
+            return {
+                **BASE_META,
+                "verified": False,
+                "code": "NEXT_TASK_ID_MISMATCH_PREBOUND",
+                "prebound_next_task_id": row["next_task_id"],
+            }
         if row["head_sha"] != clean_head or row["raw_output_sha256"] != clean_raw_sha:
-            _audit(conn, clean_id, "DOT_VERIFY_REJECTED", "dot-controller", None, None, now_ms, "SHA_OR_RAW_HASH_MISMATCH")
+            _audit(conn, clean_id, "DOT_VERIFY_REJECTED", "dot-local-manual", None, None, now_ms, "SHA_OR_RAW_HASH_MISMATCH")
             conn.execute("COMMIT;")
             return {**BASE_META, "verified": False, "code": "SHA_OR_RAW_HASH_MISMATCH"}
+        enqueued_ms = _parse_strict_utc_iso_ms(row["enqueued_at"])
+        if enqueued_ms is None or now_ms < enqueued_ms:
+            _audit(conn, clean_id, "DOT_VERIFY_REJECTED", "dot-local-manual", None, None, now_ms, "VERIFY_TIME_BEFORE_ENQUEUE")
+            conn.execute("COMMIT;")
+            return {**BASE_META, "verified": False, "code": "VERIFY_TIME_BEFORE_ENQUEUE"}
         observed_ms = _parse_strict_utc_iso_ms(row["observed_at"])
         if observed_ms is None or observed_ms > now_ms or now_ms - observed_ms > max_age_seconds * 1000:
-            _audit(conn, clean_id, "DOT_VERIFY_REJECTED", "dot-controller", None, None, now_ms, "STALE_OR_INVALID_OBSERVED_AT")
+            _audit(conn, clean_id, "DOT_VERIFY_REJECTED", "dot-local-manual", None, None, now_ms, "STALE_OR_INVALID_OBSERVED_AT")
             conn.execute("COMMIT;")
             return {**BASE_META, "verified": False, "code": "STALE_CANDIDATE_OUTPUT"}
         if row["evidence_issue_url"] != clean_issue_url:
-            _audit(conn, clean_id, "DOT_VERIFY_REJECTED", "dot-controller", None, None, now_ms, "ISSUE_EVIDENCE_URL_MISMATCH")
+            _audit(conn, clean_id, "DOT_VERIFY_REJECTED", "dot-local-manual", None, None, now_ms, "ISSUE_EVIDENCE_URL_MISMATCH")
             conn.execute("COMMIT;")
             return {**BASE_META, "verified": False, "code": "ISSUE_EVIDENCE_URL_MISMATCH"}
 
         cur = conn.execute(
             """
             UPDATE candidate_queue
-            SET state = 'DOT_VERIFIED', next_task_id = ?, next_task_state = 'READY', verified_at = ?,
-                note = 'verified by explicit Dot command; external auth/stop/fencing remain NOT RUN'
-            WHERE task_id = ? AND state = 'CANDIDATE_PENDING_DOT';
+            SET state = 'DOT_VERIFIED', next_task_state = 'READY', verified_at = ?,
+                note = 'verified by local manual Dot flag (not external auth); external stop/fencing remain NOT RUN'
+            WHERE task_id = ? AND state = 'CANDIDATE_PENDING_DOT' AND next_task_id = ?;
             """,
-            (clean_next, now_utc, clean_id),
+            (now_utc, clean_id, clean_next),
         )
         if cur.rowcount != 1:
             conn.execute("ROLLBACK;")
             return {**BASE_META, "verified": False, "code": "CAS_CONFLICT"}
-        _audit(conn, clean_id, "DOT_VERIFIED_NEXT_READY", "dot-controller", None, None, now_ms, f"next_task_id={clean_next},issue={clean_issue_url}")
+        _audit(conn, clean_id, "DOT_VERIFIED_NEXT_READY", "dot-local-manual", None, None, now_ms, f"next_task_id={clean_next},issue={clean_issue_url}")
         conn.execute("COMMIT;")
         return {
             **BASE_META,
@@ -964,6 +1152,7 @@ def dot_verify_and_advance_candidate(
             "next_task_state": "READY",
             "verified_at": now_utc,
             "evidence_issue_url": clean_issue_url,
+            "dot_confirm_caveat": DOT_CONFIRM_CAVEAT,
             "dot_formal_acceptance": True,
             "published": False,
         }

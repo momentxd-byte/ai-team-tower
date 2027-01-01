@@ -366,6 +366,7 @@ class ResultPublicationLabTest(unittest.TestCase):
         self.assertEqual(inspect_publication_state(self.db_path, "PUB-TYPE-11")["candidates"], [])
 
     def _make_synthetic_registry_output(self, head_sha: str, main_sha: str, observed_at: str, **overrides) -> bytes:
+        from scripts.result_publication_lab import EXPECTED_REGISTRY_GET_URLS, EXPECTED_REGISTRY_RECORDS
         base = {
             "schema": "tower-registry-readonly-evidence/v1",
             "observed_at": observed_at,
@@ -376,15 +377,11 @@ class ResultPublicationLabTest(unittest.TestCase):
                 "dev/tower-team-001": head_sha,
                 "main": main_sha,
             },
-            "records": [],
+            "records": [dict(r) for r in EXPECTED_REGISTRY_RECORDS],
             "get_requests_count": 6,
             "get_requests": [
-                {"url": f"https://api.github.com/repos/momentxd-byte/ai-team-tower/branches/main", "http_status": 200},
-                {"url": f"https://api.github.com/repos/momentxd-byte/ai-team-tower/branches/dev/tower-team-001", "http_status": 200},
-                {"url": "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/1", "http_status": 200},
-                {"url": "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/2", "http_status": 200},
-                {"url": "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/3", "http_status": 200},
-                {"url": "https://api.github.com/repos/momentxd-byte/ai-team-tower/issues/comments/4", "http_status": 200},
+                {"url": u, "http_status": 200}
+                for u in sorted(EXPECTED_REGISTRY_GET_URLS)
             ],
             "candidate_only": True,
             "dot_formal_acceptance": False,
@@ -408,7 +405,7 @@ class ResultPublicationLabTest(unittest.TestCase):
         return (json.dumps(base, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
     def test_12_merge_gate_candidate_queue_and_dot_verify_advance(self) -> None:
-        head_sha = "c80e5e82ea1efd2831b461f3106862e0f5aa278e"
+        head_sha = "143d183128e6c08c15290506b1e4ac7fd1260254"
         main_sha = "0a289b3a883884ad2f5f2e2e48bac7a998c449cb"
         issue_url = "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8276616085"
         observed_at = "2027-01-01T08:40:00.000Z"
@@ -424,6 +421,8 @@ class ResultPublicationLabTest(unittest.TestCase):
         self.assertIs(enq["queued"], True)
         self.assertEqual(enq["state"], "CANDIDATE_PENDING_DOT")
         self.assertEqual(enq["next_task_state"], "BLOCKED_PENDING_REVIEW")
+        self.assertIs(enq["historical_fail_preserved"], True)
+        self.assertIs(enq["historical_records_are_not_new_task_pass"], True)
         self.assertIs(enq["dot_formal_acceptance"], False)
         self.assertIs(enq["evidence_hash_is_signature"], False)
         self.assertEqual(enq["raw_output_sha256"], raw_sha)
@@ -435,7 +434,7 @@ class ResultPublicationLabTest(unittest.TestCase):
         self.assertIs(dup["queued"], False)
         self.assertEqual(dup["code"], "DUPLICATE_TASK_ID")
 
-        # 12c) Stale / future / UNKNOWN / missing evidence URL / SHA mismatch / tampered hash rejected
+        # 12c) Stale / future / UNKNOWN / missing evidence URL / SHA mismatch rejected
         stale = enqueue_registry_candidate(
             self.db_path, "GATE-STALE", raw_ok, head_sha, main_sha, issue_url, "2027-01-01T08:50:00.000Z"
         )
@@ -469,7 +468,7 @@ class ResultPublicationLabTest(unittest.TestCase):
         self.assertIs(same_next["verified"], False)
         self.assertEqual(same_next["code"], "INVALID_TASK_OR_NEXT_TASK_ID")
 
-        # 12e) Explicit Dot verify with matching SHA, raw hash & different next_task_id -> READY
+        # 12e) Explicit Dot verify with matching SHA, raw hash & pre-bound next_task_id -> READY
         ok_adv = dot_verify_and_advance_candidate(
             self.db_path, "GATE-CAND-01", head_sha, raw_sha, "GATE-NEXT-02", issue_url, now_utc, dot_authorized_confirm=True
         )
@@ -477,12 +476,171 @@ class ResultPublicationLabTest(unittest.TestCase):
         self.assertEqual(ok_adv["state"], "DOT_VERIFIED")
         self.assertEqual(ok_adv["next_task_state"], "READY")
         self.assertIs(ok_adv["published"], False)
+        self.assertIn("LOCAL_MANUAL_FLAG_ONLY", ok_adv["dot_confirm_caveat"])
 
         # Readback from disk confirms persisted state & audit trail
         persisted = inspect_registry_candidate(self.db_path, "GATE-CAND-01")
         self.assertEqual(persisted["candidate"]["state"], "DOT_VERIFIED")
         self.assertEqual(persisted["candidate"]["next_task_state"], "READY")
         self.assertIn("DOT_VERIFIED_NEXT_READY", [a["event_type"] for a in persisted["audit_log"]])
+
+    def test_13_r2_cross_task_raw_and_evidence_hash_replay_rejected(self) -> None:
+        head_sha = "143d183128e6c08c15290506b1e4ac7fd1260254"
+        main_sha = "0a289b3a883884ad2f5f2e2e48bac7a998c449cb"
+        issue_url = "https://github.com/momentxd-byte/ai-team-tower/issues/11"
+        observed_at = "2027-01-01T08:40:00.000Z"
+        now_utc = "2027-01-01T08:40:30.000Z"
+        raw_ok = self._make_synthetic_registry_output(head_sha, main_sha, observed_at)
+
+        first = enqueue_registry_candidate(
+            self.db_path, "GATE-ORIG-01", raw_ok, head_sha, main_sha, issue_url, now_utc, next_task_id="TOWER-EXPECTED-02"
+        )
+        self.assertIs(first["queued"], True)
+
+        # Replay EXACT same raw bytes & evidence_sha256 under a DIFFERENT task_id -> REJECTED
+        replay = enqueue_registry_candidate(
+            self.db_path, "GATE-REPLAY-02", raw_ok, head_sha, main_sha, issue_url, now_utc, next_task_id="TOWER-EXPECTED-03"
+        )
+        self.assertIs(replay["queued"], False)
+        self.assertEqual(replay["code"], "DUPLICATE_RAW_OR_EVIDENCE_HASH")
+        self.assertEqual(replay["replayed_from_task_id"], "GATE-ORIG-01")
+
+        # Also replay re-formatted whitespace (different raw_output_sha256, SAME evidence_sha256) -> REJECTED
+        reformatted = json.dumps(json.loads(raw_ok.decode("utf-8")), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        replay_ws = enqueue_registry_candidate(
+            self.db_path, "GATE-REPLAY-03", reformatted, head_sha, main_sha, issue_url, now_utc, next_task_id="TOWER-EXPECTED-04"
+        )
+        self.assertIs(replay_ws["queued"], False)
+        self.assertEqual(replay_ws["code"], "DUPLICATE_RAW_OR_EVIDENCE_HASH")
+        self.assertIsNone(inspect_registry_candidate(self.db_path, "GATE-REPLAY-02")["candidate"])
+
+    def test_14_r2_fake_get_urls_empty_records_and_dup_json_keys_rejected(self) -> None:
+        head_sha = "143d183128e6c08c15290506b1e4ac7fd1260254"
+        main_sha = "0a289b3a883884ad2f5f2e2e48bac7a998c449cb"
+        issue_url = "https://github.com/momentxd-byte/ai-team-tower/issues/11"
+        observed_at = "2027-01-01T08:40:00.000Z"
+        now_utc = "2027-01-01T08:40:30.000Z"
+
+        # 14a) 6 duplicate example.invalid URLs + empty records[] + recomputed hash -> REJECTED
+        fake_urls_empty = self._make_synthetic_registry_output(
+            head_sha,
+            main_sha,
+            observed_at,
+            get_requests=[{"url": "https://example.invalid/dup", "http_status": 200}] * 6,
+            records=[],
+        )
+        r1 = enqueue_registry_candidate(
+            self.db_path, "GATE-FAKE-01", fake_urls_empty, head_sha, main_sha, issue_url, now_utc, next_task_id="TOWER-EXPECTED-02"
+        )
+        self.assertIs(r1["queued"], False)
+        self.assertEqual(r1["code"], "INVALID_OR_NON_UNIQUE_GET_URLS")
+
+        # 14b) Valid 6 URLs BUT empty records[] -> REJECTED
+        empty_recs = self._make_synthetic_registry_output(head_sha, main_sha, observed_at, records=[])
+        r2 = enqueue_registry_candidate(
+            self.db_path, "GATE-EMPTY-REC", empty_recs, head_sha, main_sha, issue_url, now_utc, next_task_id="TOWER-EXPECTED-02"
+        )
+        self.assertIs(r2["queued"], False)
+        self.assertEqual(r2["code"], "INVALID_OR_INCOMPLETE_RECORDS")
+
+        # 14c) Mutated record claiming UNKNOWN -> REJECTED
+        from scripts.result_publication_lab import EXPECTED_REGISTRY_RECORDS
+        bad_recs = [dict(r) for r in EXPECTED_REGISTRY_RECORDS]
+        bad_recs[0]["business_verdict"] = "UNKNOWN"
+        unk_rec = self._make_synthetic_registry_output(head_sha, main_sha, observed_at, records=bad_recs)
+        r3 = enqueue_registry_candidate(
+            self.db_path, "GATE-UNK-REC", unk_rec, head_sha, main_sha, issue_url, now_utc, next_task_id="TOWER-EXPECTED-02"
+        )
+        self.assertIs(r3["queued"], False)
+        self.assertEqual(r3["code"], "RECORD_FIELD_MISMATCH:business_verdict")
+
+        # 14d) Duplicate JSON keys -> REJECTED
+        dup_key_raw = b'{"schema":"tower-registry-readonly-evidence/v1","ok":false,"ok":true}'
+        r4 = enqueue_registry_candidate(
+            self.db_path, "GATE-DUP-KEY", dup_key_raw, head_sha, main_sha, issue_url, now_utc, next_task_id="TOWER-EXPECTED-02"
+        )
+        self.assertIs(r4["queued"], False)
+        self.assertEqual(r4["code"], "DUPLICATE_JSON_KEY")
+
+        # 14e) Bool masquerading as get_requests_count -> REJECTED
+        bool_cnt = self._make_synthetic_registry_output(head_sha, main_sha, observed_at, get_requests_count=True)
+        r5 = enqueue_registry_candidate(
+            self.db_path, "GATE-BOOL-CNT", bool_cnt, head_sha, main_sha, issue_url, now_utc, next_task_id="TOWER-EXPECTED-02"
+        )
+        self.assertIs(r5["queued"], False)
+        self.assertEqual(r5["code"], "MISSING_OR_FAILED_GET_EVIDENCE")
+
+    def test_15_r2_prebound_next_task_id_and_enqueue_time_order_enforced(self) -> None:
+        head_sha = "143d183128e6c08c15290506b1e4ac7fd1260254"
+        main_sha = "0a289b3a883884ad2f5f2e2e48bac7a998c449cb"
+        issue_url = "https://github.com/momentxd-byte/ai-team-tower/issues/11"
+        observed_at = "2027-01-01T08:40:00.000Z"
+        enqueued_utc = "2027-01-01T08:40:30.000Z"
+        raw_ok = self._make_synthetic_registry_output(head_sha, main_sha, observed_at)
+        raw_sha = hashlib.sha256(raw_ok).hexdigest()
+
+        enq = enqueue_registry_candidate(
+            self.db_path, "GATE-PREBOUND-01", raw_ok, head_sha, main_sha, issue_url, enqueued_utc, next_task_id="TOWER-EXPECTED-02"
+        )
+        self.assertIs(enq["queued"], True)
+
+        # Trying to rewrite next_task_id to TOWER-UNDECLARED-03 -> REJECTED
+        rewrite = dot_verify_and_advance_candidate(
+            self.db_path,
+            "GATE-PREBOUND-01",
+            head_sha,
+            raw_sha,
+            "TOWER-UNDECLARED-03",
+            issue_url,
+            "2027-01-01T08:41:00.000Z",
+            dot_authorized_confirm=True,
+        )
+        self.assertIs(rewrite["verified"], False)
+        self.assertEqual(rewrite["code"], "NEXT_TASK_ID_MISMATCH_PREBOUND")
+        self.assertEqual(rewrite["prebound_next_task_id"], "TOWER-EXPECTED-02")
+
+        # Verify time earlier than enqueued_at -> REJECTED
+        early_verify = dot_verify_and_advance_candidate(
+            self.db_path,
+            "GATE-PREBOUND-01",
+            head_sha,
+            raw_sha,
+            "TOWER-EXPECTED-02",
+            issue_url,
+            "2027-01-01T08:40:10.000Z",
+            dot_authorized_confirm=True,
+        )
+        self.assertIs(early_verify["verified"], False)
+        self.assertEqual(early_verify["code"], "VERIFY_TIME_BEFORE_ENQUEUE")
+
+        # Valid explicit Dot confirm with exact pre-bound TOWER-EXPECTED-02 -> READY
+        ok_verify = dot_verify_and_advance_candidate(
+            self.db_path,
+            "GATE-PREBOUND-01",
+            head_sha,
+            raw_sha,
+            "TOWER-EXPECTED-02",
+            issue_url,
+            "2027-01-01T08:41:00.000Z",
+            dot_authorized_confirm=True,
+        )
+        self.assertIs(ok_verify["verified"], True)
+        self.assertEqual(ok_verify["next_task_id"], "TOWER-EXPECTED-02")
+        self.assertEqual(ok_verify["next_task_state"], "READY")
+
+        # Repeat verify -> REJECTED
+        repeat = dot_verify_and_advance_candidate(
+            self.db_path,
+            "GATE-PREBOUND-01",
+            head_sha,
+            raw_sha,
+            "TOWER-EXPECTED-02",
+            issue_url,
+            "2027-01-01T08:41:10.000Z",
+            dot_authorized_confirm=True,
+        )
+        self.assertIs(repeat["verified"], False)
+        self.assertEqual(repeat["code"], "CANDIDATE_NOT_PENDING")
 
 
 if __name__ == "__main__":
