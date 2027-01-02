@@ -1,14 +1,14 @@
 {
   "schema": "tower-central-status/v1",
   "repo": "momentxd-byte/ai-team-tower",
-  "payload_id": "cs-8304242209-20270102T095707Z",
+  "payload_id": "cs-8305285899-20270102T105840Z",
   "data_origin": "live_github_projection",
-  "observed_at": "2027-01-02T09:57:07.597Z",
-  "generated_at": "2027-01-02T09:57:32.793Z",
+  "observed_at": "2027-01-02T10:58:40.578Z",
+  "generated_at": "2027-01-02T11:00:24.254Z",
   "freshness_ttl_seconds": 7200,
   "main_sha": "1dbb5059e9f130658c5411faedc1270791e4d372",
   "candidate_sha": "984fb983c19bfc88d31e3d2fc74441a3cd40ea85",
-  "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8304242209",
+  "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8305285899",
   "partial_sync": false,
   "stale_issue_numbers": [],
   "overall_health": "degraded",
@@ -23,24 +23,25 @@
     "schema": "tower-monitor/v1",
     "source_kind": "live_patrol",
     "issue_number": 11,
-    "comment_id": 8304242209,
-    "comment_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8304242209",
+    "comment_id": 8305285899,
+    "comment_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8305285899",
     "task_id": "TOWER-DOT-001",
     "phase": 3,
     "agent": "dot",
     "execution_mode": "auto_claimed_unverified",
-    "trigger": "Dot native hourly automation notification scheduled 2027-01-02T10:00:00Z",
-    "observed_at": "2027-01-02T09:57:07.597Z",
-    "submitted_at": "2027-01-02T09:57:22.577Z",
-    "github_written_at": "2027-01-02T09:57:22Z",
+    "trigger": "Dot native hourly automation notification scheduled 2027-01-02T11:00:00Z (notification received early; separately user requested live test)",
+    "observed_at": "2027-01-02T10:58:40.578Z",
+    "submitted_at": "2027-01-02T11:00:14.126Z",
+    "github_written_at": "2027-01-02T11:00:14Z",
     "scope": "momentxd-byte/ai-team-tower public released main, data-only branch and isolated code candidate",
     "verdict": "PASS",
-    "verdict_scope": "single scheduled repository inspection only",
+    "verdict_scope": "single scheduled repository inspection only; Google direct relay explicitly separate",
     "review_status": "NOT RUN",
     "continuous_monitoring_status": "NOT RUN",
     "identity_attestation": "shared_account_unverified_agent",
     "anomalies": [
-      "Other member states stale or unknown without verified public evidence."
+      "Task E2E002 previous observation represented reviewer evidence time instead of actual delivery; separate scope and timestamps.",
+      "Grok native history still unavailable; no re-trigger."
     ],
     "blockers": [
       "Independent browser E2E and separate formal release approval pending.",
@@ -58,10 +59,10 @@
       {
         "item": "Stable data URL continuity",
         "verdict": "PASS",
-        "details": "Fixed raw URL HTTP200 CORS*, exact preceding blob ec3ff35f1568329e4c30d09acea666b434727742 payload cs-8303295902-20270102T090151Z. Candidate 984fb983c19bfc88d31e3d2fc74441a3cd40ea85 unchanged.",
+        "details": "Fixed raw URL HTTP200 CORS*, exact preceding blob e4a98942a19eb2433c5d3310ae12c7f2d55bbefd payload cs-8304242209-20270102T095707Z; candidate and both main heads unchanged.",
         "evidence": [
           "https://raw.githubusercontent.com/momentxd-byte/ai-team-tower/tower-status-data/data/central-status.json",
-          "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8303295902"
+          "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8304242209"
         ]
       },
       {
@@ -85,6 +86,21 @@
         "evidence": [
           "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8303295902"
         ]
+      },
+      {
+        "item": "DOT-GOOGLE-RELAY-20270102-1858 direct cross-brand handoff",
+        "verdict": "PASS",
+        "details": "Dot directly submitted one authorized read-only task in the existing Google engineering chat; UI showed Working; returned sole result reported ACK/START 10:58:40Z and DONE 10:58:59Z on exact preceding payload. Dot independently verified raw JSON, GitHub ACK/DONE and PR head, and validated its finding that task observed_at tracked review not delivery. Scoped direct cloud handoff and result review PASS; native scheduled/event trigger NOT RUN. Correct task projection to original DONE time; retain supplemental review evidence separately in this record.",
+        "evidence": [
+          "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8300800039",
+          "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8302071529",
+          "https://github.com/momentxd-byte/ai-team-tower/pull/15"
+        ]
+      },
+      {
+        "item": "ETF-CASHFLOW-EVIDENCE-01 separate GPT assignment",
+        "verdict": "NOT RUN",
+        "details": "One separate public-source research task directly submitted via ordinary ChatGPT cloud chat, UI Working; delivery/independent acceptance pending. No new private attachment, no Work/Codex, no duplicate assignment."
       }
     ]
   },
@@ -106,20 +122,20 @@
       "name": "Dot",
       "status": "idle",
       "freshness": "fresh",
-      "observed_at": "2027-01-02T09:57:07.597Z",
-      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8304242209",
-      "source_id": "comment:8304242209",
+      "observed_at": "2027-01-02T10:58:40.578Z",
+      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8305285899",
+      "source_id": "comment:8305285899",
       "quota_status": "UNKNOWN"
     },
     {
       "member_id": "antigravity",
       "floor": 5,
       "name": "Antigravity",
-      "status": "awaiting_review",
-      "freshness": "stale",
-      "observed_at": "2027-01-01T14:11:22Z",
-      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8282846793",
-      "source_id": "comment:8282846793",
+      "status": "idle",
+      "freshness": "fresh",
+      "observed_at": "2027-01-02T10:58:59Z",
+      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8305285899",
+      "source_id": "comment:8305285899",
       "quota_status": "UNKNOWN"
     },
     {
@@ -169,12 +185,12 @@
   ],
   "tasks": [
     {
-      "task_id": "TOWER-DOT-001-8304242209",
-      "title": "Dot 18:00 實查 Issue #11",
+      "task_id": "TOWER-DOT-001-8305285899",
+      "title": "Dot 19:00 實查 Issue #11",
       "owner_floor": 6,
-      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8304242209",
+      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8305285899",
       "source_id": "issue:11",
-      "observed_at": "2027-01-02T09:57:07.597Z",
+      "observed_at": "2027-01-02T10:58:40.578Z",
       "ack_status": "PASS",
       "start_status": "PASS",
       "done_status": "PASS",
@@ -188,9 +204,9 @@
       "task_id": "GROK-E2E-002",
       "title": "Grok PR #15（跨 App 交付已核，完整驗收待補證）",
       "owner_floor": 1,
-      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8302071529",
+      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8300800039",
       "source_id": "issue:11",
-      "observed_at": "2027-01-02T07:46:54Z",
+      "observed_at": "2027-01-02T06:26:50Z",
       "ack_status": "PASS",
       "start_status": "PASS",
       "done_status": "PASS",
