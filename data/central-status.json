@@ -1,14 +1,14 @@
 {
   "schema": "tower-central-status/v1",
   "repo": "momentxd-byte/ai-team-tower",
-  "payload_id": "cs-8303295902-20270102T090151Z",
+  "payload_id": "cs-8304242209-20270102T095707Z",
   "data_origin": "live_github_projection",
-  "observed_at": "2027-01-02T09:01:51.489Z",
-  "generated_at": "2027-01-02T09:02:37.076Z",
+  "observed_at": "2027-01-02T09:57:07.597Z",
+  "generated_at": "2027-01-02T09:57:32.793Z",
   "freshness_ttl_seconds": 7200,
   "main_sha": "1dbb5059e9f130658c5411faedc1270791e4d372",
   "candidate_sha": "984fb983c19bfc88d31e3d2fc74441a3cd40ea85",
-  "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8303295902",
+  "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8304242209",
   "partial_sync": false,
   "stale_issue_numbers": [],
   "overall_health": "degraded",
@@ -23,16 +23,16 @@
     "schema": "tower-monitor/v1",
     "source_kind": "live_patrol",
     "issue_number": 11,
-    "comment_id": 8303295902,
-    "comment_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8303295902",
+    "comment_id": 8304242209,
+    "comment_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8304242209",
     "task_id": "TOWER-DOT-001",
     "phase": 3,
     "agent": "dot",
     "execution_mode": "auto_claimed_unverified",
-    "trigger": "Dot native hourly automation notification scheduled 2027-01-02T09:00:00Z",
-    "observed_at": "2027-01-02T09:01:51.489Z",
-    "submitted_at": "2027-01-02T09:02:27.380Z",
-    "github_written_at": "2027-01-02T09:02:27Z",
+    "trigger": "Dot native hourly automation notification scheduled 2027-01-02T10:00:00Z",
+    "observed_at": "2027-01-02T09:57:07.597Z",
+    "submitted_at": "2027-01-02T09:57:22.577Z",
+    "github_written_at": "2027-01-02T09:57:22Z",
     "scope": "momentxd-byte/ai-team-tower public released main, data-only branch and isolated code candidate",
     "verdict": "PASS",
     "verdict_scope": "single scheduled repository inspection only",
@@ -58,10 +58,10 @@
       {
         "item": "Stable data URL continuity",
         "verdict": "PASS",
-        "details": "Fixed raw URL HTTP200 CORS*, exact preceding blob 73f7fdb9bfbb388d934fe60b459d02643f637b35 payload cs-8302364499-20270102T080455Z. Candidate 984fb983c19bfc88d31e3d2fc74441a3cd40ea85 unchanged.",
+        "details": "Fixed raw URL HTTP200 CORS*, exact preceding blob ec3ff35f1568329e4c30d09acea666b434727742 payload cs-8303295902-20270102T090151Z. Candidate 984fb983c19bfc88d31e3d2fc74441a3cd40ea85 unchanged.",
         "evidence": [
           "https://raw.githubusercontent.com/momentxd-byte/ai-team-tower/tower-status-data/data/central-status.json",
-          "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8302364499"
+          "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8303295902"
         ]
       },
       {
@@ -72,25 +72,19 @@
       {
         "item": "GROK-E2E-002 GitHub event and distinct app provenance",
         "verdict": "PASS",
-        "details": "Previously individually verified assignment event 41525101445 and separate dispatch/ACK/DONE GitHub apps; no new runner evidence.",
+        "details": "Earlier independently verified assigned event 41525101445 and separate dispatch/ACK/DONE GitHub apps; no additional runner evidence found in current issue comments.",
         "evidence": [
           "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8302071529",
           "https://github.com/momentxd-byte/ai-team-tower/pull/15"
         ]
       },
       {
-        "item": "Next-task non-duplication static inventory",
-        "verdict": "PASS",
-        "details": "Read exact candidate test files: nine lease tests cover multiprocessing race, stale fencing, isolation-proof replay, and ACK validity; 15 publication tests cover replay, double publication and cross-task evidence. No explicit delivery_id/event_id/issue.assigned/webhook string in those tests, lease module or lifecycle JS. Next proposed gap is synthetic GitHub event provenance mapping and duplicate-event rejection, not rerunning those 24 existing cases. Actual platform replay or native event delivery remains NOT RUN; no dispatch.",
-        "evidence": [
-          "https://github.com/momentxd-byte/ai-team-tower/blob/984fb983c19bfc88d31e3d2fc74441a3cd40ea85/tests/test_dynamic_dispatch_lease_lab.py",
-          "https://github.com/momentxd-byte/ai-team-tower/blob/984fb983c19bfc88d31e3d2fc74441a3cd40ea85/tests/test_result_publication_lab.py"
-        ]
-      },
-      {
         "item": "Grok autonomous two-task continuation",
         "verdict": "NOT RUN",
-        "details": "Native routine run log, replay/atomic claim and independent per-run cost audit evidence remain outstanding. No new supplemental response; no second dispatch."
+        "details": "Native routine run log, replay/atomic claim and independent per-run cost audit evidence outstanding. Prior scoped test inventory retained; no second dispatch.",
+        "evidence": [
+          "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8303295902"
+        ]
       }
     ]
   },
@@ -112,9 +106,9 @@
       "name": "Dot",
       "status": "idle",
       "freshness": "fresh",
-      "observed_at": "2027-01-02T09:01:51.489Z",
-      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8303295902",
-      "source_id": "comment:8303295902",
+      "observed_at": "2027-01-02T09:57:07.597Z",
+      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8304242209",
+      "source_id": "comment:8304242209",
       "quota_status": "UNKNOWN"
     },
     {
@@ -175,12 +169,12 @@
   ],
   "tasks": [
     {
-      "task_id": "TOWER-DOT-001-8303295902",
-      "title": "Dot 17:00 實查 Issue #11",
+      "task_id": "TOWER-DOT-001-8304242209",
+      "title": "Dot 18:00 實查 Issue #11",
       "owner_floor": 6,
-      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8303295902",
+      "source_url": "https://github.com/momentxd-byte/ai-team-tower/issues/11#issuecomment-8304242209",
       "source_id": "issue:11",
-      "observed_at": "2027-01-02T09:01:51.489Z",
+      "observed_at": "2027-01-02T09:57:07.597Z",
       "ack_status": "PASS",
       "start_status": "PASS",
       "done_status": "PASS",
@@ -202,9 +196,9 @@
       "done_status": "PASS",
       "review_status": "NOT RUN",
       "full_sha": "836276e3a98bcb0067f7e0075ce4218eaf5dc8e2",
-      "freshness": "fresh",
+      "freshness": "stale",
       "is_historical": false,
-      "is_stale": false
+      "is_stale": true
     },
     {
       "task_id": "GROK-E2E-001",
